@@ -254,3 +254,24 @@ fn a_partial_left_linked_to_its_stored_content_is_removed() {
     assert_eq!(fs::metadata(&stored).unwrap().ino(), inode);
     assert_eq!(fs::read(&stored).unwrap(), b"once");
 }
+
+#[test]
+fn a_partial_that_is_a_second_link_to_another_file_is_never_written_to() {
+    let root = common::fresh_dir("store-partial-linked-elsewhere");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let hash = hash_of(b"short");
+    let other = root.join("other-file");
+    fs::write(&other, b"bytes of some other file").unwrap();
+    fs::hard_link(&other, layout.partial_path(&hash)).unwrap();
+
+    // Offered smaller than the file, so that a write would truncate it.
+    let result = store.receive(hash, 5);
+
+    assert!(
+        matches!(result, Err(ReceiveError::Io(_))),
+        "{:?}",
+        result.map(|receiving| receiving.offset())
+    );
+    assert_eq!(fs::read(&other).unwrap(), b"bytes of some other file");
+}

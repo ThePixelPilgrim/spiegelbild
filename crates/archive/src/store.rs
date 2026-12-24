@@ -54,6 +54,15 @@ impl<'a> ContentStore<'a> {
         self.layout.content_path(hash).is_file()
     }
 
+    /// Like `contains`, but an error in looking is an error, not "not stored".
+    fn is_stored(&self, hash: &ContentHash) -> io::Result<bool> {
+        match fs::symlink_metadata(self.layout.content_path(hash)) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn received_len(&self, hash: &ContentHash) -> u64 {
         fs::metadata(self.layout.partial_path(hash)).map_or(0, |partial| partial.len())
     }
@@ -66,10 +75,12 @@ impl<'a> ContentStore<'a> {
     /// to name the locked file, it keeps naming it until the lock is let go.
     pub fn receive(&self, hash: ContentHash, size: u64) -> Result<Receiving, ReceiveError> {
         let partial = self.layout.partial_path(&hash);
-        if self.contains(&hash) && !partial.try_exists().map_err(ReceiveError::Io)? {
+        if self.is_stored(&hash).map_err(ReceiveError::Io)?
+            && !partial.try_exists().map_err(ReceiveError::Io)?
+        {
             return Err(ReceiveError::AlreadyStored);
         }
-        let mut file = loop {
+        let (mut file, opened) = loop {
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -87,7 +98,7 @@ impl<'a> ContentStore<'a> {
             let opened = file.metadata().map_err(ReceiveError::Io)?;
             match fs::metadata(&partial) {
                 Ok(named) if (named.dev(), named.ino()) == (opened.dev(), opened.ino()) => {
-                    break file;
+                    break (file, opened);
                 }
                 Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -96,9 +107,17 @@ impl<'a> ContentStore<'a> {
         };
         // The content may have been stored between the first look and the
         // lock, or the partial upload is left over as a second link to it.
-        if self.contains(&hash) {
+        if self.is_stored(&hash).map_err(ReceiveError::Io)? {
             fs::remove_file(&partial).map_err(ReceiveError::Io)?;
             return Err(ReceiveError::AlreadyStored);
+        }
+        // A partial upload is linked nowhere else; a second link is to a file
+        // that is not the stored content, and no byte of it is written.
+        if opened.nlink() > 1 {
+            return Err(ReceiveError::Io(io::Error::other(format!(
+                "the partial upload {} is a second link to another file",
+                partial.display()
+            ))));
         }
 
         let mut hasher = blake3::Hasher::new();

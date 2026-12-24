@@ -113,10 +113,10 @@ component CaptureTime
   needs    stored_content, offer
   owns     capture_time  derives from stored_content, offer
 
-  promises "the time comes from the metadata in the content's own bytes where it has one, and otherwise from the time the first device that sent it reported for it"
+  promises "the time comes from the metadata in the content's own bytes where it has one, otherwise from a date in the file name the first device that sent it knows it by, and otherwise from the time that device reported for it"
   promises "reading the time reads the part of a content that holds the metadata, not the whole content"
-  promises "a content whose metadata cannot be read is archived all the same, under the reported time"
-  unsaid   the formats read, time zones, what counts as a believable date
+  promises "a content whose metadata cannot be read is archived all the same, under the date of its name or the reported time"
+  unsaid   the formats read, the forms of a date in a name, time zones, what counts as a believable date
 
 component DeviceTree
   for      "the pictures of one device are found together, apart from every other device's, under the names the device knows them by"

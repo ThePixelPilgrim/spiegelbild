@@ -76,7 +76,10 @@ das Handy den Server, und wem muss der Server misstrauen?".
 month, then the file name. The date comes from the picture's or video's own
 metadata, and where it has none, from the time the device reports for it
 (the first device that sends it, since an entry of the shared tree never
-moves).
+moves). Between the two stands the file name: where it holds a date, as
+`IMG_20261224_101500.jpg` does, that date is used before the reported
+time. User, 2026-12-24: "a file name could have a date encoded in its
+filename".
 Two different contents with one name in one month both get an entry.
 
 Source: user, 2026-12-24, answer "Nach Aufnahmedatum".

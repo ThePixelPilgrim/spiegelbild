@@ -1427,7 +1427,7 @@ git commit -m "DeviceTree: a hard link in the tree of the device that sent a pic
 
 ### Task 6: The capture month
 
-Builds `CaptureTime`: the month a picture was taken, from the metadata in its own bytes where it has one, otherwise from the time the device reported. Read here: EXIF in JPEG and the movie header of MP4 and MOV. Every other format (HEIC among them) falls back to the reported time; reading more formats is a later change.
+Builds `CaptureTime`: the month a picture was taken, from the metadata in its own bytes where it has one, otherwise from a date in its file name (`IMG_20261224_101500.jpg`, `Screenshot_2026-12-24-10-15-00.png`), otherwise from the time the device reported. A picture passed on by a messenger has no metadata and a reported time of the day it arrived; its name often still holds the day it was sent. Read here: EXIF in JPEG and the movie header of MP4 and MOV. Every other format (HEIC among them) falls back to its name and the reported time; reading more formats is a later change.
 
 **Files:**
 - Create: `crates/archive/src/capture.rs`
@@ -1439,7 +1439,8 @@ Builds `CaptureTime`: the month a picture was taken, from the metadata in its ow
   - `YearMonth { pub year: i32, pub month: u8 }`, `Clone, Copy, Debug, PartialEq, Eq`
   - `YearMonth::from_unix(seconds: i64) -> YearMonth` (UTC)
   - `read_capture_month(file: &mut (impl Read + Seek)) -> Option<YearMonth>`
-  - `capture_month(path: &Path, reported_unix: i64) -> YearMonth`
+  - `name_capture_month(name: &str) -> Option<YearMonth>`
+  - `capture_month(path: &Path, name: &str, reported_unix: i64) -> YearMonth`
 
 - [ ] **Step 1: The skeleton**
 
@@ -1469,14 +1470,21 @@ pub fn read_capture_month(_file: &mut (impl Read + Seek)) -> Option<YearMonth> {
     todo!()
 }
 
+/// The month a file name tells, where it holds a date: eight digits
+/// `YYYYMMDD` at the start of a run of digits, or `YYYY-MM-DD` with `-`,
+/// `_` or `.` between.
+pub fn name_capture_month(_name: &str) -> Option<YearMonth> {
+    todo!()
+}
+
 /// The month a stored content stands under: from its metadata, or else from
-/// the time a device reported for it.
-pub fn capture_month(_path: &Path, _reported_unix: i64) -> YearMonth {
+/// a date in its name, or else from the time a device reported for it.
+pub fn capture_month(_path: &Path, _name: &str, _reported_unix: i64) -> YearMonth {
     todo!()
 }
 ```
 
-In `crates/archive/src/lib.rs` add `mod capture;` and `pub use capture::{YearMonth, capture_month, read_capture_month};`.
+In `crates/archive/src/lib.rs` add `mod capture;` and `pub use capture::{YearMonth, capture_month, name_capture_month, read_capture_month};`.
 
 - [ ] **Step 2: Write the failing tests**
 
@@ -1488,7 +1496,7 @@ mod common;
 use std::fs;
 use std::io::Cursor;
 
-use spiegelbild_archive::{YearMonth, capture_month, read_capture_month};
+use spiegelbild_archive::{YearMonth, capture_month, name_capture_month, read_capture_month};
 
 fn ym(year: i32, month: u8) -> YearMonth {
     YearMonth { year, month }
@@ -1648,23 +1656,50 @@ fn damaged_and_foreign_files_tell_nothing_and_do_not_panic() {
 }
 
 #[test]
-fn a_file_without_metadata_stands_under_the_time_the_device_reported() {
-    let dir = common::fresh_dir("capture-fallback");
-    let with = dir.join("with.jpg");
-    let without = dir.join("without.png");
+fn a_name_with_a_date_in_it_tells_the_month() {
+    for (name, expected) in [
+        ("IMG_20190704_120000.jpg", Some(ym(2019, 7))),
+        ("PXL_20261224_101500123.mp4", Some(ym(2026, 12))),
+        ("IMG-20240501-WA0001.jpg", Some(ym(2024, 5))),
+        ("20210315142233.jpg", Some(ym(2021, 3))),
+        ("Screenshot_2023-02-28-08-00-00.png", Some(ym(2023, 2))),
+        ("signal-2022-11-05-19-30-00-123.jpg", Some(ym(2022, 11))),
+        ("scan 2018.06.30.jpg", Some(ym(2018, 6))),
+        ("Übung_20190704.jpg", Some(ym(2019, 7))),
+        ("IMG_1.jpg", None),
+        ("1798761599000.jpg", None),       // a time in milliseconds
+        ("DSC01234567.jpg", None),         // a counter
+        ("IMG_20191304_120000.jpg", None), // month 13
+        ("IMG_20190732_120000.jpg", None), // day 32
+        ("IMG_18750704.jpg", None),        // before any phone
+        ("2019-7-4.jpg", None),
+        ("2019-07.jpg", None),
+        ("", None),
+    ] {
+        assert_eq!(name_capture_month(name), expected, "{name}");
+    }
+}
+
+#[test]
+fn metadata_comes_before_the_name_and_the_name_before_the_reported_time() {
+    let dir = common::fresh_dir("capture-order");
+    let with = dir.join("with");
+    let without = dir.join("without");
     fs::write(&with, jpeg(true, Some("2019:07:04 12:00:00"), None)).unwrap();
     fs::write(&without, b"\x89PNG no metadata here").unwrap();
+    let reported = 1_798_761_600; // January 2027
 
-    assert_eq!(capture_month(&with, 1_798_761_600), ym(2019, 7));
-    assert_eq!(capture_month(&without, 1_798_761_600), ym(2027, 1));
-    assert_eq!(capture_month(&dir.join("missing.jpg"), 0), ym(1970, 1));
+    assert_eq!(capture_month(&with, "IMG_20200101_000000.jpg", reported), ym(2019, 7));
+    assert_eq!(capture_month(&without, "IMG-20240501-WA0001.jpg", reported), ym(2024, 5));
+    assert_eq!(capture_month(&without, "IMG_1.png", reported), ym(2027, 1));
+    assert_eq!(capture_month(&dir.join("missing"), "x.jpg", 0), ym(1970, 1));
 }
 ```
 
 - [ ] **Step 3: Run the tests and see them fail**
 
 Run: `cargo test -p spiegelbild-archive --test capture`
-Expected: 8 tests FAIL with `not yet implemented`.
+Expected: 9 tests FAIL with `not yet implemented`.
 
 - [ ] **Step 4: Implement**
 
@@ -1722,11 +1757,51 @@ pub fn read_capture_month(file: &mut (impl Read + Seek)) -> Option<YearMonth> {
     }
 }
 
-pub fn capture_month(path: &Path, reported_unix: i64) -> YearMonth {
+pub fn capture_month(path: &Path, name: &str, reported_unix: i64) -> YearMonth {
     File::open(path)
         .ok()
         .and_then(|mut file| read_capture_month(&mut file))
+        .or_else(|| name_capture_month(name))
         .unwrap_or_else(|| YearMonth::from_unix(reported_unix))
+}
+
+pub fn name_capture_month(name: &str) -> Option<YearMonth> {
+    let bytes = name.as_bytes();
+    // The runs of digits in the name, each as (start, length).
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (at, byte) in bytes.iter().enumerate() {
+        match runs.last_mut() {
+            Some((start, len)) if byte.is_ascii_digit() && *start + *len == at => *len += 1,
+            _ if byte.is_ascii_digit() => runs.push((at, 1)),
+            _ => {}
+        }
+    }
+    let number = |start: usize, len: usize| -> Option<u32> {
+        std::str::from_utf8(&bytes[start..start + len]).ok()?.parse().ok()
+    };
+    let date = |year: (usize, usize), month: (usize, usize), day: (usize, usize)| {
+        let (year, month, day) = (number(year.0, year.1)?, number(month.0, month.1)?, number(day.0, day.1)?);
+        if !(1..=31).contains(&day) {
+            return None;
+        }
+        YearMonth { year: year as i32, month: month as u8 }.believable()
+    };
+    let separator = |at: usize| matches!(bytes.get(at), Some(b'-' | b'_' | b'.'));
+
+    runs.iter().enumerate().find_map(|(index, &(start, len))| {
+        if len >= 8 {
+            // YYYYMMDD, with or without a time behind it.
+            return date((start, 4), (start + 4, 2), (start + 6, 2));
+        }
+        // YYYY-MM-DD: three runs of 4, 2 and 2 digits, one separator between.
+        let (&month, &day) = (runs.get(index + 1)?, runs.get(index + 2)?);
+        let shaped = len == 4
+            && month == (start + 5, 2)
+            && day == (start + 8, 2)
+            && separator(start + 4)
+            && separator(start + 7);
+        if shaped { date((start, 4), month, day) } else { None }
+    })
 }
 
 /// Walks the blocks of a JPEG up to the picture data and reads the EXIF block.
@@ -1858,14 +1933,14 @@ fn find_box(
 - [ ] **Step 5: Run the tests and see them pass**
 
 Run: `cargo test -p spiegelbild-archive --test capture`
-Expected: 8 passed.
+Expected: 9 passed.
 
 - [ ] **Step 6: Gates and commit**
 
 ```bash
 cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test
 git add crates
-git commit -m "CaptureTime: the month a picture was taken, from JPEG and MP4 metadata"
+git commit -m "CaptureTime: the month a picture was taken, from metadata, its name or the reported time"
 ```
 
 ---
@@ -2362,7 +2437,7 @@ pub fn archive_picture(
             format!("the content {} is not stored", picture.hash.to_hex()),
         ));
     }
-    let month = capture_month(&content, picture.reported_unix);
+    let month = capture_month(&content, picture.name, picture.reported_unix);
     let shared_entry = link_shared_entry(layout, &picture.hash, picture.name, month)?;
     let device_entry =
         link_device_entry(layout, device, picture.album, picture.name, &picture.hash)?;
@@ -2429,6 +2504,6 @@ git commit -m "archive_picture: both entries for a stored content; the design na
 
 - **Unbuilt promises of the built components.** The components above get a place, their single promises do not (but three of `Receiver`). A promise gets its place, and a test its claim `// sdlint: proves …`, when a reviewer has read the test against the promise; that review is the first task of the next plan.
 - **A resumed transfer hashes the received part again.** `ContentStore::receive` reads the partial upload once to rebuild the running hash, since the hash state is not kept on disk. The design's promise "storing reads no content a second time" holds for a transfer that did not break. Whether that is a departure the design should name with `accepts` is the user's to say.
-- **HEIC, PNG and other formats** stand under the reported time.
+- **HEIC, PNG and other formats** stand under the date of their name or the reported time.
 - **File names longer than the file system allows** make the link fail with the system's error; shortening them is not built.
 - **Clearing away abandoned partial uploads** is not built.

@@ -61,21 +61,30 @@ pub fn link_shared_entry(
     ))
 }
 
-/// The place a note names, where it is a plain relative path. No note, or a
-/// note that names no plain place, is `None`; a note that cannot be read is
-/// an error, so that no second place is decided over it.
+/// The place a note names. No note is `None`; a note that cannot be read, or
+/// that names no plain relative path, is an error, so that no second place is
+/// decided over it.
 fn read_note(note: &Path) -> io::Result<Option<PathBuf>> {
-    let text = match fs::read_to_string(note) {
-        Ok(text) => text,
+    let bytes = match fs::read(note) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let relative = PathBuf::from(text);
+    let unusable = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the note {} names no plain place", note.display()),
+        )
+    };
+    let relative = PathBuf::from(String::from_utf8(bytes).map_err(|_| unusable())?);
     let plain = relative.components().count() >= 2
         && relative
             .components()
             .all(|part| matches!(part, Component::Normal(_)));
-    Ok(plain.then_some(relative))
+    if !plain {
+        return Err(unusable());
+    }
+    Ok(Some(relative))
 }
 
 /// Writes the note whole or not at all, and flushed.

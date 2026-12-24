@@ -2,7 +2,7 @@ mod common;
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use spiegelbild_archive::{ContentHash, ContentStore, Layout, YearMonth, link_shared_entry};
@@ -113,16 +113,24 @@ fn an_entry_that_was_decided_and_not_yet_made_is_made_where_it_was_decided() {
 }
 
 #[test]
-fn a_note_that_points_outside_the_shared_tree_is_not_followed() {
+fn a_note_that_points_outside_the_shared_tree_stops_the_call() {
     let root = common::fresh_dir("shared-bad-note");
     let layout = Layout::open(&root).unwrap();
     let hash = store(&layout, b"a picture");
-    fs::write(layout.shared_note_path(&hash), "../devices/x.jpg").unwrap();
+    let note = layout.shared_note_path(&hash);
+    fs::write(&note, "../devices/x.jpg").unwrap();
 
-    let entry = link_shared_entry(&layout, &hash, "IMG_1.jpg", JULY_2019).unwrap();
+    let result = link_shared_entry(&layout, &hash, "IMG_1.jpg", JULY_2019);
 
-    assert_eq!(entry, root.join("shared/2019/07/IMG_1.jpg"));
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        error.to_string().contains(note.to_str().unwrap()),
+        "{error}"
+    );
+    assert!(files_below(layout.shared()).is_empty());
     assert!(!root.join("devices/x.jpg").exists());
+    assert_eq!(fs::read_to_string(&note).unwrap(), "../devices/x.jpg");
 }
 
 #[test]
@@ -194,4 +202,26 @@ fn a_content_whose_directory_could_not_be_flushed_gets_no_shared_entry_until_it_
     );
     assert!(below_after_second.is_empty(), "{below_after_second:?}");
     assert_eq!(third.unwrap(), root.join("shared/2019/07/IMG_1.jpg"));
+}
+
+#[test]
+fn an_unreadable_note_with_its_entry_in_place_makes_no_second_entry() {
+    let root = common::fresh_dir("shared-note-mode-000");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+    link_shared_entry(&layout, &hash, "IMG_1.jpg", JULY_2019).unwrap();
+    let note = layout.shared_note_path(&hash);
+    fs::set_permissions(&note, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&note).is_ok() {
+        fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
+        println!("skipped: runs as root");
+        return;
+    }
+
+    let result = link_shared_entry(&layout, &hash, "IMG-20240501-WA0001.jpg", MAY_2024);
+    let below = files_below(layout.shared());
+    fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(below, ["2019/07/IMG_1.jpg"]);
 }

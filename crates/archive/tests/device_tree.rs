@@ -1,8 +1,9 @@
 mod common;
 
 use std::fs;
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use spiegelbild_archive::{ContentHash, ContentStore, DeviceId, Layout, link_device_entry};
@@ -144,4 +145,83 @@ fn a_content_that_is_not_stored_gets_no_entry() {
     let error =
         link_device_entry(&layout, &DeviceId::new("p", "d"), "Camera", "x.jpg", &hash).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
+}
+
+/// A directory that takes new entries but cannot be opened, so that its flush
+/// fails. The mode is restored on drop, so a failing test leaves a directory
+/// the next `fresh_dir` can delete.
+struct Unflushable<'a>(&'a Path);
+
+impl<'a> Unflushable<'a> {
+    /// `None` where the process can open such a directory anyway (root).
+    fn make(dir: &'a Path) -> Option<Self> {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o300)).unwrap();
+        let guard = Self(dir);
+        if File::open(dir).is_ok() {
+            return None;
+        }
+        Some(guard)
+    }
+
+    fn allow_flush(&self) {
+        fs::set_permissions(self.0, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+impl Drop for Unflushable<'_> {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[test]
+fn an_entry_whose_directory_could_not_be_flushed_is_not_reported_as_archived_on_the_next_try() {
+    let root = common::fresh_dir("device-entry-unflushed");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+    let pixel = DeviceId::new("christoph", "pixel-9");
+    let album = root.join("devices/christoph/pixel-9/Camera");
+    fs::create_dir_all(&album).unwrap();
+    let Some(guard) = Unflushable::make(&album) else {
+        println!("skipped: runs as root");
+        return;
+    };
+
+    let first = link_device_entry(&layout, &pixel, "Camera", "IMG_1.jpg", &hash);
+    let second = link_device_entry(&layout, &pixel, "Camera", "IMG_1.jpg", &hash);
+    guard.allow_flush();
+    let third = link_device_entry(&layout, &pixel, "Camera", "IMG_1.jpg", &hash);
+
+    assert!(first.is_err(), "the flush of the album directory failed");
+    assert!(
+        second.is_err(),
+        "the link was never flushed, yet the retry reported it as archived"
+    );
+    assert_eq!(third.unwrap(), album.join("IMG_1.jpg"));
+}
+
+#[test]
+fn a_directory_whose_parent_could_not_be_flushed_is_not_reported_as_made_on_the_next_try() {
+    let root = common::fresh_dir("device-dir-unflushed");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+    let pixel = DeviceId::new("christoph", "pixel-9");
+    let device_dir = root.join("devices/christoph/pixel-9");
+    fs::create_dir_all(&device_dir).unwrap();
+    let Some(guard) = Unflushable::make(&device_dir) else {
+        println!("skipped: runs as root");
+        return;
+    };
+
+    let first = link_device_entry(&layout, &pixel, "Camera", "IMG_1.jpg", &hash);
+    let second = link_device_entry(&layout, &pixel, "Camera", "IMG_1.jpg", &hash);
+    guard.allow_flush();
+    let third = link_device_entry(&layout, &pixel, "Camera", "IMG_1.jpg", &hash);
+
+    assert!(first.is_err(), "the flush of the parent directory failed");
+    assert!(
+        second.is_err(),
+        "the directory was never flushed into its parent, yet the retry went on"
+    );
+    assert_eq!(third.unwrap(), device_dir.join("Camera/IMG_1.jpg"));
 }

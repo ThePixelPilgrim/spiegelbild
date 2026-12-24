@@ -1,0 +1,144 @@
+language 2
+
+# The two halves, the properties that hold only while several parts keep
+# them, what must never be wired differently, and what people want.
+
+# ------------------------------------------------------------ subsystems
+
+subsystem PhoneApp
+  for      "a person's phone sends its pictures and videos to the archive by itself"
+  see      ARCH_D10
+  offers   pairing_request, connection_attempt, offer, upload_stream
+  parts    Pairing, ServerLink, MediaScanner, Fingerprinter, SyncLedger, Uploader, SyncRunner, StatusScreen
+  promises "everything but the screens, the reading of the media store and the background work is Rust and builds for an iPhone shell unchanged"
+  unsaid   the binding between Kotlin and Rust, the minimum Android version
+
+subsystem ArchiveServer
+  for      "one program beside the disk takes pictures from paired devices and keeps the trees"
+  see      ARCH_D2
+  offers   pairing_offer, device_identity, server_announcement, reachable_addresses, want, receipt
+  parts    StorageLayout, DeviceRegistry, Announcer, Reachability, Gate, Reception, Receiver, ContentStore, CaptureTime, DeviceTree, SharedTree, Confirmation
+  promises "the server is installed as one file and started with the archive's directory as its only required setting; it needs no certificate, no domain name, no database and no other program"
+    see ARCH_D12
+  promises "the server is one Rust program; with no device connected it reads no tree, wakes for nothing and holds no picture in memory"
+  promises "the server's memory in use depends on the number of open connections, not on the size of the archive or of a picture"
+  unsaid   the async runtime, logging, how the program is installed and started
+
+# ------------------------------------------------------------ rules
+
+rule nothing_sent_twice
+  "no byte the server holds is sent: a stored content is not sent at all, and a transfer that broke off goes on at the first byte the server lacks"
+  binds Uploader, Reception, Receiver, SyncLedger
+  see ARCH_D2, ARCH_D5, ARCH_D8
+
+rule archive_only_grows
+  "nothing a device sends, stops sending or no longer holds removes, replaces, renames or rewrites a stored content or an entry of a tree"
+  binds Receiver, ContentStore, DeviceTree, SharedTree, MediaScanner
+  see ARCH_D3
+
+rule links_not_copies
+  "the bytes of a content are on the disk once; every entry of a device tree and of the shared tree is a hard link to them"
+  binds StorageLayout, ContentStore, DeviceTree, SharedTree
+  see ARCH_D1, ARCH_D5
+
+rule confirmed_means_archived
+  "a picture the phone shows as archived is stored for good and linked in its device's tree and in the shared tree"
+  binds SyncLedger, StatusScreen, Confirmation, ContentStore, DeviceTree, SharedTree
+  enables sync_status_shown
+  see ARCH_P5
+
+rule work_per_picture
+  "what the server does for one picture depends on that picture alone: no step walks a tree, reads another content or grows with the size of the archive"
+  binds Reception, Receiver, ContentStore, CaptureTime, DeviceTree, SharedTree, Confirmation
+  see ARCH_D2
+
+rule one_wire_code
+  "every fact that crosses the connection is written and read by one Rust crate that both ends are built from; no second implementation of the protocol exists"
+  binds Pairing, ServerLink, Uploader, SyncLedger, DeviceRegistry, Gate, Reception, Receiver, Confirmation
+  see ARCH_D10, ARCH_P1
+
+rule one_connection
+  "a device and the server talk over one encrypted connection per run, which carries the offers, the answers, the bytes of many contents side by side and the receipts"
+  binds ServerLink, Uploader, Gate, Reception, Receiver, Confirmation
+  see ARCH_P1
+
+rule nothing_in_between
+  "from pairing to the last receipt the phone and the server's program talk to each other directly; no step needs, asks or passes through a hosted program or service, and the networks' own routers are all that stands between"
+  binds Pairing, ServerLink, Uploader, DeviceRegistry, Announcer, Reachability, Gate, Receiver
+  see ARCH_D11, ARCH_P7
+
+rule works_out_of_the_box
+  "an operator who gives the server the archive's directory, and a person who reads one code with the app, have a working archive: everything else has a default that works, and what a part cannot do alone it says in plain words with what to do about it"
+  binds StorageLayout, DeviceRegistry, Announcer, Reachability, Gate, Pairing, ServerLink, SyncRunner
+  see ARCH_D12
+
+rule trees_are_the_truth
+  "which contents are stored, which device sent which picture and where each stands in the shared tree are read from the directories alone; anything else the server keeps is built from them again when it is lost"
+  binds ContentStore, DeviceTree, SharedTree, Reception
+  see ARCH_P3
+
+# ------------------------------------------------------------ assertions
+
+assert wire_facts_are_rust "a fact that crosses the connection is owned by the Rust core or by the server, never by the Kotlin shell"
+  no c: component, f: fact | tagged(c, @shell) and tagged(f, @wire) and owns(c, f)
+
+assert a_device_writes_its_own_tree "a device's entries rest on that device's own offers alone"
+  own(device_entry, offer)
+
+assert offers_pass_the_gate "whoever takes a device's offer also knows which device proved its key"
+  all f: fact | derives(f, offer) and tagged(f, @disk) implies derives(f, authenticated_peer) or f = shared_entry
+
+assert bytes_pass_the_gate
+  all f: fact | derives(f, upload_stream) implies derives(f, authenticated_peer)
+
+assert trees_link_stored_contents "an entry of a tree rests on a stored content, never on bytes still being received"
+  all f: fact | tagged(f, @disk) implies not derives(f, upload_stream)
+
+assert the_phone_sees_no_archive "no part of the app takes a fact of the trees"
+  no c: component, f: fact | part_of(c, PhoneApp) and tagged(f, @disk) and needs(c, f)
+
+assert the_shell_keeps_no_secret
+  no c: component | tagged(c, @shell) and needs(c, device_key)
+
+# ------------------------------------------------------------ use cases
+
+use UC-SYNC-01 confirmed "a person's new pictures and videos reach the archive without their doing"
+  see ARCH_D1, ARCH_D8
+  by person
+  ends picture_in_device_tree
+
+use UC-VIEW-01 confirmed "a person looks through the pictures of all devices in one tree, by the month they were taken"
+  see ARCH_D1, ARCH_D7
+  by person
+  ends picture_in_shared_tree
+
+use UC-VIEW-02 confirmed "a person finds the pictures of one device, and only those, in that device's tree"
+  see ARCH_D1, ARCH_D9
+  by person
+  ends picture_in_device_tree
+
+use UC-STAT-01 confirmed "a person checks on the phone whether their pictures are safe before deleting them there"
+  see ARCH_P6
+  by person
+  ends sync_status_shown
+
+use UC-PAIR-01 confirmed "the operator lets a new phone of a person join the archive"
+  see ARCH_P2
+  by operator
+  ends pairing_code_shown, device_list_shown
+
+use UC-PAIR-02 confirmed "a person pairs their phone with the code the operator shows them"
+  see ARCH_P2
+  after UC-PAIR-01
+  by person
+  ends device_paired
+
+use UC-PAIR-03 confirmed "the operator turns away a phone that was lost, and its pictures stay"
+  see ARCH_P2
+  by operator
+  ends device_list_shown
+
+use UC-OPS-01 confirmed "the operator learns at the start that the archive's directories cannot work as hard-linked trees"
+  see ARCH_D1
+  by operator
+  ends archive_refused

@@ -1,0 +1,9 @@
+language 2
+
+# The design of Spiegelbild: phones send their pictures and videos to one
+# archive that keeps a tree per device and one shared tree of hard links.
+# Nothing is built yet: every part names a decision and has no place in
+# the code, so `sdlint progress design --source .` lists it as not built.
+
+source root
+  requires "docs/decisions.md"

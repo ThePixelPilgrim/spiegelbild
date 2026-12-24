@@ -1,0 +1,20 @@
+language 2
+
+actor person
+  "someone whose phone sends its pictures to the archive, and who looks at the archive's trees with programs of their own choosing"
+  owns     sync_settings
+
+actor operator
+  "the person who runs the server, decides where the archive lies and which devices may join"
+  owns     archive_config
+  owns     enrolment_order
+  owns     device_revocation
+
+actor phone @system
+  "the phone's operating system: its media store with the pictures and videos, its networks and its rules for work in the background"
+  owns     media_item
+  owns     phone_conditions
+
+actor router @system
+  "the router of the network the server stands in, which may open a way from outside when a machine behind it asks"
+  owns     router_grant

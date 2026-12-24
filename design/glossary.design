@@ -1,0 +1,109 @@
+language 2
+glossary
+
+# ------------------------------------------------------------ subjects
+
+subject  picture  "a photo or a video as one device knows it: a file in an album, with a name and times"
+subject  content  "the bytes of a picture, told apart from every other content by their hash; two pictures with the same bytes are one content"
+subject  device   "a phone that is paired with the archive, under the person it belongs to"
+subject  archive  "the directories on the server's disk that hold the pictures: the device trees, the shared tree and the stored contents"
+
+# ------------------------------------------------------------ on the phone
+
+fact     media_item        about picture per device
+           "a photo or a video in the phone's media store: its bytes, its name, its album, its size and its times"
+fact     phone_conditions  about device
+           "what the phone is connected to and whether that network is metered, and whether the system lets the app work in the background now"
+fact     sync_settings     about device per device
+           "the albums of a device its person picked for synchronising, and whether the mobile network may be used"
+fact     candidate         about picture per device
+           "a media item of a picked album as the app knows it: the media store's identifier for it, its size, its times, its album and its name"
+           not asset
+fact     local_fingerprint about picture per device
+           "the hash of a candidate's bytes, with the size and the time of last change it was computed for"
+           not checksum
+fact     sync_ledger       about picture per device
+           "for each candidate of a device whether it waits, is being sent or is archived, as the server confirmed"
+fact     sync_run          about device
+           "whether the app is synchronising now, is idle, or waits for a condition, and for which"
+
+# ------------------------------------------------------------ pairing and the connection
+
+fact     archive_config    about archive
+           "where on the server's disk the archive lies and, where the operator wants one, an address set by hand under which devices reach the server"
+fact     enrolment_order   about device
+           "the operator's word that a device with this name of this person may join"
+fact     device_revocation about device
+           "the operator's word that a device may no longer connect"
+fact     pairing_offer     about device  @shown
+           "the code the server makes for one enrolment order: a secret valid once and for a short time, the server's addresses at that time and the server's public key"
+fact     device_key        about device
+           "the key pair a device makes for itself when it is paired; the private part never leaves the device"
+fact     pairing_request   about device  @wire
+           "what a device sends to be paired: the secret of the pairing offer and its public key"
+fact     device_identity   about device  @wire
+           "a paired device as the server knows it: its person, its name, its public key and whether it is revoked"
+           not account, user
+fact     pairing_record    about device
+           "what a paired device keeps of the server: its addresses, its public key, and the person and name the device was given"
+fact     server_key        about archive
+           "the key pair the server makes for itself at its first start; its public part is what a paired device knows its server by"
+fact     router_grant      about archive
+           "whether the home router opened a way to the server on the server's request, and under which outer address"
+fact     reachable_addresses about archive  @wire
+           "the addresses under which the server can be reached from outside now, as it found them itself or the operator set them; there may be none"
+fact     server_addresses  about device
+           "the addresses of its server a device last learned, from the pairing code and from the server itself"
+fact     server_announcement about archive
+           "what the server says of itself in the local network so that its paired devices find it: that it is there, where, and a value by which a paired device knows its own server"
+fact     connection_attempt about device  @wire
+           "a device's try to reach the server under one of its addresses, with the proof of its key"
+fact     authenticated_peer about device
+           "which paired device, not revoked, a connection belongs to, proven by its key"
+           not session
+
+# ------------------------------------------------------------ the transfer
+
+fact     offer             about picture per device  @wire
+           "what a device announces of pictures the server has not confirmed: per picture the hash, the size, the name, the album and the times"
+           not manifest
+fact     want              about picture per device  @wire
+           "the server's answer to an offer: per picture whether it needs bytes, and from which byte on"
+fact     upload_stream     about picture per device  @wire
+           "the bytes of a content the server asked for, from the byte it named, unchanged from the media store"
+fact     partial_upload    about content
+           "the bytes of a content received so far and not yet complete"
+fact     receipt           about picture per device  @wire
+           "the server's word to a device that a picture it offered is archived: stored for good and linked in the device's tree and the shared tree"
+           not ack
+
+# ------------------------------------------------------------ the archive
+
+fact     archive_layout    about archive
+           "the roots of the device trees, of the shared tree and of the stored contents, proven to lie on one file system the server may write"
+fact     stored_content    about content  @disk
+           "one file per content, complete, matching its hash and flushed to the disk"
+           not blob
+fact     capture_time      about content
+           "when a content was taken: from the metadata in its bytes, or else the earliest time a device reported for it"
+fact     device_entry      about picture per device  @disk
+           "a hard link to a stored content in the tree of the device that sent it, under person, device, album and name"
+fact     shared_entry      about content  @disk
+           "the one hard link to a stored content in the shared tree, under the year and month it was taken and a file name"
+
+# ------------------------------------------------------------ what people see
+
+outcome  pairing_code_shown     about device  shown_to operator
+           "the server shows the pairing code for a device the operator ordered"
+outcome  device_list_shown      about device  shown_to operator
+           "the operator sees which devices are paired, whose they are and which are revoked"
+outcome  archive_refused        about archive shown_to operator
+           "the server does not start and says why, when the archive's trees cannot be linked to each other or written"
+outcome  device_paired          about device  shown_to person
+           "the app shows that this phone is paired, and under which person and name"
+outcome  sync_status_shown      about device  shown_to person
+           "the app shows how many pictures are archived, how many wait, what the synchronising waits for, and whether the server can be reached away from home"
+outcome  picture_in_device_tree about picture shown_to person
+           "a picture a device sent is found in that device's tree, and only pictures of that device are found there"
+outcome  picture_in_shared_tree about content shown_to person
+           "a picture any device sent is found once in the shared tree, under the month it was taken"

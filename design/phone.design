@@ -1,0 +1,121 @@
+language 2
+
+# The app on the phone. @core is the Rust core that an iPhone shell would
+# share; @shell is Kotlin and holds what only Android can do.
+
+component Pairing @core
+  for      "a phone joins the archive once, with a code, and proves itself with its own key from then on"
+  see      ARCH_P2, ARCH_D9
+  needs    pairing_offer, device_identity
+  owns     device_key       derives from pairing_offer
+  owns     pairing_request  derives from pairing_offer, device_key
+  owns     pairing_record   derives from pairing_offer, device_identity
+
+  promises restart_keeps(device_key)
+  promises restart_keeps(pairing_record)
+  promises "the private part of the device key is made on the phone and leaves it in no message, no backup and no log"
+  promises "a pairing that fails leaves the phone unpaired, with the reason kept for the screen; a phone is paired with one archive at a time"
+  unsaid   how the code is read (camera or typed), where the key is kept, the key's algorithm
+
+component ServerLink @core
+  for      "the phone reaches its server wherever it is, and talks to nobody else"
+  see      ARCH_D6, ARCH_D11, ARCH_P1
+  see      ARCH_P7
+  needs    pairing_record, device_key, server_announcement, reachable_addresses
+  owns     server_addresses    copies reachable_addresses  derives from pairing_record  on reachable_addresses
+  owns     connection_attempt  derives from pairing_record, device_key, server_announcement, server_addresses
+
+  promises restart_keeps(server_addresses)
+  promises "in the local network the server is found by its own announcement, whatever address it has there; elsewhere the addresses the server last told are used, and a person sets none by hand after pairing"
+  promises "addresses are taken only from the pairing code and from a server that has proven its key"
+  promises "nothing is asked where the server is: no directory, no rendezvous and no relay is contacted, and the phone talks to the server's program directly"
+    see ARCH_D11
+  promises "an announcement only says where to try; it is believed when the server at that address has proven its key"
+  promises "a server is talked to only when it proves the key the pairing code named; no certificate authority and no name decides it"
+  promises "a change of network during a transfer does not end the transfer"
+  unsaid   how long an address is tried, how a broken connection is told from a slow one
+
+component MediaScanner @shell
+  for      "the app knows which pictures and videos of the picked albums the phone holds, soon after they appear"
+  see      ARCH_D8
+  needs    media_item, sync_settings
+  owns     candidate  derives from own media_item, own sync_settings
+
+  promises "a new or changed media item of a picked album becomes a candidate without the person opening the app"
+  promises "after the first run a scan reads what the media store reports as changed, not every item"
+  promises "an item that leaves the phone or its album stays in the ledger as it was: its absence is never sent to the server"
+    see ARCH_D3
+  unsaid   the media store queries, the permissions, how motion photos and bursts are read
+
+component Fingerprinter @core
+  for      "every candidate has the hash the archive knows its bytes by, computed once"
+  see      ARCH_D5, ARCH_D2
+  needs    candidate, media_item
+  owns     local_fingerprint  derives from own candidate, own media_item
+
+  promises restart_keeps(local_fingerprint)
+  promises "a candidate whose size and time of last change are those its fingerprint was computed for is not read again"
+  promises "the bytes are hashed as a stream; memory does not grow with the size of a video"
+  unsaid   the hash function, how many items are hashed side by side
+
+component SyncLedger @core
+  for      "the phone remembers what the archive has confirmed, and asks about nothing twice"
+  see      ARCH_P5, ARCH_D5
+  needs    local_fingerprint, want, receipt
+  owns     sync_ledger  derives from own local_fingerprint
+    states waiting, sending, archived
+    moves  waiting -> sending on want
+    moves  waiting, sending -> archived on receipt
+    ends   archived
+
+  promises restart_keeps(sync_ledger)
+  promises leads(sync_ledger, waiting, archived)
+  promises "a picture is confirmed by a receipt of the server and by nothing else: not by sent bytes, not by a closed stream"
+  promises "an archived picture is not offered again unless its fingerprint changes; a changed picture is a new one"
+    see ARCH_D3
+  unsaid   the store of the ledger, what happens to the ledger when the phone is paired anew
+
+component Uploader @core
+  for      "what the archive lacks of this phone's pictures gets there with the fewest bytes and round trips"
+  see      ARCH_D2, ARCH_D5, ARCH_D8
+  needs    want, media_item, sync_ledger, local_fingerprint, candidate
+  owns     offer          derives from own sync_ledger, own local_fingerprint, own candidate
+  owns     upload_stream  derives from own want, own media_item
+
+  promises "pictures are offered in batches: one question and one answer cover many pictures"
+  promises "bytes are sent only for a content the server asked for, and only from the byte it named"
+  promises "the bytes sent are those of the media store, not recompressed, not resized, with their metadata"
+  promises "several contents travel side by side, so that a large video does not hold up the photos behind it"
+  promises "memory in use does not grow with the size of a picture or with the number of pictures that wait"
+  unsaid   batch size, how many streams side by side, the order in which pictures go
+
+component SyncRunner @shell
+  for      "new pictures reach the archive without the person's doing, and without using a network the person did not allow"
+  see      ARCH_P6
+  needs    phone_conditions, sync_settings, candidate, sync_ledger
+  owns     sync_run  derives from sync_settings
+    states idle, running, held
+    moves  idle, held -> running on candidate, phone_conditions
+    moves  running -> held on phone_conditions
+    moves  running -> idle on sync_ledger
+  starts   Uploader
+
+  promises "a run starts when candidates wait and the conditions allow it, also while the app is closed and after the phone restarts"
+  promises "on a metered network nothing is sent unless the person allowed the mobile network for this device"
+  promises "a run that is held or killed loses no archived picture and no received byte"
+  unsaid   the scheduler of the system that is used, battery rules, the notification shown while it runs
+
+component StatusScreen @shell
+  for      "a person sees on the phone that it is paired and that their pictures are safe, or what keeps them from being so"
+  see      ARCH_P6, ARCH_D4
+  needs    sync_ledger, sync_run, pairing_record, server_addresses
+  decides  sync_status_shown  from sync_ledger, sync_run, pairing_record, server_addresses
+  decides  device_paired      from pairing_record
+
+  promises "a picture is counted as archived exactly when the ledger holds it as archived"
+    see ARCH_P5
+  promises "where the server has no address for the way from outside, the app says that pictures are sent at home only"
+    see ARCH_P7
+  promises "the app shows no picture of the archive and none of another device"
+    see ARCH_D4
+  unsaid   the screens, the wording, the settings screen for albums and networks

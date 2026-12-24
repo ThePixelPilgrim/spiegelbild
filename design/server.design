@@ -1,0 +1,161 @@
+language 2
+
+# The server: one Rust program beside the archive's disk.
+
+component StorageLayout
+  for      "the archive's trees lie where the operator said, and can be linked to each other"
+  see      ARCH_D1
+  needs    archive_config
+  owns     archive_layout   derives from archive_config
+  decides  archive_refused  from archive_layout
+
+  promises "the server serves no device until the device trees, the shared tree and the stored contents are proven to lie on one file system it may write"
+  promises "the proof is made at every start, by linking, not by comparing paths or device numbers alone"
+  unsaid   the names of the three roots, the configuration file
+
+component DeviceRegistry
+  for      "the operator decides which phones belong to the archive, and under which person and name"
+  see      ARCH_P2, ARCH_D9
+  needs    enrolment_order, pairing_request, device_revocation, server_key, reachable_addresses
+  owns     pairing_offer    derives from enrolment_order, server_key, reachable_addresses
+  owns     device_identity  derives from pairing_offer, pairing_request  on device_revocation
+  decides  pairing_code_shown  from pairing_offer
+  decides  device_list_shown   from device_identity
+
+  promises restart_keeps(device_identity)
+  promises "a pairing offer pairs one device, once, within a short time; after that it pairs nothing"
+  promises "pairing needs the server program and the phone and nothing else: no other service, no web page, no internet; the operator's command shows the code where it was typed"
+  promises "the person and the name of a device never change after pairing, and no two devices of one person share a name"
+  promises "a revoked device stays listed with its tree and its pictures; only its key stops being accepted"
+    see ARCH_D3
+  promises "a peer that tries pairing secrets learns nothing from the answers and is slowed until guessing is hopeless"
+    see ARCH_D6
+  unsaid   the operator's commands, the form of the code, how long an offer is valid, where identities are kept
+
+component Announcer
+  for      "a paired phone at home finds the server without anyone telling it an address"
+  see      ARCH_D11
+  needs    archive_config, server_key
+  owns     server_announcement  derives from archive_config, server_key
+
+  promises "the server announces itself in the local network by itself; no other program or service on the network is needed for it"
+  promises "an announcement tells a stranger that a Spiegelbild server is there and nothing of its devices, its persons or its archive"
+  unsaid   the announcement mechanism, how often it is made, whether the operator can switch it off
+
+component Reachability
+  for      "a phone away from home reaches the server without the operator setting up an address, wherever the line allows it"
+  see      ARCH_P7, ARCH_D11
+  needs    archive_config, router_grant
+  owns     reachable_addresses  derives from archive_config, router_grant
+
+  promises "the server finds its outer addresses by itself, IPv6 before IPv4, and asks the router to open the way where the router allows it; an address set by the operator is used as it is"
+  promises "every paired device is told the current addresses on each connection, and no one else is"
+  promises "with no reachable address the server works as before in the local network and says so to the operator; it never asks a service outside to find or relay it"
+  promises "a way the server had the router open leads to the server's own port and is given up when the server stops"
+  unsaid   the protocols spoken to the router, how often addresses are looked at again, how an address is tested
+
+component Gate
+  for      "nobody but a paired device makes the server do anything"
+  see      ARCH_D6, ARCH_P1
+  needs    connection_attempt, device_identity
+  owns     server_key
+  owns     authenticated_peer  derives from connection_attempt, device_identity, server_key
+
+  promises restart_keeps(server_key)
+  promises "the server proves its own key to every device before it takes anything from it, and the private part leaves the server in no message and no log"
+  promises "every offer and every byte the server takes belongs to a connection whose device has proven a paired, unrevoked key"
+  promises "a peer that proves no such key costs the server a bounded, small amount of work, writes nothing to the disk and learns nothing of the archive"
+  promises "a revocation ends the device's open connections; it does not wait for them to close"
+  unsaid   the limits on connections and attempts, the ports, how the public address is reached from outside
+
+component Reception
+  for      "a device is told at once what the archive still lacks of its pictures, and nothing else about the archive"
+  see      ARCH_D5, ARCH_P4, ARCH_D2
+  needs    offer, authenticated_peer, stored_content, partial_upload
+  owns     want  derives from own offer, authenticated_peer, stored_content, partial_upload
+
+  promises "a content that is stored is never asked for, whichever device stored it"
+  promises "a content that is partly received is asked for from the first byte the server lacks"
+  promises "the answer to a batch costs one look-up per picture and reads no tree and no file contents"
+  promises "the answer tells a device whether bytes are needed and from where, and nothing of who sent a content, under which name, or what else is stored"
+    see ARCH_P4
+  unsaid   how a stored content is found by its hash, the wire encoding
+
+component Receiver
+  for      "the bytes of a picture arrive once, however often the connection breaks"
+  see      ARCH_D8, ARCH_D2
+  needs    upload_stream, authenticated_peer
+  owns     partial_upload  on upload_stream, authenticated_peer
+
+  promises restart_keeps(partial_upload)
+  promises "bytes go from the connection to the disk as they come; memory does not grow with the size of a content"
+  promises "received bytes survive a broken connection, a restart of the server and a restart of the phone, and are kept for the next try"
+  promises "two devices that send one content at the same time end in one stored content and no damaged one"
+  promises "a partial upload is in no tree and is seen by no program that reads the archive"
+  unsaid   where partial uploads lie, when an abandoned one is cleared away, the flush policy while receiving
+
+component ContentStore
+  for      "every distinct content is on the disk once, whole and unchanged for good"
+  see      ARCH_D5, ARCH_D3
+  needs    partial_upload, archive_layout
+  owns     stored_content  derives from partial_upload, archive_layout
+
+  promises retained(stored_content)
+  promises "a content is stored only when its bytes are complete and match the hash it was offered under; bytes that do not match are discarded and asked for again"
+  promises "the hash is computed while the bytes are received; storing reads no content a second time"
+  promises "a content is flushed to the disk before it counts as stored, and is never written again afterwards"
+  promises "the bytes stored are the bytes sent: the server recompresses, rotates and strips nothing"
+  unsaid   whether stored contents have a tree of their own or are found through the shared tree, the hash function
+
+component CaptureTime
+  for      "a picture stands in the shared tree under the month it was taken, not the month it arrived"
+  see      ARCH_D7
+  needs    stored_content, offer
+  owns     capture_time  derives from stored_content, offer
+
+  promises "the time comes from the metadata in the content's own bytes where it has one, and otherwise from the earliest time a device reported for it"
+  promises "reading the time reads the part of a content that holds the metadata, not the whole content"
+  promises "a content whose metadata cannot be read is archived all the same, under the reported time"
+  unsaid   the formats read, time zones, what counts as a believable date
+
+component DeviceTree
+  for      "the pictures of one device are found together, apart from every other device's, under the names the device knows them by"
+  see      ARCH_D1, ARCH_D9
+  needs    offer, authenticated_peer, device_identity, stored_content, archive_layout
+  owns     device_entry  derives from own offer, authenticated_peer, device_identity, stored_content, archive_layout
+  decides  picture_in_device_tree  from device_entry
+
+  promises retained(device_entry)
+  promises "an entry is made in the tree of the device that proved its key on the connection, and in no other; what a device names in an offer cannot place an entry outside its tree"
+  promises "every picture a device sent has an entry in its tree, also when the content was stored by another device before"
+  promises "an entry is a hard link to the stored content; the tree holds no bytes of its own"
+  promises "a name that is taken by another content gets a second entry beside it; no entry is replaced"
+    see ARCH_D3
+  unsaid   the path below the device (album, name), how a second entry is named, which characters of a name are kept
+
+component SharedTree
+  for      "the pictures of all devices are seen together in one tree, each once"
+  see      ARCH_D1, ARCH_D5, ARCH_D7
+  needs    stored_content, capture_time, archive_layout
+  owns     shared_entry  derives from stored_content, capture_time, archive_layout
+  decides  picture_in_shared_tree  from shared_entry
+
+  promises retained(shared_entry)
+  promises "every stored content has exactly one entry, however many devices sent it"
+  promises "an entry is a hard link to the stored content and lies under year and month of its capture time"
+  promises "an entry never moves and is never renamed once made, so that a program that reads the tree finds it where it was"
+  promises "two contents with one name in one month both have an entry"
+  promises "the tree is plain directories and files that any program can read without Spiegelbild running"
+    see ARCH_D4
+  unsaid   the file name of an entry, how the second of two equal names is told apart, directory permissions
+
+component Confirmation
+  for      "a phone is told that a picture is safe only when it is"
+  see      ARCH_P5
+  needs    device_entry, shared_entry, authenticated_peer
+  owns     receipt  derives from own device_entry, shared_entry, authenticated_peer
+
+  promises "a receipt is given after the content is stored and the device's entry and the shared entry are on the disk for good, and not before"
+  promises "a picture whose content was already stored gets its receipt without a byte of it being sent"
+  promises "a receipt that was lost on the way is given again when the picture is offered again, and changes nothing in the archive"
+  unsaid   how receipts are batched, the wire encoding

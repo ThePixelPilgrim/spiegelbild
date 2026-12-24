@@ -1,0 +1,62 @@
+language 2
+
+# The user's decisions (@origin("user")) and the proposals of the modelling
+# session (@origin("proposal")); a proposal the user agreed to carries
+# @agreed with the date. Every proposal is agreed.
+
+decision ARCH_D1 @origin("user") "each device has a tree of its own that holds its pictures alone, and one shared tree holds nothing but hard links to the pictures of all devices"
+  see "docs/decisions.md#ARCH_D1"
+
+decision ARCH_D2 @origin("user") "the server is written in Rust alone, and its run-time performance and the transfer protocol are as efficient as they can be made"
+  see "docs/decisions.md#ARCH_D2"
+
+decision ARCH_D3 @origin("user") "the archive only grows: nothing a device does removes or changes a picture in it"
+  see "docs/decisions.md#ARCH_D3"
+
+decision ARCH_D4 @origin("user") "the shared view is the directory tree and nothing else; Spiegelbild shows no pictures itself"
+  see "docs/decisions.md#ARCH_D4"
+
+decision ARCH_D5 @origin("user") "the same bytes are stored once and seen once in the shared tree, and a device sends no bytes the server already has"
+  see "docs/decisions.md#ARCH_D5"
+
+decision ARCH_D6 @origin("user") "a device reaches the server at home and over the internet, so every peer is unknown until it has proven a paired device's key"
+  see "docs/decisions.md#ARCH_D6"
+
+decision ARCH_D7 @origin("user") "the shared tree is ordered by the date a picture was taken: year, month, file name"
+  see "docs/decisions.md#ARCH_D7"
+
+decision ARCH_D8 @origin("user") "photos and videos are synchronised from the albums a person picks per device, and a transfer that broke off continues"
+  see "docs/decisions.md#ARCH_D8"
+
+decision ARCH_D9 @origin("user") "a device's tree stands under its person, and both names are fixed when the device is paired"
+  see "docs/decisions.md#ARCH_D9"
+
+decision ARCH_D10 @origin("user") "Android first, as a Rust core shared with the server in a thin Kotlin shell; an iPhone shell may follow"
+  see "docs/decisions.md#ARCH_D10"
+
+decision ARCH_D11 @origin("user") "pairing, finding the server and the transfer need the phone and the Spiegelbild server program and nothing else: no relay, rendezvous, discovery service, proxy or other hosted component, also none in the local network"
+  see "docs/decisions.md#ARCH_D11"
+
+decision ARCH_D12 @origin("user") "it works out of the box: installing and starting the server and joining a phone need no step that a default or the program itself could take"
+  see "docs/decisions.md#ARCH_D12"
+
+decision ARCH_P1 @origin("proposal") @agreed("2026-12-24") "one QUIC connection with a binary framing of our own, both ends proven by keys fixed at pairing, ended by the server itself"
+  see "docs/decisions.md#ARCH_P1"
+
+decision ARCH_P2 @origin("proposal") @agreed("2026-12-24") "the operator admits a device with a code the Spiegelbild server itself makes, valid once and for a short time, with no other service involved, and can revoke a device later"
+  see "docs/decisions.md#ARCH_P2"
+
+decision ARCH_P3 @origin("proposal") @agreed("2026-12-24") "the file system is the whole truth of the archive; whatever else the server keeps, it can build from the trees again"
+  see "docs/decisions.md#ARCH_P3"
+
+decision ARCH_P4 @origin("proposal") @agreed("2026-12-24") "a device learns of other devices only whether a content it offers is already stored"
+  see "docs/decisions.md#ARCH_P4"
+
+decision ARCH_P5 @origin("proposal") @agreed("2026-12-24") "a picture counts as archived on the phone only after the server says it is on the disk for good and linked in both trees"
+  see "docs/decisions.md#ARCH_P5"
+
+decision ARCH_P6 @origin("proposal") @agreed("2026-12-24") "the app synchronises in the background, by default on networks that are not metered, and says what is archived, what waits and why"
+  see "docs/decisions.md#ARCH_P6"
+
+decision ARCH_P7 @origin("proposal") @agreed("2026-12-24") "the server finds the addresses it can be reached at from outside by itself, IPv6 first, asks the home router to open the way where the router allows it, and tells its devices; with no such address pictures are sent at home only"
+  see "docs/decisions.md#ARCH_P7"

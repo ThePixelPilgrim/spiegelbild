@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::ContentHash;
+use crate::links::sync_dir;
 
 /// The roots of the archive, proven to lie on one file system.
 #[derive(Debug)]
@@ -28,9 +29,9 @@ pub enum LayoutError {
 }
 
 impl Layout {
-    /// Makes the roots below `root` and proves, by renaming and linking a
-    /// probe file, that a partial upload can become a stored content and a
-    /// stored content can be linked into both trees.
+    /// Makes the roots below `root`, each flushed into its parent, and proves,
+    /// by hard-linking a probe file, that a partial upload can become a stored
+    /// content and a stored content can be linked into both trees.
     pub fn open(root: &Path) -> Result<Self, LayoutError> {
         let layout = Self {
             contents: root.join(".spiegelbild").join("contents"),
@@ -48,6 +49,10 @@ impl Layout {
                 path: dir.clone(),
                 source,
             })?;
+        }
+        // A crash on the first run must not lose the roots just made.
+        for dir in [root.join(".spiegelbild"), root.to_path_buf()] {
+            sync_dir(&dir).map_err(|source| LayoutError::NotWritable { path: dir, source })?;
         }
 
         let name = format!(".probe-{}", std::process::id());

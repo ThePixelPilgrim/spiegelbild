@@ -19,12 +19,15 @@ pub fn link_shared_entry(
     month: YearMonth,
 ) -> io::Result<PathBuf> {
     let content = layout.content_path(hash);
+    // After `ContentStore::finish` has linked a content, a leftover partial
+    // upload is the same file, so a `receive` of that hash answers `Busy`
+    // while this call runs.
     // Held to the end of the call: two senders of one content decide one place.
     let lock = File::open(&content)?;
     lock.lock()?;
 
     let note = layout.shared_note_path(hash);
-    let noted = read_note(&note);
+    let noted = read_note(&note)?;
     let dir = Path::new(&format!("{:04}", month.year)).join(format!("{:02}", month.month));
     let name = clean_component(name);
     let fresh = [dir.join(&name), dir.join(with_hash_suffix(&name, hash))];
@@ -49,14 +52,21 @@ pub fn link_shared_entry(
     ))
 }
 
-/// The place a note names, where it is a plain relative path.
-fn read_note(note: &Path) -> Option<PathBuf> {
-    let relative = PathBuf::from(fs::read_to_string(note).ok()?);
+/// The place a note names, where it is a plain relative path. No note, or a
+/// note that names no plain place, is `None`; a note that cannot be read is
+/// an error, so that no second place is decided over it.
+fn read_note(note: &Path) -> io::Result<Option<PathBuf>> {
+    let text = match fs::read_to_string(note) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let relative = PathBuf::from(text);
     let plain = relative.components().count() >= 2
         && relative
             .components()
             .all(|part| matches!(part, Component::Normal(_)));
-    plain.then_some(relative)
+    Ok(plain.then_some(relative))
 }
 
 /// Writes the note whole or not at all, and flushed.

@@ -147,3 +147,20 @@ fn a_content_that_is_not_stored_gets_no_entry_and_no_note() {
     assert!(!layout.shared_note_path(&hash).exists());
     assert!(files_below(layout.shared()).is_empty());
 }
+
+#[test]
+fn a_note_that_cannot_be_read_stops_the_call_and_makes_no_second_entry() {
+    let root = common::fresh_dir("shared-unreadable-note");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+    let note = layout.shared_note_path(&hash);
+    fs::create_dir(&note).unwrap();
+
+    let result = link_shared_entry(&layout, &hash, "IMG_1.jpg", JULY_2019);
+
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(layout.shared()).unwrap().count(), 0);
+    assert!(files_below(layout.shared()).is_empty());
+    assert!(!note.with_extension("shared-draft").exists());
+    assert!(note.is_dir());
+}

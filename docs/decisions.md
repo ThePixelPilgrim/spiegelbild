@@ -74,7 +74,9 @@ das Handy den Server, und wem muss der Server misstrauen?".
 
 **The shared tree is ordered by the date a picture was taken.** Year, then
 month, then the file name. The date comes from the picture's or video's own
-metadata, and where it has none, from the time the device reports for it.
+metadata, and where it has none, from the time the device reports for it
+(the first device that sends it, since an entry of the shared tree never
+moves).
 Two different contents with one name in one month both get an entry.
 
 Source: user, 2026-12-24, answer "Nach Aufnahmedatum".

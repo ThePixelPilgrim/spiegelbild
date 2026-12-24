@@ -85,7 +85,7 @@ fact     stored_content    about content  @disk
            "one file per content, complete, matching its hash and flushed to the disk"
            not blob
 fact     capture_time      about content
-           "when a content was taken: from the metadata in its bytes, or else the earliest time a device reported for it"
+           "when a content was taken: from the metadata in its bytes, or else the time the first device that sent it reported for it"
 fact     device_entry      about picture per device  @disk
            "a hard link to a stored content in the tree of the device that sent it, under person, device, album and name"
 fact     shared_entry      about content  @disk

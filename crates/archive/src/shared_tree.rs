@@ -1,0 +1,76 @@
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
+
+use crate::links::{create_dirs, link_at, sync_dir};
+use crate::names::{clean_component, with_hash_suffix};
+use crate::{ContentHash, Layout, YearMonth};
+
+/// Gives a stored content its one entry in the shared tree, under the year
+/// and month it was taken, or returns the entry it already has.
+///
+/// The place is written into a note beside the content before the link is
+/// made, so that a later call, or a call after a crash, finds the same
+/// place without searching the tree.
+pub fn link_shared_entry(
+    layout: &Layout,
+    hash: &ContentHash,
+    name: &str,
+    month: YearMonth,
+) -> io::Result<PathBuf> {
+    let content = layout.content_path(hash);
+    // Held to the end of the call: two senders of one content decide one place.
+    let lock = File::open(&content)?;
+    lock.lock()?;
+
+    let note = layout.shared_note_path(hash);
+    let noted = read_note(&note);
+    let dir = Path::new(&format!("{:04}", month.year)).join(format!("{:02}", month.month));
+    let name = clean_component(name);
+    let fresh = [dir.join(&name), dir.join(with_hash_suffix(&name, hash))];
+
+    for relative in noted.iter().chain(&fresh) {
+        if noted.as_ref() != Some(relative) {
+            write_note(&note, relative)?;
+        }
+        let parent = relative.parent().expect("an entry stands in a directory");
+        let path = create_dirs(layout.shared(), parent)?
+            .join(relative.file_name().expect("an entry has a name"));
+        if link_at(&content, &path)? {
+            return Ok(path);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "no free name for {name} below {}",
+            layout.shared().join(dir).display()
+        ),
+    ))
+}
+
+/// The place a note names, where it is a plain relative path.
+fn read_note(note: &Path) -> Option<PathBuf> {
+    let relative = PathBuf::from(fs::read_to_string(note).ok()?);
+    let plain = relative.components().count() >= 2
+        && relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+    plain.then_some(relative)
+}
+
+/// Writes the note whole or not at all, and flushed.
+fn write_note(note: &Path, relative: &Path) -> io::Result<()> {
+    let place = relative.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a shared path that is not UTF-8",
+        )
+    })?;
+    let draft = note.with_extension("shared-draft");
+    let mut file = File::create(&draft)?;
+    file.write_all(place.as_bytes())?;
+    file.sync_all()?;
+    fs::rename(&draft, note)?;
+    sync_dir(note.parent().expect("a note stands beside its content"))
+}

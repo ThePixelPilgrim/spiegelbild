@@ -6,10 +6,12 @@ mod hash;
 mod layout;
 mod links;
 mod names;
+mod shared_tree;
 mod store;
 
 pub use capture::{YearMonth, capture_month, name_capture_month, read_capture_month};
 pub use device_tree::{DeviceId, link_device_entry};
 pub use hash::ContentHash;
 pub use layout::{Layout, LayoutError};
+pub use shared_tree::link_shared_entry;
 pub use store::{ContentStore, FinishError, ReceiveError, Receiving};

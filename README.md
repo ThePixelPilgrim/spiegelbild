@@ -9,7 +9,8 @@ look at the directories with any program you like.
 
 The name is German for "mirror image": the archive mirrors the pictures
 your phones hold, and *Bild* is also the German word for picture. The
-mirror only ever gains pictures; one deleted on a phone stays in it.
+mirror of this software only ever gains pictures, though; one deleted on a
+phone stays in it.
 
 Status: designed, not built. The design is in [`design/`](design/), in the
 language of the system design linter `sdlint` (Bauaufsicht); the decisions

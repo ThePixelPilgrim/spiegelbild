@@ -100,7 +100,7 @@ fn bytes_that_do_not_match_the_hash_are_discarded_and_never_stored() {
     assert_eq!(
         store.received_len(&hash),
         0,
-        "the wrong bytes are kept for the next try"
+        "the wrong bytes are not discarded"
     );
 }
 
@@ -165,4 +165,92 @@ fn a_partial_upload_longer_than_the_content_starts_again() {
     receiving.write(b"short").unwrap();
     receiving.finish().unwrap();
     assert_eq!(fs::read(layout.content_path(&hash)).unwrap(), b"short");
+}
+
+#[test]
+fn refused_bytes_do_not_spoil_the_rest_of_the_transfer() {
+    let root = common::fresh_dir("store-refused-then-go-on");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let hash = hash_of(b"abc");
+
+    let mut receiving = store.receive(hash, 3).unwrap();
+    receiving.write(b"ab").unwrap();
+    assert!(receiving.write(b"cd").is_err());
+    receiving.write(b"c").unwrap();
+    receiving.finish().unwrap();
+    assert_eq!(fs::read(layout.content_path(&hash)).unwrap(), b"abc");
+}
+
+#[test]
+fn a_partial_unlinked_by_an_earlier_holder_is_received_afresh() {
+    let root = common::fresh_dir("store-unlinked-earlier");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let bytes = b"the right bytes";
+    let hash = hash_of(bytes);
+    let partial = layout.partial_path(&hash);
+
+    // An earlier holder: it locks the partial, unlinks it, and lets go.
+    let earlier = fs::File::create(&partial).unwrap();
+    earlier.lock().unwrap();
+    fs::remove_file(&partial).unwrap();
+    drop(earlier);
+
+    let mut receiving = store.receive(hash, bytes.len() as u64).unwrap();
+    assert_eq!(receiving.offset(), 0);
+    receiving.write(bytes).unwrap();
+    receiving.finish().unwrap();
+    assert_eq!(fs::read(layout.content_path(&hash)).unwrap(), bytes);
+    assert!(!partial.exists(), "the partial upload is left behind");
+}
+
+#[test]
+fn a_locked_file_no_longer_at_the_partial_path_does_not_block_a_sender() {
+    let root = common::fresh_dir("store-unlinked-locked");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let bytes = b"the right bytes";
+    let hash = hash_of(bytes);
+    let partial = layout.partial_path(&hash);
+
+    // A holder that unlinked the partial and still holds its lock.
+    let mut stale = fs::File::create(&partial).unwrap();
+    stale.lock().unwrap();
+    std::io::Write::write_all(&mut stale, b"stale bytes").unwrap();
+    fs::remove_file(&partial).unwrap();
+
+    let mut receiving = store.receive(hash, bytes.len() as u64).unwrap();
+    assert_eq!(receiving.offset(), 0);
+    receiving.write(bytes).unwrap();
+    receiving.finish().unwrap();
+    assert_eq!(fs::read(layout.content_path(&hash)).unwrap(), bytes);
+    drop(stale);
+}
+
+#[test]
+fn a_partial_left_linked_to_its_stored_content_is_removed() {
+    let root = common::fresh_dir("store-leftover-link");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let hash = hash_of(b"once");
+
+    let mut receiving = store.receive(hash, 4).unwrap();
+    receiving.write(b"once").unwrap();
+    receiving.finish().unwrap();
+    let stored = layout.content_path(&hash);
+    let inode = fs::metadata(&stored).unwrap().ino();
+    // A crash between the link and the removal of the partial upload.
+    fs::hard_link(&stored, layout.partial_path(&hash)).unwrap();
+
+    assert!(matches!(
+        store.receive(hash, 4),
+        Err(ReceiveError::AlreadyStored)
+    ));
+    assert!(
+        !layout.partial_path(&hash).exists(),
+        "the leftover partial is kept"
+    );
+    assert_eq!(fs::metadata(&stored).unwrap().ino(), inode);
+    assert_eq!(fs::read(&stored).unwrap(), b"once");
 }

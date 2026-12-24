@@ -7,6 +7,10 @@ own, and one shared tree holds hard links to the pictures of all devices,
 ordered by the month they were taken. It shows no pictures itself; you
 look at the directories with any program you like.
 
+The name is German for "mirror image": the archive mirrors the pictures
+your phones hold, and *Bild* is also the German word for picture. The
+mirror only ever gains pictures; one deleted on a phone stays in it.
+
 Status: designed, not built. The design is in [`design/`](design/), in the
 language of the system design linter `sdlint` (Bauaufsicht); the decisions
 it rests on are in [`docs/decisions.md`](docs/decisions.md).

@@ -164,3 +164,34 @@ fn a_note_that_cannot_be_read_stops_the_call_and_makes_no_second_entry() {
     assert!(!note.with_extension("shared-draft").exists());
     assert!(note.is_dir());
 }
+
+#[test]
+fn a_content_whose_directory_could_not_be_flushed_gets_no_shared_entry_until_it_can() {
+    let root = common::fresh_dir("shared-content-dir-unflushed");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+    let content = layout.content_path(&hash);
+    let Some(guard) = common::Unflushable::make(content.parent().unwrap()) else {
+        println!("skipped: runs as root");
+        return;
+    };
+
+    let first = link_shared_entry(&layout, &hash, "IMG_1.jpg", JULY_2019);
+    let below_after_first = files_below(layout.shared());
+    let second = link_shared_entry(&layout, &hash, "IMG_1.jpg", JULY_2019);
+    let below_after_second = files_below(layout.shared());
+    guard.allow_flush();
+    let third = link_shared_entry(&layout, &hash, "IMG_1.jpg", JULY_2019);
+
+    assert!(
+        first.is_err(),
+        "the flush of the content's directory failed"
+    );
+    assert!(below_after_first.is_empty(), "{below_after_first:?}");
+    assert!(
+        second.is_err(),
+        "the content's directory was never flushed, yet the retry made an entry"
+    );
+    assert!(below_after_second.is_empty(), "{below_after_second:?}");
+    assert_eq!(third.unwrap(), root.join("shared/2019/07/IMG_1.jpg"));
+}

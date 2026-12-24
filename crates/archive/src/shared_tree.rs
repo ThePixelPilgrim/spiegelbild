@@ -25,6 +25,15 @@ pub fn link_shared_entry(
     // Held to the end of the call: two senders of one content decide one place.
     let lock = File::open(&content)?;
     lock.lock()?;
+    // The content's own entry, and the note beside it, may have been made by
+    // a call that failed on the flush: flush them before anything is decided.
+    let content_dir = content.parent().expect("a content stands in a directory");
+    sync_dir(content_dir)?;
+    sync_dir(
+        content_dir
+            .parent()
+            .expect("a content directory stands in the contents root"),
+    )?;
 
     let note = layout.shared_note_path(hash);
     let noted = read_note(&note)?;

@@ -178,6 +178,23 @@ fn a_video_without_a_time_tells_nothing() {
 }
 
 #[test]
+fn a_video_from_an_unbelievably_far_future_tells_nothing() {
+    for created in [
+        u64::MAX / 2,
+        1 << 62,
+        1_000_000_000_000_000_000,
+        // July of the year 2019 + 2^32: the year cut to 32 bits is 2019.
+        135_536_080_446_993_248,
+    ] {
+        assert_eq!(
+            read_capture_month(&mut Cursor::new(mp4(created, 1, false))),
+            None,
+            "created {created}"
+        );
+    }
+}
+
+#[test]
 fn damaged_and_foreign_files_tell_nothing_and_do_not_panic() {
     let good_jpeg = jpeg(true, Some("2019:07:04 12:00:00"), None);
     let good_mp4 = mp4(SECONDS_1904_TO_1970 + 1_000_000_000, 0, true);
@@ -192,6 +209,11 @@ fn damaged_and_foreign_files_tell_nothing_and_do_not_panic() {
     lying.extend([0xFF, 0xFF, 0xFF, 0xFF]);
     lying.extend(b"moov");
     assert_eq!(read_capture_month(&mut Cursor::new(lying)), None);
+    let mut empty_mvhd = 0u32.to_be_bytes().to_vec();
+    empty_mvhd.extend(b"mvhd");
+    empty_mvhd.extend([1, 0, 0, 0, 0, 0, 0]);
+    let zero_inside_moov = [boxed(b"ftyp", b"isom"), boxed(b"moov", &empty_mvhd)].concat();
+    assert_eq!(read_capture_month(&mut Cursor::new(zero_inside_moov)), None);
     assert_eq!(
         read_capture_month(&mut Cursor::new(b"\x89PNG\r\n\x1a\n rest".to_vec())),
         None

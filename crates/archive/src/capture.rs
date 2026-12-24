@@ -11,7 +11,6 @@ pub struct YearMonth {
 
 impl YearMonth {
     /// The month, in UTC, of a time in seconds since 1970.
-    /// The month, in UTC, of a time in seconds since 1970.
     pub fn from_unix(seconds: i64) -> Self {
         // Days to a civil date, after Howard Hinnant's algorithm.
         let days = seconds.div_euclid(86_400) + 719_468;
@@ -28,7 +27,7 @@ impl YearMonth {
         };
         let year = year_of_era + era * 400 + i64::from(month <= 2);
         Self {
-            year: year as i32,
+            year: i32::try_from(year).unwrap_or(i32::MAX),
             month: month as u8,
         }
     }

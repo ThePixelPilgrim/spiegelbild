@@ -7,3 +7,5 @@ language 2
 
 source root
   requires "docs/decisions.md"
+  requires "Cargo.toml"
+  requires "crates/archive/src/lib.rs"

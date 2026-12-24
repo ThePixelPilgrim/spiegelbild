@@ -5,6 +5,7 @@ language 2
 component StorageLayout
   for      "the archive's trees lie where the operator said, and can be linked to each other"
   see      ARCH_D1
+  at       "crates/archive/src/layout.rs#Layout"
   needs    archive_config
   owns     archive_layout   derives from archive_config
   decides  archive_refused  from archive_layout
@@ -89,14 +90,18 @@ component Receiver
 
   promises restart_keeps(partial_upload)
   promises "bytes go from the connection to the disk as they come; memory does not grow with the size of a content"
+    at "crates/archive/src/store.rs#Receiving"
   promises "received bytes survive a broken connection, a restart of the server and a restart of the phone, and are kept for the next try"
   promises "two devices that send one content at the same time end in one stored content and no damaged one"
+    at "crates/archive/src/store.rs#Receiving"
   promises "a partial upload is in no tree and is seen by no program that reads the archive"
+    at "crates/archive/src/store.rs#Receiving"
   unsaid   where partial uploads lie, when an abandoned one is cleared away, the flush policy while receiving
 
 component ContentStore
   for      "every distinct content is on the disk once, whole and unchanged for good"
   see      ARCH_D5, ARCH_D3
+  at       "crates/archive/src/store.rs#ContentStore"
   needs    partial_upload, archive_layout
   owns     stored_content  derives from partial_upload, archive_layout
 
@@ -111,6 +116,7 @@ component ContentStore
 component CaptureTime
   for      "a picture stands in the shared tree under the month it was taken, not the month it arrived"
   see      ARCH_D7
+  at       "crates/archive/src/capture.rs#capture_month"
   needs    stored_content, offer
   owns     capture_time  derives from stored_content, offer
 
@@ -122,6 +128,7 @@ component CaptureTime
 component DeviceTree
   for      "the pictures of one device are found together, apart from every other device's, under the names the device knows them by"
   see      ARCH_D1, ARCH_D9
+  at       "crates/archive/src/device_tree.rs#link_device_entry"
   needs    offer, authenticated_peer, device_identity, stored_content, archive_layout
   owns     device_entry  derives from own offer, authenticated_peer, device_identity, stored_content, archive_layout
   decides  picture_in_device_tree  from device_entry
@@ -137,6 +144,7 @@ component DeviceTree
 component SharedTree
   for      "the pictures of all devices are seen together in one tree, each once"
   see      ARCH_D1, ARCH_D5, ARCH_D7
+  at       "crates/archive/src/shared_tree.rs#link_shared_entry"
   needs    stored_content, capture_time, archive_layout
   owns     shared_entry  derives from stored_content, capture_time, archive_layout
   decides  picture_in_shared_tree  from shared_entry

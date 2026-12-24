@@ -2503,7 +2503,7 @@ git commit -m "archive_picture: both entries for a stored content; the design na
 ## What this plan leaves to the next ones
 
 - **Unbuilt promises of the built components.** The components above get a place, their single promises do not (but three of `Receiver`). A promise gets its place, and a test its claim `// sdlint: proves …`, when a reviewer has read the test against the promise; that review is the first task of the next plan.
-- **A resumed transfer hashes the received part again.** `ContentStore::receive` reads the partial upload once to rebuild the running hash, since the hash state is not kept on disk. The design's promise "storing reads no content a second time" holds for a transfer that did not break. Whether that is a departure the design should name with `accepts` is the user's to say.
+- **A resumed transfer hashes the received part again.** `ContentStore::receive` reads the partial upload once to rebuild the running hash, since the hash state is not kept on disk. The design's promise "storing reads no content a second time" holds for a transfer that did not break. The design names this as the accepted departure `resume_rehash` of `ContentStore` (user, 2026-12-24).
 - **HEIC, PNG and other formats** stand under the date of their name or the reported time.
 - **File names longer than the file system allows** make the link fail with the system's error; shortening them is not built.
 - **Clearing away abandoned partial uploads** is not built.

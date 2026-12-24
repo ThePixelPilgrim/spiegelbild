@@ -105,6 +105,7 @@ component ContentStore
   promises "the hash is computed while the bytes are received; storing reads no content a second time"
   promises "a content is flushed to the disk before it counts as stored, and is never written again afterwards"
   promises "the bytes stored are the bytes sent: the server recompresses, rotates and strips nothing"
+  accepts  resume_rehash "a transfer that broke off has its received part read once more when it goes on, to rebuild the running hash"
   unsaid   whether stored contents have a tree of their own or are found through the shared tree, the hash function
 
 component CaptureTime

@@ -2,6 +2,8 @@
 
 mod hash;
 mod layout;
+mod store;
 
 pub use hash::ContentHash;
 pub use layout::{Layout, LayoutError};
+pub use store::{ContentStore, FinishError, ReceiveError, Receiving};

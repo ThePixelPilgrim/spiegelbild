@@ -1,4 +1,3 @@
-#![allow(dead_code)] // used from Task 5 on
 use std::path::PathBuf;
 
 use crate::ContentHash;

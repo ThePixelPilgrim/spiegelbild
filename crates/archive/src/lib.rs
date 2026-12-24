@@ -1,5 +1,6 @@
 //! The archive of Spiegelbild on disk.
 
+mod capture;
 mod device_tree;
 mod hash;
 mod layout;
@@ -7,6 +8,7 @@ mod links;
 mod names;
 mod store;
 
+pub use capture::{YearMonth, capture_month, name_capture_month, read_capture_month};
 pub use device_tree::{DeviceId, link_device_entry};
 pub use hash::ContentHash;
 pub use layout::{Layout, LayoutError};

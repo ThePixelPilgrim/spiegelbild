@@ -2507,3 +2507,14 @@ git commit -m "archive_picture: both entries for a stored content; the design na
 - **HEIC, PNG and other formats** stand under the date of their name or the reported time.
 - **File names longer than the file system allows** make the link fail with the system's error; shortening them is not built.
 - **Clearing away abandoned partial uploads** is not built.
+
+## After the build: what the reviews left for later
+
+The plan was built on the branch `archive-on-disk` on 2026-12-24: eight tasks, each reviewed, then one review of the whole branch. The code departs from the code blocks above where a review found a defect; the code and its tests are the truth, the blocks above are how it started. What the reviews found and what was repaired:
+
+- **Repaired:** the lock of a partial upload is checked against the file its path names; a transfer is poisoned after a failed write; a partial with a second hard link is never written to; a note that cannot be read or names no plain place stops the call instead of being replaced; every directory a link, a note or a content was made in is flushed again on a retry, so that `Ok` from `archive_picture` means on the disk for good; the roots are flushed when made; a huge video timestamp no longer wraps into a believable year.
+- **For the pairing plan (`DeviceRegistry`):** two names that clean to the same path component (`"Pixel"` and `"Pixel "`, `"a/b"` and `"a_b"`) would share one device tree. Uniqueness must be checked on the cleaned names.
+- **For the connection plan (`Reception`, `Confirmation`):** a file standing where a later album directory should go makes every picture of that album fail; a name longer than the file system allows can never be archived. Both need an answer the phone can act on. Before receivers run side by side, the lock of `ContentStore::receive` gets a threaded stress test: its repair has no test that failed first, since the race cannot be provoked from one thread.
+- **Hardening against things only another program could put into the archive:** a symlink at a partial upload's path is followed; `Receiving::finish` accepts a file already at the content's path without checking it is the one it verified (unreachable from this crate alone); `create_dirs` accepts a file or symlink where it wants a directory.
+- **Small:** `Layout::open` with an empty path fails at the flush; `ContentHash::of_reader` does not try again on `Interrupted`; reading the capture month has no limit on the number of boxes of a video; JPEG fill bytes before the EXIF block lose the EXIF date (the name or the reported time is used).
+

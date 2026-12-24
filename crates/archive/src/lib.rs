@@ -2,6 +2,7 @@
 
 mod hash;
 mod layout;
+mod names;
 mod store;
 
 pub use hash::ContentHash;

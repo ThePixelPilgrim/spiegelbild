@@ -1,9 +1,9 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-use spiegelbild_archive::{ContentHash, ContentStore, FinishError, Layout, ReceiveError};
+use spiegelbild_archive::{ContentHash, ContentStore, FinishError, Held, Layout, ReceiveError};
 
 fn hash_of(bytes: &[u8]) -> ContentHash {
     ContentHash::of_reader(bytes).unwrap().0
@@ -274,4 +274,213 @@ fn a_partial_that_is_a_second_link_to_another_file_is_never_written_to() {
         result.map(|receiving| receiving.offset())
     );
     assert_eq!(fs::read(&other).unwrap(), b"bytes of some other file");
+}
+
+/// A partial upload of the first `n` bytes of `bytes`, as a broken transfer
+/// leaves it.
+fn leave_partial(store: &ContentStore<'_>, bytes: &[u8], n: usize) -> ContentHash {
+    let hash = hash_of(bytes);
+    let mut receiving = store.receive(hash, bytes.len() as u64).unwrap();
+    receiving.write(&bytes[..n]).unwrap();
+    drop(receiving);
+    hash
+}
+
+#[test]
+fn a_look_up_of_a_content_never_sent_finds_nothing_received() {
+    let root = common::fresh_dir("store-look-up-nothing");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let hash = hash_of(b"never sent");
+
+    assert_eq!(store.look_up(&hash, 10).unwrap(), Held::Received(0));
+    assert!(
+        !layout.partial_path(&hash).exists(),
+        "the look-up made a partial upload"
+    );
+}
+
+#[test]
+fn a_look_up_of_a_partial_upload_finds_its_length() {
+    let root = common::fresh_dir("store-look-up-partial");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let bytes = vec![7u8; 5000];
+    let hash = leave_partial(&store, &bytes, 1234);
+
+    assert_eq!(store.look_up(&hash, 5000).unwrap(), Held::Received(1234));
+}
+
+#[test]
+fn a_look_up_of_a_stored_content_finds_it_stored() {
+    let root = common::fresh_dir("store-look-up-stored");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let bytes = b"stored once";
+    let hash = leave_partial(&store, bytes, 0);
+    let mut receiving = store.receive(hash, bytes.len() as u64).unwrap();
+    receiving.write(bytes).unwrap();
+    receiving.finish().unwrap();
+
+    assert_eq!(
+        store.look_up(&hash, bytes.len() as u64).unwrap(),
+        Held::Stored
+    );
+}
+
+#[test]
+fn a_stored_content_with_a_partial_upload_left_beside_it_is_stored() {
+    let root = common::fresh_dir("store-look-up-stored-and-partial");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let bytes = b"stored once";
+    let hash = hash_of(bytes);
+    let mut receiving = store.receive(hash, bytes.len() as u64).unwrap();
+    receiving.write(bytes).unwrap();
+    receiving.finish().unwrap();
+    // A crash between the link and the removal of the partial upload.
+    fs::hard_link(layout.content_path(&hash), layout.partial_path(&hash)).unwrap();
+
+    assert_eq!(
+        store.look_up(&hash, bytes.len() as u64).unwrap(),
+        Held::Stored
+    );
+    assert!(
+        layout.partial_path(&hash).exists(),
+        "the look-up changed the disk"
+    );
+}
+
+#[test]
+fn a_partial_upload_longer_than_the_offered_size_counts_as_nothing_received() {
+    let root = common::fresh_dir("store-look-up-overlong");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let hash = hash_of(b"short");
+    fs::write(layout.partial_path(&hash), b"far too many bytes").unwrap();
+
+    assert_eq!(store.look_up(&hash, 5).unwrap(), Held::Received(0));
+    assert_eq!(
+        fs::read(layout.partial_path(&hash)).unwrap(),
+        b"far too many bytes",
+        "the look-up changed the partial upload"
+    );
+}
+
+#[test]
+fn a_partial_upload_that_no_one_may_open_is_looked_up_all_the_same() {
+    let root = common::fresh_dir("store-look-up-unreadable");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let size = 64 * 1024 * 1024;
+    let hash = hash_of(b"a video of 64 MiB");
+    let partial = layout.partial_path(&hash);
+    // A sparse partial of 64 MiB less one byte that no read can open: the
+    // look-up must find its length without opening or reading it.
+    fs::File::create(&partial)
+        .unwrap()
+        .set_len(size - 1)
+        .unwrap();
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&partial).is_ok() {
+        eprintln!("skipped: this process opens any file (root)");
+        return;
+    }
+
+    let held = store.look_up(&hash, size);
+    fs::set_permissions(&partial, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(held.unwrap(), Held::Received(size - 1));
+}
+
+#[test]
+fn a_look_up_that_cannot_look_is_an_error_and_not_nothing_received() {
+    let root = common::fresh_dir("store-look-up-error");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let bytes = vec![7u8; 100];
+    let hash = leave_partial(&store, &bytes, 50);
+    let partial_dir = layout.partial_path(&hash).parent().unwrap().to_path_buf();
+    // A directory that may be listed but not searched: no stat in it works.
+    fs::set_permissions(&partial_dir, fs::Permissions::from_mode(0o600)).unwrap();
+    let blind = fs::metadata(layout.partial_path(&hash)).is_err();
+
+    let held = store.look_up(&hash, 100);
+    fs::set_permissions(&partial_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    if !blind {
+        eprintln!("skipped: this process searches any directory (root)");
+        return;
+    }
+    assert!(held.is_err(), "{held:?}");
+}
+
+#[test]
+fn senders_of_one_content_at_once_end_in_one_stored_content() {
+    const SENDERS: usize = 8;
+    const ROUNDS: u32 = 100;
+    let root = common::fresh_dir("store-senders-at-once");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+
+    for round in 0..ROUNDS {
+        // A fresh content every round, of a size that differs from round to round.
+        let bytes: Vec<u8> = (0..20_000 + round * 37)
+            .map(|i| (i.wrapping_mul(31).wrapping_add(round) % 251) as u8)
+            .collect();
+        let hash = hash_of(&bytes);
+        let start = std::sync::Barrier::new(SENDERS);
+
+        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let senders: Vec<_> = (0..SENDERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        // A sender told to wait tries again at once, so that
+                        // tries fall on every moment of another's finish.
+                        loop {
+                            match store.receive(hash, bytes.len() as u64) {
+                                Ok(mut receiving) => {
+                                    let from = receiving.offset() as usize;
+                                    for piece in bytes[from..].chunks(4096) {
+                                        receiving
+                                            .write(piece)
+                                            .map_err(|e| format!("write: {e}"))?;
+                                    }
+                                    return receiving
+                                        .finish()
+                                        .map_err(|e| format!("finish: {e:?}"));
+                                }
+                                Err(ReceiveError::AlreadyStored) => return Ok(()),
+                                Err(ReceiveError::Busy) => std::thread::yield_now(),
+                                Err(ReceiveError::Io(error)) => {
+                                    return Err(format!("receive: {error}"));
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect();
+            senders.into_iter().map(|s| s.join().unwrap()).collect()
+        });
+
+        for result in &results {
+            assert!(result.is_ok(), "round {round}: a sender got {result:?}");
+        }
+        let stored = layout.content_path(&hash);
+        assert_eq!(fs::read(&stored).unwrap(), bytes, "round {round}");
+        assert_eq!(
+            fs::metadata(&stored).unwrap().nlink(),
+            1,
+            "round {round}: the content is linked more than once"
+        );
+        assert!(
+            !layout.partial_path(&hash).exists(),
+            "round {round}: a partial upload is left behind"
+        );
+    }
+    let partial_dir = layout
+        .partial_path(&hash_of(b""))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert_eq!(fs::read_dir(partial_dir).unwrap().count(), 0);
 }

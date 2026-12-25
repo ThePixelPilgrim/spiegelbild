@@ -36,6 +36,16 @@ pub enum ReceiveError {
     Io(io::Error),
 }
 
+/// What the archive holds of a content, as a look-up finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// The content is stored; no byte of it is needed.
+    Stored,
+    /// The content is not stored; this many of its first bytes are received
+    /// (0 when there is no partial upload).
+    Received(u64),
+}
+
 #[derive(Debug)]
 pub enum FinishError {
     /// Fewer bytes than the content has; the partial upload is kept.
@@ -64,6 +74,25 @@ impl<'a> ContentStore<'a> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
+    }
+
+    /// What the archive holds of a content offered with `size` bytes, found
+    /// by two `stat` calls: no file is opened, no lock taken, no content and
+    /// no directory read, nothing changed. A stored content is stored, even
+    /// with a partial upload left beside it; a partial upload longer than
+    /// `size` counts as nothing received, as `receive` starts it again. An
+    /// error in looking is an error, not "not stored".
+    pub fn look_up(&self, hash: &ContentHash, size: u64) -> io::Result<Held> {
+        if self.is_stored(hash)? {
+            return Ok(Held::Stored);
+        }
+        let received = match fs::metadata(self.layout.partial_path(hash)) {
+            Ok(partial) if partial.len() <= size => partial.len(),
+            Ok(_) => 0,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        Ok(Held::Received(received))
     }
 
     pub fn received_len(&self, hash: &ContentHash) -> u64 {

@@ -78,6 +78,7 @@ component Reception
   promises "a content that is stored is never asked for, whichever device stored it"
   promises "a content that is partly received is asked for from the first byte the server lacks"
   promises "the answer to a batch costs one look-up per picture and reads no tree and no file contents"
+    at "crates/archive/src/store.rs#ContentStore::look_up"
   promises "the answer tells a device whether bytes are needed and from where, and nothing of who sent a content, under which name, or what else is stored"
     see ARCH_P4
   unsaid   how a stored content is found by its hash, the wire encoding

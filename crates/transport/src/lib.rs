@@ -13,6 +13,6 @@ mod tls;
 pub use keys::{KeyError, KeyPair, PublicKey, RandomUnavailable, fill_random};
 pub use quic::{
     Admitted, ConfigFailed, ConnectFailed, Connected, DeviceEnd, NotAdmitted, Prefix, SMALL_WINDOW,
-    ServerEnd,
+    ServerEnd, in_words,
 };
 pub use tls::{Judge, Protocol, Verdict, Verdicts};

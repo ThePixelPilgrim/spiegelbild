@@ -43,6 +43,8 @@ const SERVER_NAME: &str = "spiegelbild";
 const REFUSED: VarInt = VarInt::from_u32(close::REFUSED);
 const BUSY: VarInt = VarInt::from_u32(close::BUSY);
 const SERVER_FAULT: VarInt = VarInt::from_u32(close::SERVER_FAULT);
+const REPLACED: VarInt = VarInt::from_u32(close::REPLACED);
+const DONE: VarInt = VarInt::from_u32(close::DONE);
 
 /// The receive window of one stream.
 const STREAM_WINDOW: u64 = 1 << 20;
@@ -415,7 +417,7 @@ impl DeviceEnd {
     ) -> Result<Connected, ConnectFailed> {
         let connection = endpoint
             .connect_with(self.config.clone(), server, SERVER_NAME)
-            .map_err(|e| ConnectFailed::Lost(e.to_string()))?
+            .map_err(|e| ConnectFailed::Lost(connect_error_in_words(&e)))?
             .await
             .map_err(ConnectFailed::from)?;
         let (send, recv) = connection.open_bi().await.map_err(ConnectFailed::from)?;
@@ -450,8 +452,49 @@ pub enum ConnectFailed {
     /// began (it cannot read its registry, say); trying again later may
     /// succeed. Nothing says the device is not paired.
     ServerFault,
-    /// The connection could not be made or was lost, for another reason.
+    /// Admitted, and closed before the grant because a newer connection of
+    /// this device took its place.
+    Replaced,
+    /// Admitted, and closed before the grant with nothing wrong (the
+    /// server stops, say); the server's reason.
+    Ended(String),
+    /// The connection could not be made or was lost, for another reason,
+    /// in words of our own ([`in_words`]).
     Lost(String),
+}
+
+/// How a connection ended, in our own words for a person: a part of a
+/// sentence, without quinn's wording.
+pub fn in_words(error: &ConnectionError) -> String {
+    match error {
+        ConnectionError::VersionMismatch => {
+            "the server and this phone have no version of QUIC in common".into()
+        }
+        ConnectionError::TransportError(_) => "the server sent what this phone cannot take".into(),
+        ConnectionError::ConnectionClosed(_) => {
+            "the server closed the connection for a fault on the network".into()
+        }
+        ConnectionError::ApplicationClosed(close) => {
+            format!(
+                "the server closed the connection for a reason this app does not know (number {})",
+                close.error_code
+            )
+        }
+        ConnectionError::Reset => "the server restarted or dropped the connection".into(),
+        ConnectionError::TimedOut => "no answer in time".into(),
+        ConnectionError::LocallyClosed => "this app closed the connection".into(),
+        ConnectionError::CidsExhausted => "this phone could not begin one more connection".into(),
+    }
+}
+
+/// Why a connection could not even be begun, in our own words.
+fn connect_error_in_words(error: &quinn::ConnectError) -> String {
+    match error {
+        quinn::ConnectError::InvalidRemoteAddress(at) => {
+            format!("the address {at} cannot be connected to")
+        }
+        _ => "this phone could not begin a connection".into(),
+    }
 }
 
 /// Whether `code` carries a TLS alert (RFC 9001, 4.8).
@@ -490,7 +533,15 @@ impl From<ConnectionError> for ConnectFailed {
             ConnectionError::ApplicationClosed(ref close) if close.error_code == SERVER_FAULT => {
                 ConnectFailed::ServerFault
             }
-            other => ConnectFailed::Lost(other.to_string()),
+            // A newer connection of this device took this one's place, or
+            // the server ended it, while the grant was still to come.
+            ConnectionError::ApplicationClosed(ref close) if close.error_code == REPLACED => {
+                ConnectFailed::Replaced
+            }
+            ConnectionError::ApplicationClosed(ref close) if close.error_code == DONE => {
+                ConnectFailed::Ended(String::from_utf8_lossy(&close.reason).into_owned())
+            }
+            other => ConnectFailed::Lost(in_words(&other)),
         }
     }
 }
@@ -511,6 +562,10 @@ impl fmt::Display for ConnectFailed {
                 f,
                 "the peer did not prove the server's key; it is not the server this device was paired with"
             ),
+            ConnectFailed::Replaced => {
+                write!(f, "another connection of this device took this one's place")
+            }
+            ConnectFailed::Ended(reason) => write!(f, "the server ended the connection: {reason}"),
             ConnectFailed::Lost(reason) => write!(f, "no connection to the server: {reason}"),
         }
     }

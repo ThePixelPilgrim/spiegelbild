@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use spiegelbild_transport::quinn::{self, ConnectionError, ReadError, VarInt, WriteError};
-use spiegelbild_transport::{ConnectFailed, DeviceEnd, Protocol, PublicKey};
+use spiegelbild_transport::{ConnectFailed, DeviceEnd, Protocol, PublicKey, in_words};
 use spiegelbild_wire::{
     Action, DeviceSession, Ending, Handle, Limits, Picture, ProtocolError, close,
 };
@@ -327,15 +327,7 @@ pub async fn connect(
                 within.as_millis()
             )));
         }
-        Ok(connected) => connected.map_err(|failed| match failed {
-            ConnectFailed::Refused => Closed::Refused,
-            ConnectFailed::NotTheServer => Closed::NotTheServer,
-            ConnectFailed::Busy => Closed::Busy,
-            ConnectFailed::ServerFault => {
-                Closed::ServerFault("the server failed before the session began".into())
-            }
-            ConnectFailed::Lost(why) => Closed::Unreachable(why),
-        })?,
+        Ok(connected) => connected.map_err(connect_failed)?,
     };
     let (pictures, offered) = mpsc::channel(1);
     let (to_caller, events) = mpsc::unbounded_channel();
@@ -449,8 +441,23 @@ impl Connection {
     }
 }
 
+/// Why a connection was not had, from the transport's failure.
+pub(crate) fn connect_failed(failed: ConnectFailed) -> Closed {
+    match failed {
+        ConnectFailed::Refused => Closed::Refused,
+        ConnectFailed::NotTheServer => Closed::NotTheServer,
+        ConnectFailed::Busy => Closed::Busy,
+        ConnectFailed::ServerFault => {
+            Closed::ServerFault("the server failed before the session began".into())
+        }
+        ConnectFailed::Replaced => Closed::Replaced,
+        ConnectFailed::Ended(why) => Closed::Ended(why),
+        ConnectFailed::Lost(why) => Closed::Unreachable(why),
+    }
+}
+
 /// Why the connection ended, from how quinn says it closed.
-fn closed_by(error: ConnectionError) -> Closed {
+pub(crate) fn closed_by(error: ConnectionError) -> Closed {
     match error {
         ConnectionError::LocallyClosed => Closed::Done,
         ConnectionError::ApplicationClosed(ref app) => {
@@ -462,10 +469,10 @@ fn closed_by(error: ConnectionError) -> Closed {
                 Ok(close::SERVER_FAULT) => Closed::ServerFault(reason),
                 Ok(close::DONE) => Closed::Ended(reason),
                 Ok(close::REPLACED) => Closed::Replaced,
-                _ => Closed::Lost(error.to_string()),
+                _ => Closed::Lost(in_words(&error)),
             }
         }
-        other => Closed::Lost(other.to_string()),
+        other => Closed::Lost(in_words(&other)),
     }
 }
 

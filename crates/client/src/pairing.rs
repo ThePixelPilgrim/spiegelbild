@@ -829,6 +829,11 @@ async fn attempt(
                 ConnectFailed::Refused => not_sent(PairingFailed::NoSuchOffer),
                 ConnectFailed::Busy => not_sent(PairingFailed::Busy),
                 ConnectFailed::ServerFault => not_sent(PairingFailed::ServerFault),
+                // Closed before the grant, so nothing was sent: the server
+                // stops, or (not for a pairing, which no server replaces)
+                // took a newer connection.
+                ConnectFailed::Ended(why) => not_sent(PairingFailed::Ended(why)),
+                ConnectFailed::Replaced => not_sent(PairingFailed::Lost),
                 ConnectFailed::Lost(_) => Attempt::NoAnswer,
             };
         }
@@ -967,6 +972,37 @@ mod tests {
             Closed::NotPaired,
             Closed::BadRecord,
             Closed::PairingUnderWay,
+        ]
+        .into_iter()
+        .chain(connection_errors().into_iter().flat_map(|error| {
+            [
+                crate::connection::closed_by(error.clone()),
+                crate::connection::connect_failed(ConnectFailed::from(error)),
+            ]
+        }))
+        .collect()
+    }
+
+    /// Every kind of `ConnectionError` quinn gives, as the server or the
+    /// network bring them about.
+    fn connection_errors() -> Vec<quinn::ConnectionError> {
+        use quinn::{ConnectionError as E, TransportErrorCode, VarInt};
+        vec![
+            E::VersionMismatch,
+            E::TransportError(TransportErrorCode::PROTOCOL_VIOLATION.into()),
+            E::ConnectionClosed(quinn::ConnectionClose {
+                error_code: TransportErrorCode::INTERNAL_ERROR,
+                frame_type: None,
+                reason: b"gone"[..].into(),
+            }),
+            E::ApplicationClosed(quinn::ApplicationClose {
+                error_code: VarInt::from_u32(97),
+                reason: b"whatever"[..].into(),
+            }),
+            E::Reset,
+            E::TimedOut,
+            E::LocallyClosed,
+            E::CidsExhausted,
         ]
     }
 

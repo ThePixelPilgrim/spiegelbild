@@ -1446,3 +1446,57 @@ fn a_stream_for_a_picture_already_received_is_stopped() {
         test.stop().await;
     });
 }
+
+// ---- after the re-review: a close between handshake and grant -------------
+
+impl Fake {
+    /// Admits the device and closes its connection with `code` and
+    /// `reason` before the grant: as a server does that replaces the
+    /// connection, or stops, while the grant is still to come.
+    async fn close_before_grant(&self, code: u32, reason: &[u8]) {
+        loop {
+            let incoming = self.endpoint.accept().await.expect("an attempt");
+            match self.end.admit(incoming).await {
+                Ok(admitted) => {
+                    admitted
+                        .connection
+                        .close(quinn::VarInt::from_u32(code), reason);
+                    return;
+                }
+                Err(spiegelbild_transport::NotAdmitted::Retried) => continue,
+                Err(other) => panic!("not admitted: {other}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_connection_replaced_or_ended_before_its_grant_is_told_so_and_not_as_unreachable() {
+    run(async {
+        let dir = fresh_dir("closed-before-grant");
+        let phone = Identity::load_or_make(&dir).unwrap();
+        for (code, reason, expected) in [
+            (close::REPLACED, &b""[..], Closed::Replaced),
+            (
+                close::DONE,
+                &b"the server stops"[..],
+                Closed::Ended("the server stops".into()),
+            ),
+        ] {
+            let fake = Fake::new();
+            let serving = fake.close_before_grant(code, reason);
+            let device = connect(
+                &phone,
+                fake.key,
+                fake.addr(),
+                Files::new(&[]),
+                Settings::default(),
+            );
+            let ((), connected) = within("both ends", async { both(serving, device).await }).await;
+            match connected {
+                Err(closed) => assert_eq!(closed, expected),
+                Ok(_) => panic!("connected, not {expected:?}"),
+            }
+        }
+    });
+}

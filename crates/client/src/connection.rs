@@ -2,8 +2,8 @@
 //!
 //! One task drives the [`DeviceSession`]; it does no input or output
 //! itself and waits for nothing but the next thing that happened. Around
-//! it, on the runtime: a task reads the server's control stream (every
-//! byte is handed in: the machine takes all of it), one writes the
+//! it, on the runtime: a task reads the server's control stream (one chunk
+//! at a time, the next once the machine took the last), one writes the
 //! device's, one waits for the connection's end, and one carries each
 //! upload stream (opens it, writes its header and bytes, finishes or
 //! resets it, and resets it when the server stops it). Content is read
@@ -19,6 +19,7 @@ use std::fmt;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -33,7 +34,9 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use crate::identity::Identity;
 
 /// Where the contents of the pictures are read. Called on a thread that may
-/// block, for one picture at a time per upload.
+/// block, for one picture at a time per upload. A read that fails or
+/// panics gives its picture up: it ends as offered again later. A read
+/// that never returns holds its upload, and the runtime's shutdown.
 pub trait Source: Send + Sync + 'static {
     /// Reads up to `buf.len()` bytes of the content of picture `handle`
     /// from byte `from` into `buf`; how many. Fewer may be given; none
@@ -52,6 +55,9 @@ pub struct Settings {
     pub waiting: usize,
     /// The most bytes of one read from the [`Source`].
     pub read: usize,
+    /// How long `connect` waits for the server's answer before it gives
+    /// [`Closed::Unreachable`].
+    pub connect_within: std::time::Duration,
 }
 
 impl Default for Settings {
@@ -61,7 +67,32 @@ impl Default for Settings {
             limits,
             waiting: limits.offer.min(limits.unsettled),
             read: 64 * 1024,
+            connect_within: std::time::Duration::from_secs(30),
         }
+    }
+}
+
+impl Settings {
+    /// Settings with which the session cannot work are refused before
+    /// anything is sent.
+    fn check(&self) -> Result<(), Closed> {
+        if self.waiting == 0 {
+            return Err(Closed::Unworkable(
+                "at least one picture must be able to wait".into(),
+            ));
+        }
+        if self.read == 0 {
+            return Err(Closed::Unworkable(
+                "a read must take at least one byte".into(),
+            ));
+        }
+        if !self.limits.workable() {
+            return Err(Closed::Unworkable(format!(
+                "the limits {:?} cannot work together",
+                self.limits
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -87,7 +118,10 @@ pub enum Closed {
     Refused,
     /// The server is busy; try again shortly.
     Busy,
-    /// The server cannot be reached.
+    /// The server cannot be reached: no answer within
+    /// [`Settings::connect_within`], no answer before the transport's idle
+    /// time (30 s) ran out, no socket, or the handshake broke off for
+    /// another reason than a refusal or a wrong key.
     Unreachable(String),
     /// The connection was lost.
     Lost(String),
@@ -95,6 +129,9 @@ pub enum Closed {
     ServerError(ProtocolError),
     /// The server found this device breaking the protocol; its words.
     DeviceError(String),
+    /// The settings or the transport's configuration cannot work; nothing
+    /// was sent.
+    Unworkable(String),
 }
 
 impl fmt::Display for Closed {
@@ -116,26 +153,74 @@ impl fmt::Display for Closed {
             Closed::DeviceError(why) => {
                 write!(f, "the server says this device broke the protocol: {why}")
             }
+            Closed::Unworkable(why) => write!(f, "the connection cannot work: {why}"),
         }
     }
 }
 
 /// An open sync connection. Pictures are handed in with
 /// [`offer`](Connection::offer); [`next`](Connection::next) gives each
-/// picture's ending and, last, why the connection closed. Dropping it
-/// closes the connection.
+/// picture's ending and, last, why the connection closed. It parts into
+/// its two halves with [`split`](Connection::split), for two tasks or
+/// threads side by side.
 ///
-/// The endings wait for [`next`](Connection::next) without a bound of
-/// their own: one per picture handed in, which the caller bounds.
+/// Every picture handed in ends exactly once before [`Event::Closed`],
+/// however the connection ends; an [`offer`](Connection::offer) after the
+/// end gives the picture back. The endings wait for
+/// [`next`](Connection::next) without a bound of their own: one per picture
+/// handed in, which the caller bounds.
 pub struct Connection {
+    offering: Offering,
+    events: Events,
+}
+
+/// The half of a connection that hands in pictures. Dropping it hands in
+/// no more; the connection goes on.
+#[derive(Clone)]
+pub struct Offering {
     pictures: mpsc::Sender<Picture>,
+    connection: quinn::Connection,
+}
+
+/// The half of a connection that gives its events. Dropping it closes the
+/// connection: nobody hears its endings any more.
+pub struct Events {
     events: UnboundedReceiver<Event>,
     connection: quinn::Connection,
 }
 
-impl Drop for Connection {
+impl Drop for Events {
     fn drop(&mut self) {
-        self.close();
+        close_done(&self.connection);
+    }
+}
+
+fn close_done(connection: &quinn::Connection) {
+    connection.close(VarInt::from_u32(close::DONE), b"the device is done");
+}
+
+impl Offering {
+    /// Hands in a picture to offer; waits while the session has no room.
+    /// Given back when the connection has ended.
+    pub async fn offer(&self, picture: Picture) -> Result<(), Picture> {
+        self.pictures.send(picture).await.map_err(|e| e.0)
+    }
+
+    /// Ends the connection: see [`Connection::close`].
+    pub fn close(&self) {
+        close_done(&self.connection);
+    }
+}
+
+impl Events {
+    /// The next event; `None` after [`Event::Closed`].
+    pub async fn next(&mut self) -> Option<Event> {
+        self.events.recv().await
+    }
+
+    /// Ends the connection: see [`Connection::close`].
+    pub fn close(&self) {
+        close_done(&self.connection);
     }
 }
 
@@ -152,23 +237,27 @@ pub async fn connect(
     source: Arc<dyn Source>,
     settings: Settings,
 ) -> Result<Connection, Closed> {
+    settings.check()?;
     let end = DeviceEnd::new(identity.keys(), server, Protocol::Sync)
-        .map_err(|error| Closed::Unreachable(error.to_string()))?;
+        .map_err(|error| Closed::Unworkable(error.to_string()))?;
     let unspecified = match at.ip() {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
     let endpoint = quinn::Endpoint::client(SocketAddr::new(unspecified, 0))
-        .map_err(|error| Closed::Unreachable(error.to_string()))?;
-    let connected = end
-        .connect(&endpoint, at)
-        .await
-        .map_err(|failed| match failed {
+        .map_err(|error| Closed::Unreachable(format!("no socket: {error}")))?;
+    let within = settings.connect_within;
+    let connected = match tokio::time::timeout(within, end.connect(&endpoint, at)).await {
+        Err(_) => {
+            return Err(Closed::Unreachable(format!("no answer within {within:?}")));
+        }
+        Ok(connected) => connected.map_err(|failed| match failed {
             ConnectFailed::Refused => Closed::Refused,
             ConnectFailed::NotTheServer => Closed::NotTheServer,
             ConnectFailed::Busy => Closed::Busy,
             ConnectFailed::Lost(why) => Closed::Unreachable(why),
-        })?;
+        })?,
+    };
     let (pictures, offered) = mpsc::channel(1);
     let (to_caller, events) = mpsc::unbounded_channel();
     let connection = connected.connection.clone();
@@ -176,9 +265,11 @@ pub async fn connect(
         connected, endpoint, source, settings, offered, to_caller,
     )));
     Ok(Connection {
-        pictures,
-        events,
-        connection,
+        offering: Offering {
+            pictures,
+            connection: connection.clone(),
+        },
+        events: Events { events, connection },
     })
 }
 
@@ -186,19 +277,23 @@ impl Connection {
     /// Hands in a picture to offer; waits while the session has no room.
     /// Given back when the connection has ended.
     pub async fn offer(&self, picture: Picture) -> Result<(), Picture> {
-        self.pictures.send(picture).await.map_err(|e| e.0)
+        self.offering.offer(picture).await
     }
 
     /// The next event; `None` after [`Event::Closed`].
     pub async fn next(&mut self) -> Option<Event> {
-        self.events.recv().await
+        self.events.next().await
     }
 
     /// Ends the connection. The pictures not ended end as not ended, and
     /// the connection as [`Closed::Done`].
     pub fn close(&self) {
-        self.connection
-            .close(VarInt::from_u32(close::DONE), b"the device is done");
+        self.offering.close();
+    }
+
+    /// The two halves, for two tasks or threads.
+    pub fn split(self) -> (Offering, Events) {
+        (self.offering, self.events)
     }
 }
 
@@ -261,6 +356,8 @@ struct Driver {
     ending: Option<Closed>,
     /// No more pictures come from the caller.
     caller_gone: bool,
+    /// Lets the control reader read its next chunk.
+    control_go: mpsc::Sender<()>,
 }
 
 impl Driver {
@@ -275,7 +372,8 @@ impl Driver {
         let (tell, happened) = mpsc::unbounded_channel();
         let (to_write, writes) = mpsc::unbounded_channel();
         let connection = connected.connection;
-        tokio::spawn(read_control(connected.recv, tell.clone()));
+        let (control_go, going) = mpsc::channel(1);
+        tokio::spawn(read_control(connected.recv, going, tell.clone()));
         tokio::spawn(write_control(connected.send, writes, tell.clone()));
         {
             let connection = connection.clone();
@@ -298,6 +396,7 @@ impl Driver {
             uploads: BTreeMap::new(),
             ending: None,
             caller_gone: false,
+            control_go,
         }
     }
 }
@@ -333,15 +432,18 @@ async fn drive(mut driver: Driver) {
                 // There is room: it is taken.
                 let _ = driver.machine.offer(picture);
             }
-            Next::CallerGone => {
-                driver.caller_gone = true;
-                driver
-                    .connection
-                    .close(VarInt::from_u32(close::DONE), b"the device is done");
-            }
+            // No more pictures; the connection goes on.
+            Next::CallerGone => driver.caller_gone = true,
             Next::Happened(Happened::Closed(error)) => {
                 driver.machine.gone();
                 driver.pump();
+                // The pictures handed in and not yet taken by the machine
+                // end too; an offer after this gives its picture back.
+                driver.offered.close();
+                while let Ok(picture) = driver.offered.try_recv() {
+                    let ended = Event::Ended(picture.handle, Ending::NotEnded);
+                    let _ = driver.to_caller.send(ended);
+                }
                 let why = driver.ending.take().unwrap_or_else(|| closed_by(error));
                 let _ = driver.to_caller.send(Event::Closed(why));
                 driver.endpoint.wait_idle().await;
@@ -355,7 +457,11 @@ async fn drive(mut driver: Driver) {
 impl Driver {
     fn happened(&mut self, happened: Happened) {
         match happened {
-            Happened::Control(bytes) => self.machine.control_bytes(&bytes),
+            Happened::Control(bytes) => {
+                self.machine.control_bytes(&bytes);
+                // Taken whole: the reader may read the next chunk.
+                let _ = self.control_go.try_send(());
+            }
             Happened::ControlGone(why) => self.end(Closed::Lost(why), close::DONE, b""),
             Happened::ControlWritten => {
                 self.unwritten = self.unwritten.saturating_sub(1);
@@ -438,10 +544,15 @@ impl Driver {
                 let tell = self.tell.clone();
                 tokio::task::spawn_blocking(move || {
                     let mut buf = vec![0; len];
-                    let read = source.read(handle, from, &mut buf).map(|n| {
-                        buf.truncate(n.min(len));
-                        buf
-                    });
+                    // A source that panics fails the read: the picture is
+                    // given up and offered again later.
+                    let read =
+                        catch_unwind(AssertUnwindSafe(|| source.read(handle, from, &mut buf)))
+                            .unwrap_or_else(|_| Err(io::Error::other("the source panicked")))
+                            .map(|n| {
+                                buf.truncate(n.min(len));
+                                buf
+                            });
                     let _ = tell.send(Happened::Read(stream, read));
                 });
             }
@@ -470,13 +581,20 @@ impl Driver {
     }
 }
 
-async fn read_control(mut recv: quinn::RecvStream, tell: UnboundedSender<Happened>) {
+/// Reads the server's control stream one chunk at a time: the next only
+/// once the machine took the last (`go`).
+async fn read_control(
+    mut recv: quinn::RecvStream,
+    mut go: mpsc::Receiver<()>,
+    tell: UnboundedSender<Happened>,
+) {
     loop {
         let gone = match recv.read_chunk(CHUNK, true).await {
             Ok(Some(chunk)) => {
                 if tell
                     .send(Happened::Control(Vec::from(chunk.bytes)))
                     .is_err()
+                    || go.recv().await.is_none()
                 {
                     return;
                 }

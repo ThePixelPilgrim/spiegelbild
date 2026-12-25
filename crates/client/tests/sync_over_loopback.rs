@@ -13,12 +13,15 @@ use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use spiegelbild_archive::{ContentHash, DeviceId, Layout};
-use spiegelbild_client::{Closed, Connection, Event, Identity, Settings, Source, connect};
+use spiegelbild_client::{
+    Closed, Connection, Ending, Event, Events, Handle, Hash, Identity, Limits, Offering, Picture,
+    Settings, Source, connect,
+};
 use spiegelbild_server::{Note, Pairing, Server, serve};
 use spiegelbild_transport::{
     Judge, KeyPair, Protocol, PublicKey, ServerEnd, Verdict, Verdicts, quinn,
 };
-use spiegelbild_wire::{Ending, Handle, Hash, Limits, Picture, close};
+use spiegelbild_wire::{Answer, Decoder, Message, VERSION, Want, Welcome, close};
 use tokio::sync::mpsc;
 
 /// How long a test waits for anything before it fails.
@@ -221,6 +224,8 @@ struct Hold {
 struct Files {
     files: BTreeMap<Handle, PathBuf>,
     failing: Vec<Handle>,
+    /// Reading these panics.
+    panicking: Vec<Handle>,
     /// Each read: the picture, from where, how many bytes given.
     asked: Mutex<Vec<(Handle, u64, usize)>>,
     given: AtomicU64,
@@ -266,6 +271,7 @@ impl Files {
                 .map(|p| (p.picture.handle, p.path.clone()))
                 .collect(),
             failing: failing.to_vec(),
+            panicking: Vec::new(),
             asked: Mutex::new(Vec::new()),
             given: AtomicU64::new(0),
             hold: Mutex::new(None),
@@ -304,6 +310,9 @@ impl Files {
 
 impl Source for Files {
     fn read(&self, handle: Handle, from: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if self.panicking.contains(&handle) {
+            panic!("a source that panics");
+        }
         if self.failing.contains(&handle) {
             return Err(io::Error::other("this picture cannot be read"));
         }
@@ -492,9 +501,9 @@ fn the_same_pictures_from_a_second_device_cost_no_content_byte() {
         all_archived(&endings(&mut second, 2).await);
         close(second).await;
         assert_eq!(
-            source.bytes_given(),
+            source.asked.lock().unwrap().len(),
             0,
-            "content bytes read the second time"
+            "the source was asked for nothing the second time"
         );
         let tablet_id = DeviceId::new("anna", "tablet");
         for photo in &photos {
@@ -1230,5 +1239,341 @@ fn stop_waits_for_the_sessions_until_its_deadline_and_reports_the_ones_left() {
         }
         assert_eq!(still, Some(1), "the session left running is reported");
         drop(release);
+    });
+}
+
+// ---- after review: the client --------------------------------------------
+
+impl Fake {
+    /// Reads the device's control stream until `n` messages came.
+    async fn messages(
+        recv: &mut quinn::RecvStream,
+        decoder: &mut Decoder,
+        n: usize,
+    ) -> Vec<Message> {
+        let mut got = Vec::new();
+        while got.len() < n {
+            let chunk = within("the device's words", recv.read_chunk(64 * 1024, true))
+                .await
+                .expect("read")
+                .expect("not ended");
+            let mut input = &chunk.bytes[..];
+            while let Some(message) = decoder.next_message(&mut input).expect("a message") {
+                got.push(message);
+            }
+        }
+        got
+    }
+}
+
+fn encoded(message: &Message) -> Vec<u8> {
+    let mut out = Vec::new();
+    message.encode(&mut out).unwrap();
+    out
+}
+
+async fn connect_to_fake(
+    fake: &Fake,
+    phone: &Identity,
+    source: Arc<Files>,
+    settings: Settings,
+) -> Connection {
+    within(
+        "the connect",
+        connect(phone, fake.key, fake.addr(), source, settings),
+    )
+    .await
+    .expect("connected")
+}
+
+#[test]
+fn every_picture_handed_in_ends_once_however_the_connection_closes() {
+    run(async {
+        let dir = fresh_dir("every-picture-ends");
+        let phone = Identity::load_or_make(&dir.join("key")).unwrap();
+        let fake = Fake::new();
+        let test = Test::new("every-picture-ends-media");
+        let photos = test.photos(&[
+            (1, "a.jpg", bytes(1000, 100)),
+            (2, "b.jpg", bytes(1001, 100)),
+        ]);
+        let settings = Settings {
+            waiting: 1,
+            ..Settings::default()
+        };
+        // A server that never welcomes: nothing is offered, the machine
+        // stays full.
+        let serving = async {
+            let (connection, _send, _recv) = fake.control().await;
+            connection
+        };
+        let device = async {
+            let mut connection =
+                connect_to_fake(&fake, &phone, Files::new(&photos), settings).await;
+            offer(&connection, &photos).await;
+            connection.close();
+            let (why, ended) = closed(&mut connection).await;
+            let again = connection.offer(photos[0].picture.clone()).await;
+            (why, ended, again)
+        };
+        let (_server, (why, mut ended, again)) = within("both", both(serving, device)).await;
+        assert_eq!(why, Closed::Done);
+        ended.sort();
+        assert_eq!(
+            ended,
+            [(Handle(1), Ending::NotEnded), (Handle(2), Ending::NotEnded)]
+        );
+        assert_eq!(again.err().map(|p| p.handle), Some(Handle(1)), "given back");
+    });
+}
+
+#[test]
+fn streams_the_server_stops_are_reset_and_give_their_credit_back() {
+    run(async {
+        let mut test = Test::new("stopped-streams");
+        let phone = test.device("anna", "phone");
+        // One upload at a time: twice that, 2 streams, is all the credit.
+        test.serve_with(spiegelbild_server::Settings {
+            limits: Limits {
+                uploads: 1,
+                ..Limits::default()
+            },
+            ..Default::default()
+        });
+        // Pairs of one new content under two names, larger than a stream
+        // window: the second of a pair is stopped once the first stored it.
+        let mut specs = Vec::new();
+        for pair in 0..5u64 {
+            let content = bytes(1100 + pair, 2 * MIB);
+            specs.push((2 * pair, format!("{pair}-a.mp4"), content.clone()));
+            specs.push((2 * pair + 1, format!("{pair}-b.mp4"), content));
+        }
+        let specs: Vec<(u64, &str, Vec<u8>)> = specs
+            .iter()
+            .map(|(h, n, c)| (*h, n.as_str(), c.clone()))
+            .collect();
+        let photos = test.photos(&specs);
+        let source = Files::new(&photos);
+        let mut connection = test.connect(&phone, source.clone()).await;
+        offer(&connection, &photos).await;
+        let ended: BTreeMap<_, _> = endings(&mut connection, photos.len())
+            .await
+            .into_iter()
+            .collect();
+        for pair in 0..5u64 {
+            assert_eq!(ended[&Handle(2 * pair)], Ending::Archived, "pair {pair}");
+            let second = ended[&Handle(2 * pair + 1)];
+            assert!(
+                matches!(second, Ending::Archived | Ending::OfferAgainLater),
+                "pair {pair}: {second:?}"
+            );
+            // Stopped, it is not sent whole a second time.
+            let read: usize = source.asked(Handle(2 * pair + 1)).iter().map(|a| a.1).sum();
+            assert!(read < 2 * MIB, "pair {pair}: the second sent {read} bytes");
+        }
+        close(connection).await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_source_that_panics_ends_its_picture_as_offer_again_later() {
+    run(async {
+        let mut test = Test::new("source-panics");
+        let phone = test.device("anna", "phone");
+        test.serve();
+        let photos = test.photos(&[
+            (1, "a.jpg", bytes(1200, 5_000)),
+            (2, "b.jpg", bytes(1201, 5_000)),
+        ]);
+        let mut files = Arc::try_unwrap(Files::new(&photos)).ok().unwrap();
+        files.panicking = vec![Handle(1)];
+        let mut connection = test.connect(&phone, Arc::new(files)).await;
+        offer(&connection, &photos).await;
+        let ended: BTreeMap<_, _> = endings(&mut connection, 2).await.into_iter().collect();
+        assert_eq!(ended[&Handle(1)], Ending::OfferAgainLater);
+        assert_eq!(ended[&Handle(2)], Ending::Archived);
+        close(connection).await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn settings_that_cannot_work_are_refused_before_connecting() {
+    run(async {
+        let dir = fresh_dir("unworkable");
+        let phone = Identity::load_or_make(&dir).unwrap();
+        let fake = Fake::new();
+        for settings in [
+            Settings {
+                waiting: 0,
+                ..Settings::default()
+            },
+            Settings {
+                read: 0,
+                ..Settings::default()
+            },
+            Settings {
+                limits: Limits {
+                    uploads: 0,
+                    ..Limits::default()
+                },
+                ..Settings::default()
+            },
+        ] {
+            let refused = connect(&phone, fake.key, fake.addr(), Files::new(&[]), settings).await;
+            assert!(
+                matches!(refused.as_ref().err(), Some(Closed::Unworkable(_))),
+                "{settings:?}: {:?}",
+                refused.err()
+            );
+        }
+    });
+}
+
+#[test]
+fn a_server_that_does_not_answer_cannot_be_reached_after_the_deadline() {
+    run(async {
+        let dir = fresh_dir("unreachable");
+        let phone = Identity::load_or_make(&dir).unwrap();
+        // Bound, and never answered.
+        let silent = std::net::UdpSocket::bind(loopback()).unwrap();
+        let settings = Settings {
+            connect_within: Duration::from_millis(300),
+            ..Settings::default()
+        };
+        let server = KeyPair::generate().unwrap().public();
+        let started = Instant::now();
+        let failed = within(
+            "the connect",
+            connect(
+                &phone,
+                server,
+                silent.local_addr().unwrap(),
+                Files::new(&[]),
+                settings,
+            ),
+        )
+        .await;
+        assert!(
+            matches!(failed.as_ref().err(), Some(Closed::Unreachable(_))),
+            "{:?}",
+            failed.err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    });
+}
+
+#[test]
+fn the_halves_of_a_connection_go_to_tasks_of_their_own() {
+    fn sendable<T: Send + 'static>() {}
+    sendable::<Offering>();
+    sendable::<Events>();
+    run(async {
+        let mut test = Test::new("halves");
+        let phone = test.device("anna", "phone");
+        test.serve();
+        let photos = test.photos(&[(1, "a.jpg", bytes(1300, 5_000))]);
+        let (offering, mut events) = test.connect(&phone, Files::new(&photos)).await.split();
+        let picture = photos[0].picture.clone();
+        let offered = tokio::spawn(async move {
+            offering.offer(picture).await.expect("taken");
+            offering
+        });
+        match within("the ending", events.next()).await {
+            Some(Event::Ended(handle, ending)) => {
+                assert_eq!((handle, ending), (Handle(1), Ending::Archived))
+            }
+            other => panic!("{other:?}"),
+        }
+        let offering = offered.await.unwrap();
+        offering.close();
+        let mut last = None;
+        while let Some(event) = within("the end", events.next()).await {
+            last = Some(event);
+        }
+        assert_eq!(last, Some(Event::Closed(Closed::Done)));
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_server_that_ends_or_resets_its_control_stream_is_lost() {
+    run(async {
+        let dir = fresh_dir("control-gone");
+        let phone = Identity::load_or_make(&dir).unwrap();
+        let fake = Fake::new();
+        for reset in [false, true] {
+            let serving = async {
+                let (connection, mut send, _recv) = fake.control().await;
+                if reset {
+                    send.reset(quinn::VarInt::from_u32(0)).unwrap();
+                } else {
+                    send.finish().unwrap();
+                }
+                connection.closed().await
+            };
+            let device = async {
+                let mut connection =
+                    connect_to_fake(&fake, &phone, Files::new(&[]), Settings::default()).await;
+                closed(&mut connection).await.0
+            };
+            let (_, why) = within("both", both(serving, device)).await;
+            assert!(matches!(why, Closed::Lost(_)), "reset {reset}: {why:?}");
+        }
+    });
+}
+
+#[test]
+fn a_reset_the_machine_orders_reaches_the_server() {
+    run(async {
+        let dir = fresh_dir("reset-ordered");
+        let phone = Identity::load_or_make(&dir.join("key")).unwrap();
+        let fake = Fake::new();
+        let test = Test::new("reset-ordered-media");
+        let photos = test.photos(&[(1, "video.mp4", bytes(1400, 2 * MIB))]);
+        let source = Files::new(&photos);
+        let mut held = source.hold_at(64 * 1024);
+        let serving = async {
+            let (connection, mut send, mut recv) = fake.control().await;
+            let limits = Limits::default();
+            let mut decoder = Decoder::new(limits);
+            Fake::messages(&mut recv, &mut decoder, 1).await;
+            let welcome = Message::Welcome(Welcome {
+                version: VERSION,
+                limits,
+            });
+            send.write_all(&encoded(&welcome)).await.unwrap();
+            Fake::messages(&mut recv, &mut decoder, 1).await;
+            let want = Message::Want(Want {
+                first: 0,
+                answers: vec![Answer::Send { from: 0 }],
+            });
+            send.write_all(&encoded(&want)).await.unwrap();
+            let mut upload = within("the upload", connection.accept_uni())
+                .await
+                .expect("an upload stream");
+            loop {
+                match within("the upload's bytes", upload.read_chunk(64 * 1024, true)).await {
+                    Ok(Some(_)) => continue,
+                    other => return (connection, other.map(|c| c.is_some())),
+                }
+            }
+        };
+        let device = async {
+            let connection =
+                connect_to_fake(&fake, &phone, source.clone(), Settings::default()).await;
+            offer(&connection, &photos).await;
+            held.reached().await;
+            // The held read fails: the machine gives the picture up and
+            // orders the stream reset.
+            held.release();
+            connection
+        };
+        let ((_server, read), _connection) = within("both", both(serving, device)).await;
+        assert!(
+            matches!(read, Err(quinn::ReadError::Reset(_))),
+            "the server sees the reset: {read:?}"
+        );
     });
 }

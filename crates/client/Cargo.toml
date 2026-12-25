@@ -9,7 +9,7 @@ description = "The device's end of Spiegelbild as a library: its key, and a sync
 [dependencies]
 spiegelbild-transport = { path = "../transport" }
 spiegelbild-wire = { path = "../wire" }
-tokio = { version = "1.55.0", default-features = false, features = ["rt", "sync"] }
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 spiegelbild-archive = { path = "../archive" }

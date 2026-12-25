@@ -27,7 +27,7 @@ component DeviceRegistry
   promises "a pairing offer pairs one device, once, within a short time; after that it pairs nothing"
     at "crates/server/src/registry.rs#pair"
   promises "pairing needs the server program and the phone and nothing else: no other service, no web page, no internet; the operator's command shows the code where it was typed"
-    at "crates/server/src/pairing.rs#drive", "crates/client/src/pairing.rs#pair"
+    at "crates/server/src/pairing.rs#drive", "crates/client/src/pairing.rs#pair", "crates/server/src/main.rs#enrol"
   promises "the person and the name of a device never change after pairing, and no two devices of one person share a name"
     at "crates/server/src/registry.rs#enrol"
   promises "a revoked device stays listed with its tree and its pictures; only its key stops being accepted"

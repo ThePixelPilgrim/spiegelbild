@@ -36,7 +36,7 @@ component ServerLink @core
     see ARCH_D11
   promises "an announcement only says where to try; it is believed when the server at that address has proven its key"
   promises "a server is talked to only when it proves the key the pairing code named; no certificate authority and no name decides it"
-    at "crates/client/src/connection.rs#connect"
+    at "crates/client/src/connection.rs#connect", "crates/transport/src/tls.rs#PinnedServer", "crates/client/src/pairing.rs#attempt"
   promises "a change of network during a transfer does not end the transfer"
   unsaid   how long an address is tried, how a broken connection is told from a slow one
 

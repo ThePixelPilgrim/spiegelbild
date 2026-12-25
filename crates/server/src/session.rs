@@ -215,6 +215,10 @@ impl<'a> Session<'a> {
     ///   of those pictures, at most twice `uploads` (the streams the
     ///   machine reads), gets one Refusal or Receipt entry (at most 11).
     ///
+    /// No Receipt entry of an earlier input adds to this: the session takes
+    /// the machine's bytes after every answer, and that flushes the Receipt
+    /// the machine gathers, so between inputs the machine holds none.
+    ///
     /// The transport must leave room for it: the send buffer of the control
     /// stream must take 15 times the control bytes it hands in at once and
     /// `22 × uploads` bytes more, besides what it holds unwritten.

@@ -57,8 +57,11 @@ fn refusal(picture: u64, reason: Reason) -> Message {
     Message::Refusal(Refusal { picture, reason })
 }
 
-fn welcome() -> Message {
-    Message::Welcome(Welcome { version: VERSION })
+fn welcome(limits: Limits) -> Message {
+    Message::Welcome(Welcome {
+        version: VERSION,
+        limits,
+    })
 }
 
 fn send(from: u64) -> Answer {
@@ -123,7 +126,7 @@ fn c(command: Command) -> Logged {
 fn welcomed(limits: Limits, archive: Archive) -> Server {
     let mut server = Server::new(limits, archive);
     server.control(&hello());
-    assert_eq!(server.messages(), vec![welcome()]);
+    assert_eq!(server.messages(), vec![welcome(limits)]);
     server
 }
 
@@ -181,10 +184,29 @@ fn nothing_is_taken_before_a_hello_of_version_1_and_that_is_answered_with_welcom
     let mut server = welcomed(Limits::default(), Archive::new());
     server.control(&hello());
     assert_eq!(server.ended, Some(ProtocolError::UnexpectedMessage));
-    assert_eq!(server.messages(), vec![welcome()]);
+    assert_eq!(server.messages(), vec![welcome(Limits::default())]);
     let mut server = welcomed(Limits::default(), Archive::new());
     server.send(&receipt(vec![0]));
     assert_eq!(server.ended, Some(ProtocolError::UnexpectedMessage));
+}
+
+#[test]
+fn a_limit_beyond_the_wire_s_integers_is_told_as_the_largest_integer() {
+    let mut server = Server::new(
+        Limits {
+            frame_body: usize::MAX,
+            ..Limits::default()
+        },
+        Archive::new(),
+    );
+    server.control(&hello());
+    assert_eq!(
+        server.messages(),
+        vec![welcome(Limits {
+            frame_body: (1 << 62) - 1,
+            ..Limits::default()
+        })]
+    );
 }
 
 // 1.

@@ -37,6 +37,9 @@ pub enum ProtocolError {
     TooManyPictures { count: u64, limit: usize },
     /// A Hello or Welcome with a version other than [`crate::VERSION`].
     UnsupportedVersion(u64),
+    /// A Welcome whose limits cannot work together (see
+    /// [`Limits::workable`]).
+    UnworkableLimits,
     /// A message the receiver does not take in this state: anything before
     /// Hello (Welcome), a second Hello (Welcome), a message only the other
     /// side sends.
@@ -77,10 +80,11 @@ pub struct Hello {
     pub version: u64,
 }
 
-/// Server to device: the answer to Hello.
+/// Server to device: the answer to Hello, with the limits of the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Welcome {
     pub version: u64,
+    pub limits: Limits,
 }
 
 /// One picture of an Offer.
@@ -233,8 +237,19 @@ impl Message {
 
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         match self {
-            Message::Hello(Hello { version }) | Message::Welcome(Welcome { version }) => {
-                varint::put(out, *version)
+            Message::Hello(Hello { version }) => varint::put(out, *version),
+            Message::Welcome(Welcome { version, limits }) => {
+                varint::put(out, *version)?;
+                for limit in [
+                    limits.frame_body,
+                    limits.string,
+                    limits.offer,
+                    limits.unsettled,
+                    limits.uploads,
+                ] {
+                    varint::put(out, limit as u64)?;
+                }
+                Ok(())
             }
             Message::Offer(offer) => {
                 varint::put(out, offer.first)?;
@@ -315,9 +330,25 @@ pub(crate) fn decode_body(
         HELLO => Message::Hello(Hello {
             version: reader.int()?,
         }),
-        WELCOME => Message::Welcome(Welcome {
-            version: reader.int()?,
-        }),
+        WELCOME => {
+            let version = reader.int()?;
+            // A limit too large for this machine's `usize` is as good as none.
+            let mut limit = || {
+                reader
+                    .int()
+                    .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+            };
+            Message::Welcome(Welcome {
+                version,
+                limits: Limits {
+                    frame_body: limit()?,
+                    string: limit()?,
+                    offer: limit()?,
+                    unsettled: limit()?,
+                    uploads: limit()?,
+                },
+            })
+        }
         OFFER => {
             let first = reader.int()?;
             let count = reader.count(SMALLEST_OFFERED, limits.offer)?;

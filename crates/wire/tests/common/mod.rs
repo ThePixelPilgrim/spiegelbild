@@ -1134,7 +1134,12 @@ fn server_stream(s: u64) -> u64 {
 /// A breach, or a protocol error of either machine, panics with the
 /// carriage in the message.
 pub struct Link {
+    /// The server's limits.
     pub limits: Limits,
+    /// The limits the device is built with.
+    pub device_limits: Limits,
+    /// The smaller of each: what the device keeps to from the Welcome on.
+    pub effective: Limits,
     pub carriage: Carriage,
     pub device: DeviceSession,
     pub server: Server,
@@ -1168,6 +1173,9 @@ pub struct Link {
     receipted: BTreeSet<u64>,
     refused: BTreeMap<u64, Reason>,
     gave_up: BTreeSet<u64>,
+    /// Pictures offered and not ended by a word on the control stream, as
+    /// both ends count them.
+    unsettled: BTreeSet<u64>,
     given_up_ends: VecDeque<(usize, u64)>,
     open: BTreeSet<Handle>,
     ended: BTreeSet<Handle>,
@@ -1176,6 +1184,18 @@ pub struct Link {
 
 impl Link {
     pub fn new(limits: Limits, archive: Archive, photos: &[Photo], carriage: Carriage) -> Self {
+        Link::between(limits, limits, archive, photos, carriage)
+    }
+
+    /// A link between a server built with `limits` and a device built with
+    /// `device_limits`.
+    pub fn between(
+        limits: Limits,
+        device_limits: Limits,
+        archive: Archive,
+        photos: &[Photo],
+        carriage: Carriage,
+    ) -> Self {
         let mut server = Server::new(limits, archive);
         if carriage.seed.is_some() {
             server.hold = [
@@ -1196,10 +1216,19 @@ impl Link {
                 "two photos under one name"
             );
         }
+        let effective = Limits {
+            frame_body: limits.frame_body.min(device_limits.frame_body),
+            string: limits.string.min(device_limits.string),
+            offer: limits.offer.min(device_limits.offer),
+            unsettled: limits.unsettled.min(device_limits.unsettled),
+            uploads: limits.uploads.min(device_limits.uploads),
+        };
         Link {
             limits,
+            device_limits,
+            effective,
             carriage,
-            device: DeviceSession::new(limits, carriage.waiting, carriage.read),
+            device: DeviceSession::new(device_limits, carriage.waiting, carriage.read),
             server,
             photos: photos
                 .iter()
@@ -1228,6 +1257,7 @@ impl Link {
             receipted: BTreeSet::new(),
             refused: BTreeMap::new(),
             gave_up: BTreeSet::new(),
+            unsettled: BTreeSet::new(),
             given_up_ends: VecDeque::new(),
             open: BTreeSet::new(),
             ended: BTreeSet::new(),
@@ -1400,7 +1430,7 @@ impl Link {
         self.dev_unsent.extend_from_slice(&bytes);
         self.dev_unwritten = true;
         // The bound of the machine's doc.
-        let bound = self.limits.frame_body + 12 + 10 * self.limits.unsettled;
+        let bound = self.effective.frame_body + 12 + 10 * self.effective.unsettled;
         let unsent = self.dev_unsent.len();
         self.ensure(unsent <= bound, || {
             format!("{unsent} control bytes unwritten, bound {bound}")
@@ -1422,14 +1452,26 @@ impl Link {
             let end = self.dev_made + (bytes.len() - input.len());
             match message {
                 Message::Offer(offer) => {
+                    // The device keeps to the smaller of its limits and the
+                    // server's.
+                    let count = offer.pictures.len();
+                    let unsettled = self.unsettled.len();
+                    self.ensure(count <= self.effective.offer, || {
+                        format!("an Offer of {count} pictures")
+                    });
+                    self.ensure(unsettled + count <= self.effective.unsettled, || {
+                        format!("an Offer of {count} pictures with {unsettled} unsettled")
+                    });
                     for (number, offered) in (offer.first..).zip(offer.pictures) {
                         let handle = self.by_name[&(offered.album, offered.name)];
                         self.offered.insert(number, handle);
                         self.numbers.insert(handle, number);
+                        self.unsettled.insert(number);
                     }
                 }
                 Message::GivenUp(GivenUp { picture }) => {
                     self.gave_up.insert(picture);
+                    self.unsettled.remove(&picture);
                     self.given_up_ends.push_back((end, picture));
                 }
                 _ => {}
@@ -1466,7 +1508,7 @@ impl Link {
                     format!("stream {stream} opened twice")
                 });
                 self.open.insert(handle);
-                self.ensure(self.open.len() <= self.limits.uploads, || {
+                self.ensure(self.open.len() <= self.effective.uploads, || {
                     format!("{} uploads open", self.open.len())
                 });
                 self.lanes.insert(
@@ -1750,11 +1792,20 @@ impl Link {
             match message {
                 Message::Want(Want { first, answers }) => {
                     for (number, answer) in (first..).zip(answers) {
+                        if answer == Answer::Busy {
+                            self.unsettled.remove(&number);
+                        }
                         self.wants.insert(number, answer);
                     }
                 }
-                Message::Receipt(receipt) => self.receipted.extend(receipt.pictures),
+                Message::Receipt(receipt) => {
+                    for number in receipt.pictures {
+                        self.unsettled.remove(&number);
+                        self.receipted.insert(number);
+                    }
+                }
                 Message::Refusal(Refusal { picture, reason }) => {
+                    self.unsettled.remove(&picture);
                     self.refused.insert(picture, reason);
                 }
                 _ => {}
@@ -1800,6 +1851,20 @@ impl Conversation {
 /// given. Stops when every picture is done, or after `rounds` connections.
 pub fn converse(
     limits: Limits,
+    archive: Archive,
+    photos: &[Photo],
+    carriage: Carriage,
+    cuts: &[usize],
+    rounds: usize,
+) -> Conversation {
+    converse_between(limits, limits, archive, photos, carriage, cuts, rounds)
+}
+
+/// [`converse`] between a server built with `limits` and a device built
+/// with `device_limits`.
+pub fn converse_between(
+    limits: Limits,
+    device_limits: Limits,
     mut archive: Archive,
     photos: &[Photo],
     carriage: Carriage,
@@ -1827,7 +1892,7 @@ pub fn converse(
             cut: cuts.get(round).copied(),
             ..carriage
         };
-        let mut link = Link::new(limits, archive, &left, carriage);
+        let mut link = Link::between(limits, device_limits, archive, &left, carriage);
         let stopped = link.run();
         if stopped == Stopped::Quiet {
             link.ensure(link.all_ended(), || {

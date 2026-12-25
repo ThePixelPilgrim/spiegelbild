@@ -34,8 +34,30 @@ fn every_kind_of_message() -> Vec<Message> {
     vec![
         Message::Hello(Hello { version: 0 }),
         Message::Hello(Hello { version: MAX }),
-        Message::Welcome(Welcome { version: 1 }),
-        Message::Welcome(Welcome { version: MAX }),
+        Message::Welcome(Welcome {
+            version: 1,
+            limits: Limits::default(),
+        }),
+        Message::Welcome(Welcome {
+            version: MAX,
+            limits: Limits {
+                frame_body: MAX as usize,
+                string: MAX as usize,
+                offer: MAX as usize,
+                unsettled: MAX as usize,
+                uploads: MAX as usize,
+            },
+        }),
+        Message::Welcome(Welcome {
+            version: 1,
+            limits: Limits {
+                frame_body: 0,
+                string: 0,
+                offer: 0,
+                unsettled: 0,
+                uploads: 0,
+            },
+        }),
         Message::Offer(Offer {
             first: 0,
             pictures: vec![],
@@ -143,6 +165,44 @@ fn the_default_limits_are_those_of_the_plan() {
 }
 
 #[test]
+fn limits_work_together_when_none_is_zero_and_a_batch_of_places_comes_free_while_uploads_run() {
+    assert!(Limits::default().workable());
+    let tight = Limits {
+        frame_body: 1,
+        string: 1,
+        offer: 3,
+        unsettled: 5,
+        uploads: 2,
+    };
+    assert!(tight.workable());
+    let zeros: [fn(&mut Limits); 5] = [
+        |l| l.frame_body = 0,
+        |l| l.string = 0,
+        |l| l.offer = 0,
+        |l| l.unsettled = 0,
+        |l| l.uploads = 0,
+    ];
+    for zero in zeros {
+        let mut limits = tight;
+        zero(&mut limits);
+        assert!(!limits.workable(), "{limits:?}");
+    }
+    // Fewer unsettled than one Offer plus the uploads.
+    let short = Limits {
+        unsettled: 4,
+        ..tight
+    };
+    assert!(!short.workable());
+    // A sum that would overflow does not pass.
+    let huge = Limits {
+        offer: usize::MAX,
+        unsettled: usize::MAX,
+        ..tight
+    };
+    assert!(!huge.workable());
+}
+
+#[test]
 fn a_time_or_integer_that_does_not_fit_is_an_error_and_writes_nothing() {
     let too_late = Offered {
         reported: REPORTED_MAX + 1,
@@ -178,6 +238,18 @@ fn a_time_or_integer_that_does_not_fit_is_an_error_and_writes_nothing() {
         Message::Hello(Hello { version: MAX + 1 }).encode(&mut out),
         Err(EncodeError::IntegerTooLarge(MAX + 1))
     );
+    let too_many = Limits {
+        uploads: usize::MAX,
+        ..Limits::default()
+    };
+    assert_eq!(
+        Message::Welcome(Welcome {
+            version: 1,
+            limits: too_many
+        })
+        .encode(&mut out),
+        Err(EncodeError::IntegerTooLarge(usize::MAX as u64))
+    );
     assert_eq!(
         UploadHeader {
             picture: 0,
@@ -200,7 +272,19 @@ fn the_bytes_of_each_message_are_pinned() {
     ]);
     let cases: Vec<(Message, Vec<u8>)> = vec![
         (Message::Hello(Hello { version: 1 }), vec![0x01, 1, 1]),
-        (Message::Welcome(Welcome { version: 1 }), vec![0x02, 1, 1]),
+        (
+            Message::Welcome(Welcome {
+                version: 1,
+                limits: Limits {
+                    frame_body: 2048,
+                    string: 32,
+                    offer: 4,
+                    unsettled: 8,
+                    uploads: 3,
+                },
+            }),
+            vec![0x02, 7, 1, 0x48, 0x00, 32, 4, 8, 3],
+        ),
         (
             Message::Offer(Offer {
                 first: 5,
@@ -314,7 +398,10 @@ fn a_stream() -> (Vec<Message>, Vec<u8>) {
             picture: 1,
             reason: Reason::Mismatch,
         }),
-        Message::Welcome(Welcome { version: 1 }),
+        Message::Welcome(Welcome {
+            version: 1,
+            limits: Limits::default(),
+        }),
     ];
     let mut bytes = Vec::new();
     for message in &messages {
@@ -439,7 +526,8 @@ fn an_unknown_type_is_refused() {
 
 #[test]
 fn a_body_with_bytes_left_over_is_refused() {
-    let cases: [&[u8]; 5] = [
+    let cases: [&[u8]; 6] = [
+        &[0x02, 7, 1, 1, 1, 1, 1, 1, 0],
         &[0x14, 2, 7, 0],
         &[0x01, 2, 1, 0],
         &[0x12, 3, 1, 5, 6],
@@ -472,6 +560,9 @@ fn a_body_that_ends_inside_a_field_is_refused() {
     let cases: Vec<Vec<u8>> = vec![
         vec![0x01, 0],
         vec![0x01, 1, 0x40],
+        // A Welcome of version 1 without the server's limits.
+        vec![0x02, 1, 1],
+        vec![0x02, 5, 1, 1, 1, 1, 1],
         vec![0x13, 1, 7],
         vec![0x14, 0],
         vec![0x14, 1, 0x40],

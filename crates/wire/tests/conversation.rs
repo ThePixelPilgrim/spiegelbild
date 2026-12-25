@@ -8,7 +8,10 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use common::{Archive, Carriage, Event, Link, Logged, Photo, Stopped, converse, encode, replay};
+use common::{
+    Archive, Carriage, Event, Link, Logged, Photo, Stopped, converse, converse_between, encode,
+    replay,
+};
 use spiegelbild_wire::{
     Action, Answer, Began, Command, Decoder, DeviceSession, Ending, Handle, Hash, Limits, Message,
     Offer, Outcome, Picture, Receipt, VERSION, Want, Welcome,
@@ -92,6 +95,75 @@ fn many_new_pictures_are_all_archived_and_each_content_crosses_the_link_once() {
         });
     }
     timed("many new", start);
+}
+
+/// Thirty new photos and one whose name is longer than the server's limit
+/// of a string, run under `seeds` between a server and a device built with
+/// other limits. Every photo is archived, the long one cannot be, and no
+/// protocol error comes; the link checks that the device keeps to the
+/// smaller of each limit.
+fn between(server: Limits, device: Limits, seeds: std::ops::Range<u64>) {
+    let mut photos: Vec<Photo> = (0..30).map(|n| photo(n, (n as usize * 37) % 200)).collect();
+    let mut long = photo(30, 20);
+    long.picture.name = format!("{}.jpg", "n".repeat(server.string));
+    photos.push(long);
+    for seed in seeds {
+        let carriage = Carriage::seeded(seed, 1 + seed as usize % 9);
+        replay(format!("{server:?}, {device:?}, {carriage:?}"), || {
+            let talk = converse_between(
+                server,
+                device,
+                expecting(&photos),
+                &photos,
+                carriage,
+                &[],
+                1,
+            );
+            let round = &talk.rounds[0];
+            for photo in &photos[..30] {
+                let handle = photo.picture.handle;
+                assert_eq!(round.endings.get(&handle), Some(&Ending::Archived));
+                assert_eq!(
+                    talk.archive.stored(photo.picture.hash),
+                    Some(&photo.content[..])
+                );
+            }
+            assert_eq!(round.endings.get(&Handle(30)), Some(&Ending::CannotArchive));
+            assert_eq!(talk.archive.entries.len(), 30);
+        });
+    }
+}
+
+#[test]
+fn a_device_built_with_larger_limits_than_its_server_keeps_to_the_server_s() {
+    let start = Instant::now();
+    let device = Limits {
+        frame_body: 8192,
+        string: 64,
+        offer: 16,
+        unsettled: 40,
+        uploads: 8,
+    };
+    between(limits(), device, 0..20);
+    timed("larger device", start);
+}
+
+#[test]
+fn a_device_built_with_smaller_limits_than_its_server_keeps_to_its_own() {
+    let start = Instant::now();
+    let device = Limits {
+        frame_body: 1024,
+        string: 16,
+        offer: 2,
+        unsettled: 5,
+        uploads: 2,
+    };
+    let server = Limits {
+        string: 16,
+        ..limits()
+    };
+    between(server, device, 0..20);
+    timed("smaller device", start);
 }
 
 #[test]
@@ -644,9 +716,10 @@ fn a_device_handed_a_hundred_thousand_pictures_takes_only_up_to_its_bound_and_lo
         let mut input = &bytes[..];
         while let Some(message) = decoder.next_message(&mut input).unwrap() {
             match message {
-                Message::Hello(_) => {
-                    reply.extend(encode(&Message::Welcome(Welcome { version: VERSION })))
-                }
+                Message::Hello(_) => reply.extend(encode(&Message::Welcome(Welcome {
+                    version: VERSION,
+                    limits,
+                }))),
                 Message::Offer(Offer { first, pictures }) => {
                     let count = pictures.len() as u64;
                     reply.extend(encode(&Message::Want(Want {
@@ -685,10 +758,13 @@ fn a_device_handed_a_hundred_thousand_pictures_takes_only_up_to_its_bound_and_lo
     };
     // In a debug build both machines and the server's driver recount
     // their unsettled pictures after every input: small limits keep this
-    // fast. The bound of waiting pictures is the device's own.
+    // fast, and limits that work together (one Offer and the uploads within
+    // the unsettled), or the device refuses the Welcome. The bound of
+    // waiting pictures is the device's own.
     let limits = Limits {
         offer: 8,
         unsettled: 16,
+        uploads: 8,
         ..Limits::default()
     };
     let talk = converse(limits, archive, &photos, carriage, &[], 1);

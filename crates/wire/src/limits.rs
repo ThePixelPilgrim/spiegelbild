@@ -18,6 +18,29 @@ pub struct Limits {
     pub uploads: usize,
 }
 
+impl Limits {
+    /// Whether the limits can work together: none is zero, and there are at
+    /// least as many unsettled as one Offer and the uploads, so that a full
+    /// batch of places can come free while uploads run (the device's rule
+    /// of refills rests on it).
+    pub fn workable(&self) -> bool {
+        let none_zero = [
+            self.frame_body,
+            self.string,
+            self.offer,
+            self.unsettled,
+            self.uploads,
+        ]
+        .iter()
+        .all(|&limit| limit > 0);
+        none_zero
+            && self
+                .offer
+                .checked_add(self.uploads)
+                .is_some_and(|needed| self.unsettled >= needed)
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Limits {

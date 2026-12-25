@@ -154,7 +154,9 @@ pub struct Transmit<'a> {
 /// **A driver may rely on:**
 /// - every picture handed in ends exactly once with [`Action::Ended`]: one
 ///   whose album or name is longer than [`Limits::string`], or that could
-///   not be offered at all, at once as [`Ending::CannotArchive`];
+///   not be offered at all, at once as [`Ending::CannotArchive`], and so
+///   does one that waits at the Welcome and does not fit the server's
+///   limits;
 ///   [`Ending::Archived`] only for a picture a Receipt of this connection
 ///   named; [`Ending::NotEnded`] for all that are open or waiting when the
 ///   connection ends;
@@ -179,6 +181,9 @@ pub struct Transmit<'a> {
 /// - after `End` or [`gone`], nothing more to send or do: only `Ended`s;
 /// - no panic, whatever bytes the server sends: a fault of the server ends
 ///   the session with `End` and a typed error.
+///
+/// The limits named here are those the machine keeps to: its own until the
+/// Welcome, then the smaller of each of its own and the server's.
 ///
 /// Memory is bounded by the [`Limits`] and the bound of waiting pictures
 /// given at construction. Per picture that waits to be offered the machine
@@ -268,9 +273,19 @@ enum Step {
 }
 
 impl DeviceSession {
-    /// A session under `limits` (those of the server), that keeps at most
-    /// `waiting` pictures not yet offered and reads contents `read` bytes
-    /// at a time. The Hello is the first thing it sends.
+    /// A session under its own `limits`, that keeps at most `waiting`
+    /// pictures not yet offered and reads contents `read` bytes at a time.
+    /// The Hello is the first thing it sends, and nothing else goes before
+    /// the Welcome. From the Welcome on it keeps to the smaller of each of
+    /// its limits and the server's; a Welcome whose limits are not
+    /// [`workable`](Limits::workable) ends the session with
+    /// [`ProtocolError::UnworkableLimits`].
+    ///
+    /// `waiting` is the device's own affair, but it should be at least a
+    /// full batch (the smaller of [`Limits::offer`] and
+    /// [`Limits::unsettled`]): with fewer waiting, the rule of refills
+    /// offers them only once no Offer awaits its Want, and Offers come
+    /// smaller and slower.
     pub fn new(limits: Limits, waiting: usize, read: usize) -> Self {
         let mut session = DeviceSession {
             limits,
@@ -481,10 +496,10 @@ impl DeviceSession {
 
     fn on_message(&mut self, message: Message) {
         match (self.welcomed, message) {
-            (false, Message::Welcome(Welcome { version })) if version == VERSION => {
-                self.welcomed = true;
+            (false, Message::Welcome(Welcome { version, limits })) if version == VERSION => {
+                self.on_welcome(limits);
             }
-            (false, Message::Welcome(Welcome { version })) => {
+            (false, Message::Welcome(Welcome { version, .. })) => {
                 self.close(Some(ProtocolError::UnsupportedVersion(version)));
             }
             (true, Message::Want(want)) => self.on_want(want),
@@ -506,6 +521,34 @@ impl DeviceSession {
                 }
             }
             _ => self.close(Some(ProtocolError::UnexpectedMessage)),
+        }
+    }
+
+    /// The server's limits bind the connection: from now on the device keeps
+    /// to the smaller of each of them and its own. A picture that waits and
+    /// no longer fits cannot be archived on this connection.
+    fn on_welcome(&mut self, server: Limits) {
+        if !server.workable() {
+            return self.close(Some(ProtocolError::UnworkableLimits));
+        }
+        let own = self.limits;
+        self.limits = Limits {
+            frame_body: own.frame_body.min(server.frame_body),
+            string: own.string.min(server.string),
+            offer: own.offer.min(server.offer),
+            unsettled: own.unsettled.min(server.unsettled),
+            uploads: own.uploads.min(server.uploads),
+        };
+        self.welcomed = true;
+        for picture in std::mem::take(&mut self.waiting) {
+            if self.fits(&picture) {
+                self.waiting.push_back(picture);
+            } else {
+                self.actions.push_back(Action::Ended {
+                    handle: picture.handle,
+                    ending: Ending::CannotArchive,
+                });
+            }
         }
     }
 

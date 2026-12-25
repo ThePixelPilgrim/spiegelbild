@@ -38,8 +38,13 @@ fn offered(picture: &Picture) -> Offered {
     }
 }
 
+/// A Welcome of a server with the default limits: a device built with
+/// smaller ones keeps to its own.
 fn welcome() -> Vec<u8> {
-    encode(&Message::Welcome(Welcome { version: VERSION }))
+    encode(&Message::Welcome(Welcome {
+        version: VERSION,
+        limits: Limits::default(),
+    }))
 }
 
 fn want(first: u64, answers: Vec<Answer>) -> Vec<u8> {
@@ -194,7 +199,10 @@ fn hello_goes_first_and_nothing_is_offered_before_welcome() {
 fn a_welcome_with_another_version_ends_the_session() {
     let mut dev = Dev::new(limits());
     dev.offer(picture(0, 10));
-    dev.control(&encode(&Message::Welcome(Welcome { version: 2 })));
+    dev.control(&encode(&Message::Welcome(Welcome {
+        version: 2,
+        limits: Limits::default(),
+    })));
     assert_eq!(
         dev.take_actions(),
         vec![
@@ -203,6 +211,110 @@ fn a_welcome_with_another_version_ends_the_session() {
         ]
     );
     assert_eq!(dev.sent_messages().len(), 1, "only the Hello");
+}
+
+fn welcome_with(limits: Limits) -> Vec<u8> {
+    encode(&Message::Welcome(Welcome {
+        version: VERSION,
+        limits,
+    }))
+}
+
+#[test]
+fn a_welcome_with_a_limit_of_zero_or_with_limits_that_cannot_work_together_ends_the_session() {
+    let unworkable = [
+        Limits {
+            uploads: 0,
+            ..Limits::default()
+        },
+        Limits {
+            frame_body: 0,
+            ..Limits::default()
+        },
+        Limits {
+            string: 0,
+            ..Limits::default()
+        },
+        // Fewer unsettled than one Offer and the uploads.
+        Limits {
+            offer: 1024,
+            unsettled: 1027,
+            uploads: 4,
+            ..Limits::default()
+        },
+    ];
+    for server in unworkable {
+        let mut dev = Dev::new(limits());
+        dev.offer(picture(0, 10));
+        dev.control(&welcome_with(server));
+        assert_eq!(
+            dev.take_actions(),
+            vec![
+                ended(Handle(100), Ending::NotEnded),
+                Action::End(ProtocolError::UnworkableLimits)
+            ],
+            "{server:?}"
+        );
+        assert_eq!(dev.sent_messages().len(), 1, "only the Hello");
+    }
+}
+
+#[test]
+fn from_the_welcome_on_the_device_keeps_to_the_smaller_of_each_limit() {
+    // The server's limits are smaller than the device's.
+    let server = Limits {
+        frame_body: 1000,
+        string: 9,
+        offer: 2,
+        unsettled: 3,
+        uploads: 1,
+    };
+    let mut dev = Dev::new(Limits {
+        frame_body: 1000,
+        string: 64,
+        offer: 6,
+        unsettled: 12,
+        uploads: 4,
+    });
+    for n in 0..6 {
+        dev.offer(picture(n, 10));
+    }
+    // A name within the device's limit and beyond the server's.
+    let long = Picture {
+        name: "IMG_long.jpg".to_string(),
+        ..picture(9, 10)
+    };
+    dev.offer(long);
+    dev.control(&welcome_with(server));
+    assert_eq!(dev.end(), None);
+    assert!(
+        dev.actions
+            .contains(&ended(Handle(109), Ending::CannotArchive)),
+        "{:?}",
+        dev.actions
+    );
+    // Two per Offer, three unsettled at most: one free place is no batch.
+    assert_eq!(counts(&dev), vec![2]);
+    // One upload at a time.
+    dev.control(&want(0, vec![Answer::Send { from: 0 }; 2]));
+    let opens = |dev: &Dev| {
+        dev.actions
+            .iter()
+            .filter(|a| matches!(a, Action::Open { .. }))
+            .count()
+    };
+    assert_eq!(opens(&dev), 1);
+    assert_eq!(counts(&dev), vec![2]);
+
+    // The server's limits are larger: the device keeps to its own.
+    let mut dev = Dev::new(limits());
+    for n in 0..8 {
+        dev.offer(picture(n, 10));
+    }
+    dev.control(&welcome_with(Limits::default()));
+    assert_eq!(counts(&dev), vec![3]);
+    dev.control(&want(0, vec![Answer::Send { from: 0 }; 3]));
+    assert_eq!(opens(&dev), 2);
 }
 
 #[test]

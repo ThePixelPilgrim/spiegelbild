@@ -345,6 +345,10 @@ struct Stream {
 }
 
 impl ServerSession {
+    /// A session under `limits`, which bind the connection: the Welcome
+    /// tells them to the device, and the device keeps to the smaller of
+    /// each of them and its own. A device refuses limits that are not
+    /// [`workable`](Limits::workable).
     pub fn new(limits: Limits) -> Self {
         ServerSession {
             limits,
@@ -664,7 +668,20 @@ impl ServerSession {
         match (self.welcomed, message) {
             (false, Message::Hello(Hello { version })) if version == VERSION => {
                 self.welcomed = true;
-                self.send(&Message::Welcome(Welcome { version: VERSION }));
+                // A limit beyond the wire's integers is as good as none: it
+                // is told as the largest there is.
+                let told = |limit: usize| limit.min(varint::MAX as usize);
+                let limits = Limits {
+                    frame_body: told(self.limits.frame_body),
+                    string: told(self.limits.string),
+                    offer: told(self.limits.offer),
+                    unsettled: told(self.limits.unsettled),
+                    uploads: told(self.limits.uploads),
+                };
+                self.send(&Message::Welcome(Welcome {
+                    version: VERSION,
+                    limits,
+                }));
             }
             (false, Message::Hello(Hello { version })) => {
                 self.close(Some(ProtocolError::UnsupportedVersion(version)));

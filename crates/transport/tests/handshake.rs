@@ -1567,3 +1567,36 @@ fn a_sync_session_may_send_a_stream_window_the_server_has_not_read() {
             .expect("written");
     });
 }
+
+#[test]
+fn a_server_fault_before_the_grant_reaches_the_device_as_a_fault() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::new(
+            at,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+        );
+        let admission = server.admit_next_ungranted();
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("the device's end");
+        let endpoint = device_endpoint(at);
+        let addr = server.addr();
+        let connecting = tokio::spawn(async move { end.connect(&endpoint, addr).await });
+        let admitted = within("the admission", admission)
+            .await
+            .expect("the admission ran")
+            .expect("the device is admitted");
+        admitted.connection.close(
+            quinn::VarInt::from_u32(spiegelbild_wire::close::SERVER_FAULT),
+            b"the registry cannot be read",
+        );
+        let connect = within("the device's connect", connecting)
+            .await
+            .expect("the connect ran");
+        assert!(
+            matches!(connect, Err(ConnectFailed::ServerFault)),
+            "the device is told the server failed: {:?}",
+            connect.err()
+        );
+    });
+}

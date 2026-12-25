@@ -125,6 +125,10 @@ pub enum Closed {
     Unreachable(String),
     /// The connection was lost.
     Lost(String),
+    /// The server failed: it could not go on with this connection, or not
+    /// now (it cannot read its registry, say). Nothing says this device is
+    /// not paired; try again later.
+    ServerFault(String),
     /// The server broke the protocol, as this device found.
     ServerError(ProtocolError),
     /// The server found this device breaking the protocol; its words.
@@ -149,6 +153,9 @@ impl fmt::Display for Closed {
             Closed::Busy => write!(f, "the server is busy; try again shortly"),
             Closed::Unreachable(why) => write!(f, "the server cannot be reached: {why}"),
             Closed::Lost(why) => write!(f, "the connection was lost: {why}"),
+            Closed::ServerFault(why) => {
+                write!(f, "the server failed; try again later: {why}")
+            }
             Closed::ServerError(error) => write!(f, "the server broke the protocol: {error:?}"),
             Closed::DeviceError(why) => {
                 write!(f, "the server says this device broke the protocol: {why}")
@@ -255,6 +262,9 @@ pub async fn connect(
             ConnectFailed::Refused => Closed::Refused,
             ConnectFailed::NotTheServer => Closed::NotTheServer,
             ConnectFailed::Busy => Closed::Busy,
+            ConnectFailed::ServerFault => {
+                Closed::ServerFault("the server failed before the session began".into())
+            }
             ConnectFailed::Lost(why) => Closed::Unreachable(why),
         })?,
     };
@@ -307,7 +317,7 @@ fn closed_by(error: ConnectionError) -> Closed {
                 Ok(close::REFUSED) => Closed::Refused,
                 Ok(close::BUSY) => Closed::Busy,
                 Ok(close::PROTOCOL) => Closed::DeviceError(reason),
-                Ok(close::SERVER_FAULT) => Closed::Lost(format!("the server failed: {reason}")),
+                Ok(close::SERVER_FAULT) => Closed::ServerFault(reason),
                 _ => Closed::Lost(error.to_string()),
             }
         }
@@ -439,8 +449,10 @@ async fn drive(mut driver: Driver) {
                 driver.pump();
                 // The pictures handed in and not yet taken by the machine
                 // end too; an offer after this gives its picture back.
+                // `recv` and not `try_recv`: an offer that holds a slot and
+                // has not yet put its picture in is waited for.
                 driver.offered.close();
-                while let Ok(picture) = driver.offered.try_recv() {
+                while let Some(picture) = driver.offered.recv().await {
                     let ended = Event::Ended(picture.handle, Ending::NotEnded);
                     let _ = driver.to_caller.send(ended);
                 }

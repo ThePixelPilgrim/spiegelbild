@@ -42,6 +42,7 @@ const SERVER_NAME: &str = "spiegelbild";
 /// not fit, and the code of a server that has no place for one more.
 const REFUSED: VarInt = VarInt::from_u32(close::REFUSED);
 const BUSY: VarInt = VarInt::from_u32(close::BUSY);
+const SERVER_FAULT: VarInt = VarInt::from_u32(close::SERVER_FAULT);
 
 /// The receive window of one stream.
 const STREAM_WINDOW: u64 = 1 << 20;
@@ -427,6 +428,10 @@ pub enum ConnectFailed {
     /// The server refused the attempt because too many are in progress at
     /// once; trying again shortly may succeed.
     Busy,
+    /// Admitted, and closed by a fault of the server before the session
+    /// began (it cannot read its registry, say); trying again later may
+    /// succeed. Nothing says the device is not paired.
+    ServerFault,
     /// The connection could not be made or was lost, for another reason.
     Lost(String),
 }
@@ -464,6 +469,9 @@ impl From<ConnectionError> for ConnectFailed {
             ConnectionError::ApplicationClosed(ref close) if close.error_code == BUSY => {
                 ConnectFailed::Busy
             }
+            ConnectionError::ApplicationClosed(ref close) if close.error_code == SERVER_FAULT => {
+                ConnectFailed::ServerFault
+            }
             other => ConnectFailed::Lost(other.to_string()),
         }
     }
@@ -473,6 +481,10 @@ impl fmt::Display for ConnectFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConnectFailed::Refused => write!(f, "the server refused this device"),
+            ConnectFailed::ServerFault => write!(
+                f,
+                "the server failed before the session began; try again later"
+            ),
             ConnectFailed::Busy => write!(
                 f,
                 "the server is busy with too many connections at once; try again shortly"

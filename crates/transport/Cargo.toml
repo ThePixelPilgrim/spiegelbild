@@ -11,6 +11,7 @@ quinn = { version = "0.11.12", default-features = false, features = ["runtime-to
 ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
 spiegelbild-wire = { version = "0.1.0", path = "../wire" }
+tokio = { version = "1.55.0", default-features = false, features = ["time"] }
 
 [dev-dependencies]
 tokio = { version = "1.55.0", default-features = false, features = ["rt", "time"] }

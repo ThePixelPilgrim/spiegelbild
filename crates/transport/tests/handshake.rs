@@ -169,6 +169,11 @@ fn a_cut_short_key_file_is_refused() {
             error.to_string().contains(&path.display().to_string()),
             "the sentence names the file: {error}"
         );
+        let parts = format!("{}.*.part", path.display());
+        assert!(
+            error.to_string().contains(&parts),
+            "the sentence names the parts beside it ({parts}): {error}"
+        );
     }
 }
 
@@ -197,12 +202,13 @@ fn two_that_make_a_key_at_once_end_with_the_same_key() {
 }
 
 #[test]
-fn a_part_left_beside_the_key_is_not_touched() {
+fn a_part_of_a_writer_that_may_still_run_is_not_touched() {
     let dir = fresh_dir("leftover");
     let path = dir.join("server.key");
+    // A part of another form, and one of this process, which is running.
     let parts = [
         dir.join("server.key.part"),
-        dir.join("server.key.4242.7.part"),
+        dir.join(format!("server.key.{}.999999.part", std::process::id())),
     ];
     for part in &parts {
         fs::write(part, b"half a key of another writer").expect("a part");
@@ -220,6 +226,31 @@ fn a_part_left_beside_the_key_is_not_touched() {
     }
     let again = KeyPair::load_or_make(&path).expect("the key is loaded");
     assert_eq!(again.public(), made.public());
+}
+
+/// A process id no process has: above the kernel's highest (2^22).
+const GONE: u32 = u32::MAX;
+
+#[test]
+fn a_part_of_a_writer_that_is_gone_is_removed() {
+    let dir = fresh_dir("gone");
+    let path = dir.join("server.key");
+    let part = dir.join(format!("server.key.{GONE}.0.part"));
+    let other_key = dir.join(format!("other.key.{GONE}.0.part"));
+    fs::write(&part, b"half a key").expect("a part");
+    fs::write(&other_key, b"half of another key").expect("a part");
+    let made = KeyPair::load_or_make(&path).expect("a key is made");
+    assert!(
+        !part.exists(),
+        "the part of a writer that is gone is removed"
+    );
+    assert!(other_key.exists(), "a part of another key's name is not");
+
+    // Also when the key is there and only loaded.
+    fs::write(&part, b"a second name of the key").expect("a part");
+    let loaded = KeyPair::load_or_make(&path).expect("the key is loaded");
+    assert_eq!(loaded.public(), made.public());
+    assert!(!part.exists(), "removed on loading too");
 }
 
 #[test]
@@ -365,8 +396,17 @@ struct Server {
 
 impl Server {
     fn new(at: SocketAddr, judge: Arc<dyn Judge>, limits: &Limits) -> Server {
+        Server::bounded(at, judge, limits, |end| end)
+    }
+
+    fn bounded(
+        at: SocketAddr,
+        judge: Arc<dyn Judge>,
+        limits: &Limits,
+        bound: impl FnOnce(ServerEnd) -> ServerEnd,
+    ) -> Server {
         let keys = KeyPair::generate().expect("the server's key");
-        let end = ServerEnd::new(&keys, judge, limits).expect("the server's end");
+        let end = bound(ServerEnd::new(&keys, judge, limits).expect("the server's end"));
         let endpoint = end.bind(at).expect("the server's endpoint");
         Server {
             end,
@@ -748,6 +788,134 @@ fn a_device_opens_no_more_upload_streams_than_the_server_allows() {
     });
 }
 
+#[test]
+fn a_handshake_that_stalls_is_dropped_at_the_deadline() {
+    on_each_loopback(|at| async move {
+        let deadline = Duration::from_millis(300);
+        let server = Server::bounded(at, Devices::new(vec![], true), &Limits::default(), |end| {
+            end.with_handshake_bounds(64, deadline)
+        });
+        let admission = server.admit_next();
+        let mut stalled = foreign::Stalled::start(server.addr());
+        stalled.stalls().await;
+        let refused = refusal(admission).await;
+        assert!(
+            matches!(refused, NotAdmitted::TimedOut),
+            "dropped at the deadline: {refused:?}"
+        );
+        stalled.release();
+    });
+}
+
+#[test]
+fn no_more_handshakes_than_allowed_are_in_progress_and_a_freed_place_is_given_again() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::bounded(
+            at,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+            |end| end.with_handshake_bounds(1, WAIT * 2),
+        );
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("the device's end");
+        let endpoint = device_endpoint(at);
+
+        // One handshake in progress takes the one place.
+        let stalled_admission = server.admit_next();
+        let mut stalled = foreign::Stalled::start(server.addr());
+        stalled.stalls().await;
+
+        let admission = server.admit_next();
+        let connect = within("the connect", end.connect(&endpoint, server.addr())).await;
+        assert!(
+            connect.is_err(),
+            "no second handshake while one is in progress"
+        );
+        let refused = refusal(admission).await;
+        assert!(matches!(refused, NotAdmitted::Busy), "refused: {refused:?}");
+
+        // The stalled one ends, and its place is given again, and again
+        // after a handshake that finished.
+        stalled.release();
+        let _ = within("the stalled admission", stalled_admission).await;
+        for round in 0..2 {
+            let admission = server.admit_next();
+            let link = within("the connect", end.connect(&endpoint, server.addr()))
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: the device connects: {e}"));
+            let admitted = within("the admission", admission)
+                .await
+                .expect("the admission ran");
+            assert!(admitted.is_ok(), "round {round}: admitted");
+            drop(link);
+        }
+    });
+}
+
+#[test]
+fn a_sync_session_holds_twice_uploads_full_streams_unread_and_more_flows_once_read() {
+    on_each_loopback(|at| async move {
+        const MIB: usize = 1 << 20;
+        let device = KeyPair::generate().expect("the device's key");
+        let limits = Limits {
+            uploads: 2,
+            ..Limits::default()
+        };
+        let server = Server::new(at, Devices::new(vec![device.public()], false), &limits);
+        let admission = server.admit_next();
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("the device's end");
+        let endpoint = device_endpoint(at);
+        let mut link = within("the connect", end.connect(&endpoint, server.addr()))
+            .await
+            .expect("the device connects");
+        let admitted = within("the admission", admission)
+            .await
+            .expect("the admission ran")
+            .expect("admitted");
+
+        // Twice `uploads` full streams and a full control stream, none read.
+        let full = vec![1u8; MIB];
+        for n in 0..4 {
+            let mut upload = within("an open", link.connection.open_uni())
+                .await
+                .expect("opened");
+            within("a full upload stream", upload.write_all(&full))
+                .await
+                .unwrap_or_else(|e| panic!("upload {n}: {e}"));
+            upload.finish().expect("finished");
+        }
+        within("a full control stream", link.send.write_all(&full))
+            .await
+            .expect("written");
+
+        // The server reads everything, and more flows on the control stream.
+        for n in 0..4 {
+            let mut upload = within("the upload at the server", admitted.connection.accept_uni())
+                .await
+                .expect("accepted");
+            let got = within("the upload's bytes", upload.read_to_end(2 * MIB))
+                .await
+                .expect("read");
+            assert_eq!(got.len(), MIB, "upload {n}");
+        }
+        let (_send, mut control) = within("the control stream", admitted.connection.accept_bi())
+            .await
+            .expect("accepted");
+        let reader = tokio::spawn(async move { control.read_to_end(32 * MIB).await });
+        let more = vec![2u8; 16 * MIB];
+        within("16 MiB more", link.send.write_all(&more))
+            .await
+            .expect("written");
+        link.send.finish().expect("finished");
+        let got = within("the control stream's bytes", reader)
+            .await
+            .expect("the reader ran")
+            .expect("read");
+        assert_eq!(got.len(), 17 * MIB, "all arrived");
+        assert!(got[..MIB].iter().all(|&b| b == 1) && got[MIB..].iter().all(|&b| b == 2));
+    });
+}
+
 /// A device and a server that are not built by this crate: they offer other
 /// protocols, or show a key they do not hold.
 mod foreign {
@@ -884,6 +1052,127 @@ mod foreign {
         }
         fn requires_raw_public_keys(&self) -> bool {
             true
+        }
+    }
+
+    /// Takes no server: it tells `entered` that the server's key has come,
+    /// and then holds its thread, and with it the runtime of its endpoint,
+    /// until `release` sends or is dropped. Until then the device sends
+    /// nothing at all, not even an acknowledgement.
+    #[derive(Debug)]
+    struct Stalls {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ServerCertVerifier for Stalls {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            let _ = self.entered.send(());
+            let _ = self.release.lock().expect("the release").recv();
+            Err(Error::General("released".into()))
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Err(Error::General("TLS 1.2".into()))
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Err(Error::General("not reached".into()))
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ED25519]
+        }
+        fn requires_raw_public_keys(&self) -> bool {
+            true
+        }
+    }
+
+    /// A device whose handshake with the server at `server` stalls once the
+    /// server has answered, on a thread and a runtime of its own.
+    pub struct Stalled {
+        entered: Option<std::sync::mpsc::Receiver<()>>,
+        release: Option<std::sync::mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Stalled {
+        pub fn start(server: std::net::SocketAddr) -> Stalled {
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let key = Key::generate();
+            let provider = provider();
+            let me = certified(&key.spki(), &key, &provider);
+            let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("TLS 1.3")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(Stalls {
+                    entered: entered_tx,
+                    release: std::sync::Mutex::new(release_rx),
+                }))
+                .with_client_cert_resolver(Arc::new(
+                    rustls::client::AlwaysResolvesClientRawPublicKeys::new(me),
+                ));
+            tls.alpn_protocols = vec![b"spiegelbild/1".to_vec()];
+            let quic = QuicClientConfig::try_from(tls).expect("a QUIC configuration");
+            let config = quinn::ClientConfig::new(Arc::new(quic));
+            let thread = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime")
+                    .block_on(async move {
+                        let bind = std::net::SocketAddr::new(server.ip(), 0);
+                        let endpoint = quinn::Endpoint::client(bind).expect("an endpoint");
+                        let connecting = endpoint
+                            .connect_with(config, server, "spiegelbild")
+                            .expect("a connect");
+                        let _ = tokio::time::timeout(super::WAIT, connecting).await;
+                    });
+            });
+            Stalled {
+                entered: Some(entered),
+                release: Some(release),
+                thread: Some(thread),
+            }
+        }
+
+        /// Waits until the server has answered and the device stalls.
+        pub async fn stalls(&mut self) {
+            let entered = self.entered.take().expect("not waited for yet");
+            let came = tokio::task::spawn_blocking(move || entered.recv_timeout(super::WAIT))
+                .await
+                .expect("the wait ran");
+            came.unwrap_or_else(|_| panic!("waited {:?} for the stall", super::WAIT));
+        }
+
+        /// Lets the device go on, which then gives the server up.
+        pub fn release(&mut self) {
+            drop(self.release.take());
+            if let Some(thread) = self.thread.take() {
+                thread.join().expect("the stalled device ran");
+            }
+        }
+    }
+
+    impl Drop for Stalled {
+        fn drop(&mut self) {
+            self.release();
         }
     }
 

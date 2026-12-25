@@ -12,12 +12,17 @@
 //! that fits only the other protocol costs a handshake and a close, and
 //! neither can make it hold a byte of a stream. The connection's receive
 //! window is 4 KiB until a sync session is admitted, and stays so under
-//! pairing, so that a peer with any key holds no more of the server.
+//! pairing, so that a peer with any key makes the server hold at most
+//! 4 KiB of unread stream data (quinn's own reassembly and receive
+//! batches come on top). Stream counts are counts at once: quinn gives a
+//! stream's credit back when it is freed, so the one bidirectional stream
+//! of either protocol is one at a time, not one in all.
 
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
@@ -44,6 +49,10 @@ const STREAM_WINDOW: u64 = 1 << 20;
 /// a connection may cost in stream state.
 const MOST_UPLOADS: usize = 512;
 
+/// The most handshakes in progress at once, and how long one may take.
+const MOST_HANDSHAKES: usize = 64;
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+
 /// The connection's receive window before admission and under pairing.
 const SMALL_WINDOW: u64 = 4 * 1024;
 
@@ -62,6 +71,10 @@ pub struct ServerEnd {
     config: quinn::ServerConfig,
     judge: Arc<dyn Judge>,
     limits: Limits,
+    /// Handshakes in progress, shared by every clone of this end.
+    in_progress: Arc<AtomicUsize>,
+    most_handshakes: usize,
+    deadline: Duration,
 }
 
 impl ServerEnd {
@@ -98,7 +111,18 @@ impl ServerEnd {
             config,
             judge,
             limits: *limits,
+            in_progress: Arc::new(AtomicUsize::new(0)),
+            most_handshakes: MOST_HANDSHAKES,
+            deadline: HANDSHAKE_DEADLINE,
         })
+    }
+
+    /// This end with at most `most` handshakes in progress at once, each
+    /// given up after `deadline`.
+    pub fn with_handshake_bounds(mut self, most: usize, deadline: Duration) -> ServerEnd {
+        self.most_handshakes = most;
+        self.deadline = deadline;
+        self
     }
 
     /// An endpoint at `at` that takes connections to this end.
@@ -112,16 +136,27 @@ impl ServerEnd {
     ///
     /// **The accept loop.** The caller takes each `quinn::Incoming` from
     /// the endpoint's `accept()` and runs `admit` for it on a task of its
-    /// own, at once: a handshake that stalls holds its task for up to the
-    /// idle time (30 seconds), and must not hold up the next one. The
-    /// endpoint holds at most 256 attempts that are not yet taken up, and
-    /// refuses more on its own. Under load the loop may, before `admit`,
+    /// own, at once: a handshake that stalls holds its task until the
+    /// deadline (10 seconds; a peer that keeps acknowledging would
+    /// otherwise hold it for ever, since every packet renews the idle
+    /// timer), and must not hold up the next one. At most 64 handshakes
+    /// are in progress at once; one more is refused ([`NotAdmitted::Busy`])
+    /// until a place is free. The endpoint holds at most 256 attempts that
+    /// are not yet taken up, and refuses more on its own. Under load the loop may, before `admit`,
     /// answer an attempt whose address is not yet proven with a retry
     /// (`if !incoming.remote_address_validated() { incoming.retry() }`,
     /// quinn's own calls), so that a peer must show it receives at its
     /// address before the server does the handshake's cryptography.
     pub async fn admit(&self, incoming: quinn::Incoming) -> Result<Admitted, NotAdmitted> {
-        let connection = incoming.await.map_err(|_| NotAdmitted::Handshake)?;
+        let Some(_place) = Place::take(&self.in_progress, self.most_handshakes) else {
+            incoming.refuse();
+            return Err(NotAdmitted::Busy);
+        };
+        // Dropping the handshake at the deadline drops the attempt.
+        let connection = match tokio::time::timeout(self.deadline, incoming).await {
+            Err(_) => return Err(NotAdmitted::TimedOut),
+            Ok(handshake) => handshake.map_err(|_| NotAdmitted::Handshake)?,
+        };
         let fitting = peer_key(&connection)
             .zip(agreed_protocol(&connection))
             .filter(|(key, protocol)| self.judge.judge(key).under(*protocol) == Verdict::Accept);
@@ -138,6 +173,27 @@ impl ServerEnd {
             key,
             protocol,
         })
+    }
+}
+
+/// One of the places for handshakes in progress, given back however
+/// `admit` ends.
+struct Place<'a>(&'a AtomicUsize);
+
+impl<'a> Place<'a> {
+    fn take(in_progress: &'a AtomicUsize, most: usize) -> Option<Place<'a>> {
+        in_progress
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+                (taken < most).then_some(taken + 1)
+            })
+            .ok()
+            .map(|_| Place(in_progress))
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -175,6 +231,12 @@ pub enum NotAdmitted {
     Handshake,
     /// The key does not fit the protocol agreed; the connection is closed.
     Refused,
+    /// As many handshakes as allowed are in progress; the attempt is
+    /// refused.
+    Busy,
+    /// The handshake did not finish by the deadline; the attempt is
+    /// dropped.
+    TimedOut,
 }
 
 impl fmt::Display for NotAdmitted {
@@ -182,6 +244,8 @@ impl fmt::Display for NotAdmitted {
         match self {
             NotAdmitted::Handshake => write!(f, "the handshake failed"),
             NotAdmitted::Refused => write!(f, "the key does not fit the protocol asked for"),
+            NotAdmitted::Busy => write!(f, "too many handshakes are in progress"),
+            NotAdmitted::TimedOut => write!(f, "the handshake did not finish in time"),
         }
     }
 }
@@ -324,7 +388,8 @@ struct Settings {
     keep_alive: Option<Duration>,
 }
 
-/// The streams the server lets an admitted device open.
+/// The streams the server lets an admitted device have open at once (quinn
+/// renews the credit of a freed stream), and its connection window.
 #[derive(Debug, PartialEq, Eq)]
 struct Grant {
     uni_streams: u64,
@@ -367,8 +432,9 @@ fn server_settings() -> Settings {
         uni_streams: 0,
         bidi_streams: 0,
         stream_window: STREAM_WINDOW,
-        // Before admission a peer may hold a few KiB of the server's memory
-        // and no more; a sync session gets its window at admission.
+        // Before admission a peer makes the server hold at most a few KiB
+        // of unread stream data (quinn's reassembly comes on top); a sync
+        // session gets its window at admission.
         connection_window: SMALL_WINDOW,
         // A silent connection ends after 30 seconds; the device keeps a
         // quiet one alive.
@@ -380,8 +446,9 @@ fn server_settings() -> Settings {
 fn grant(protocol: Protocol, limits: &Limits) -> Grant {
     match protocol {
         // "Never allow more than twice `Limits::uploads` streams at once"
-        // (`ServerSession`); and the one control stream, which the device
-        // opens.
+        // (`ServerSession`); and the control stream, which the device
+        // opens: one at a time, as quinn renews the credit of a freed
+        // stream.
         Protocol::Sync => Grant {
             uni_streams: twice_uploads(limits),
             bidi_streams: 1,
@@ -394,12 +461,15 @@ fn grant(protocol: Protocol, limits: &Limits) -> Grant {
                 .min(VarInt::MAX.into_inner()),
         },
         // The pairing exchange is one bidirectional stream opened by the
-        // device, and all such a connection may do.
+        // device, and all such a connection may do. The grant is one at a
+        // time, not one in all (quinn renews the credit of a freed stream):
+        // the pairing driver closes the connection after its one exchange.
         Protocol::Pairing => Grant {
             uni_streams: 0,
             bidi_streams: 1,
             // The request is about 20 bytes, and the answer goes the other
-            // way: a peer with any key holds no more than this.
+            // way: a peer with any key makes the server hold at most this
+            // much unread stream data.
             connection_window: SMALL_WINDOW,
         },
     }

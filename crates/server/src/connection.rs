@@ -115,11 +115,9 @@ pub(crate) fn start(
                 // the connection with a fault of the server; the server
                 // goes on.
                 let ran = catch_unwind(AssertUnwindSafe(|| {
-                    if settings.tell_arrivals {
-                        sink(Note::Connected {
-                            device: device.clone(),
-                        });
-                    }
+                    sink(Note::Connected {
+                        device: device.clone(),
+                    });
                     run(
                         received,
                         &connection,

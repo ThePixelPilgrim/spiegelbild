@@ -386,7 +386,9 @@ impl Gate {
         new
     }
 
-    /// Whether the last snapshot, fresh enough, says an offer is open.
+    /// Whether the last snapshot, fresh enough, says an offer is open; for
+    /// the tests.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn pairing_open(&self) -> bool {
         self.lock()
             .snapshot

@@ -300,9 +300,7 @@ async fn look_up(
     let joined = tokio::task::spawn_blocking(move || {
         let _place = place;
         let paired = registry::pair(&pairings.layout, &secret, &key, (pairings.clock)());
-        if let Ok(Pairing::Paired(device)) = &paired
-            && pairings.settings.tell_arrivals
-        {
+        if let Ok(Pairing::Paired(device)) = &paired {
             let device = device.clone();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (pairings.sink)(Note::Paired { device })

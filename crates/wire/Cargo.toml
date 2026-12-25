@@ -2,6 +2,7 @@
 name = "spiegelbild-wire"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "The messages phone and server of Spiegelbild exchange, their bytes, and reading them from pieces"

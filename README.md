@@ -37,7 +37,7 @@ is `target/release/spiegelbild`.
 
 ```
 spiegelbild serve <archive directory> [--listen <address:port>]
-spiegelbild enrol <archive directory> <person> <device> --address <address[:port]>
+spiegelbild enrol <archive directory> <person> <device> --address <address[:port]> [--address …]
 spiegelbild devices <archive directory>
 spiegelbild revoke <archive directory> <person> <device>
 ```
@@ -48,8 +48,16 @@ directory `.spiegelbild` the server's key and the registry of the phones.
 It listens on UDP port 47474 of all addresses, IPv6 and IPv4; open that
 port in a firewall (`--listen` with port 0 lets the system choose one).
 The line that begins with `listening on` says where it listens, the
-address its third word, and how many phones are paired; then one line per
-event. SIGINT or SIGTERM stops it.
+address its third word, and how many phones are paired; when `serve` made
+the archive anew, the next line says so, with the whole path, so that a
+mistyped path is seen at once. Then one line per event. SIGINT or SIGTERM
+stops it.
+
+Only `serve` makes an archive where there is none: `devices` and `revoke`
+need an existing archive and refuse a directory that holds none, and
+`enrol` needs an existing directory (an empty one, made for the archive
+before the first start, is taken), so that none of them makes an archive
+where a path was mistyped.
 
 `enrol` prints a pairing code for one phone, valid for 10 minutes, which
 is typed into the phone's app. For now the server cannot find its own

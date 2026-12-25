@@ -1,7 +1,10 @@
 //! What the tests over the loopback share: a real server over an archive
 //! in a fresh directory, pictures as files, and waits that fail the test.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test file of the crate uses a part of what is shared here"
+)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -118,8 +121,12 @@ impl Test {
     /// Starts the server at `at`, with the test's clock.
     pub fn serve_at(&mut self, at: SocketAddr, settings: spiegelbild_server::Settings) {
         let (to_notes, notes) = mpsc::unbounded_channel();
+        // The notes of a device that connected or paired are always told;
+        // no test here asserts on them, so they are skipped.
         let sink = Arc::new(move |note: Note| {
-            let _ = to_notes.send(note);
+            if !arrival(&note) {
+                let _ = to_notes.send(note);
+            }
         });
         self.notes = notes;
         let later = self.later.clone();
@@ -210,12 +217,16 @@ impl Test {
     }
 
     /// Waits for the server to say a connection ended; any other note on
-    /// the way is a fault the test did not expect.
+    /// the way, but a device's arrival, is a fault the test did not
+    /// expect.
     pub async fn session_ended(&mut self) {
-        match within("the server's note", self.notes.recv()).await {
-            Some(Note::Ended { .. }) => {}
-            Some(other) => panic!("the server noted {other:?}"),
-            None => panic!("the server's notes ended"),
+        loop {
+            match within("the server's note", self.notes.recv()).await {
+                Some(Note::Ended { .. }) => return,
+                Some(note) if arrival(&note) => {}
+                Some(other) => panic!("the server noted {other:?}"),
+                None => panic!("the server's notes ended"),
+            }
         }
     }
 
@@ -247,6 +258,11 @@ impl Test {
         let server = self.server.take().expect("the server runs");
         within("the server to stop", server.stop()).await;
     }
+}
+
+/// A note that a device connected or paired, which the tests skip.
+pub fn arrival(note: &Note) -> bool {
+    matches!(note, Note::Connected { .. } | Note::Paired { .. })
 }
 
 pub fn hash_of(content: &[u8]) -> ContentHash {

@@ -87,12 +87,10 @@ pub enum Note {
     /// read: every connection is ended as a fault of the server and none
     /// is taken until it is read again. Told once each time it goes stale.
     RegistryStale,
-    /// A device connected and was taken. Told only with
-    /// [`Settings::tell_arrivals`], on the session's thread, before any
-    /// other note of the connection.
+    /// A device connected and was taken. Told on the session's thread,
+    /// before any other note of the connection.
     Connected { device: DeviceId },
-    /// A device paired as `device`. Told only with
-    /// [`Settings::tell_arrivals`].
+    /// A device paired as `device`.
     Paired { device: DeviceId },
     /// The registry failed while a device paired (its look-up of the
     /// secret); the device was told the server failed. Only a device let
@@ -136,15 +134,11 @@ pub struct Settings {
     /// the server is busy and tries again in a moment. Held between 1 and
     /// the four places in all.
     pub pairings_per_address: usize,
-    /// Whether the sink is told of each connection taken
-    /// ([`Note::Connected`]) and each pairing made ([`Note::Paired`]). It
-    /// exists for the program `spiegelbild`, whose operator's log wants
-    /// them. Off by default: a caller that watches for what went wrong and
-    /// the ends of connections is not told more.
-    pub tell_arrivals: bool,
     /// For tests of a registry no longer read: the registry is read for
     /// this long, then no more, as by a refresh thread that died. `None`
-    /// (the default): read for as long as the server runs.
+    /// (the default): read for as long as the server runs. Only with the
+    /// feature `test-hooks`.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub read_registry_for: Option<Duration>,
 }
@@ -158,7 +152,7 @@ impl Default for Settings {
             stop_within: Duration::from_secs(5),
             pairing_within: Duration::from_secs(10),
             pairings_per_address: 1,
-            tell_arrivals: false,
+            #[cfg(feature = "test-hooks")]
             read_registry_for: None,
         }
     }
@@ -199,7 +193,9 @@ impl std::error::Error for ServeError {}
 pub struct Server {
     addr: SocketAddr,
     takes_ipv4: bool,
+    #[cfg(feature = "test-hooks")]
     gate: Arc<Gate>,
+    #[cfg(feature = "test-hooks")]
     handed: Arc<AtomicUsize>,
     key: PublicKey,
     endpoint: quinn::Endpoint,
@@ -251,7 +247,7 @@ pub fn serve(
             clock.clone(),
             report,
             stopped,
-            settings.read_registry_for,
+            read_registry_for(&settings),
         )
         .map_err(ServeError::Thread)?
     };
@@ -274,6 +270,7 @@ pub fn serve(
     let threads = Arc::new(Mutex::new(Vec::new()));
     let running = Arc::new(AtomicUsize::new(0));
     let stop_sink = sink.clone();
+    #[cfg(feature = "test-hooks")]
     let gate_kept = gate.clone();
     let handed = Arc::new(AtomicUsize::new(0));
     let pairings = Arc::new(Pairings {
@@ -304,7 +301,9 @@ pub fn serve(
     Ok(Server {
         addr,
         takes_ipv4,
+        #[cfg(feature = "test-hooks")]
         gate: gate_kept,
+        #[cfg(feature = "test-hooks")]
         handed,
         key: keys.public(),
         endpoint,
@@ -338,12 +337,14 @@ impl Server {
 
     /// For tests: how many pairing connections were handed to the pairing
     /// driver, past the handshake and the cap.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn pairings(&self) -> usize {
         self.handed.load(Ordering::Acquire)
     }
 
     /// For tests: whether the gate's snapshot says an offer is open.
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn pairing_open(&self) -> bool {
         self.gate.pairing_open()
@@ -426,6 +427,18 @@ fn listening_socket(at: SocketAddr) -> io::Result<(std::net::UdpSocket, bool)> {
         Err(error) => return Err(error),
     }
     Ok((socket.into(), takes_ipv4))
+}
+
+/// How long the registry is read: for as long as the server runs, but
+/// for the tests' hook.
+fn read_registry_for(settings: &Settings) -> Option<Duration> {
+    #[cfg(feature = "test-hooks")]
+    return settings.read_registry_for;
+    #[cfg(not(feature = "test-hooks"))]
+    {
+        let _ = settings;
+        None
+    }
 }
 
 /// Whether an IPv6 socket takes IPv4 too, after `set` tried to let it:

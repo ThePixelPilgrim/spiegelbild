@@ -61,6 +61,7 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 const MOST_PER_PREFIX: usize = 4;
 
 /// The shortest deadline tests may set.
+#[cfg(feature = "test-hooks")]
 const LEAST_DEADLINE: Duration = Duration::from_millis(200);
 
 /// The connection's receive window before admission and under pairing.
@@ -140,6 +141,7 @@ impl ServerEnd {
     /// given up after `deadline`; for tests. The bounds only tighten: each
     /// is held between its least (1 handshake, 200 ms) and its default (64,
     /// 10 seconds).
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn with_handshake_bounds(mut self, most: usize, deadline: Duration) -> ServerEnd {
         self.most_handshakes = most.clamp(1, MOST_HANDSHAKES);

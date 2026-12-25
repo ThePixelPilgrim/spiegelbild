@@ -422,6 +422,7 @@ dependencies = [
  "socket2",
  "spiegelbild-archive",
  "spiegelbild-client",
+ "spiegelbild-server",
  "spiegelbild-transport",
  "spiegelbild-wire",
  "tokio",
@@ -434,6 +435,7 @@ dependencies = [
  "quinn",
  "ring",
  "rustls",
+ "spiegelbild-transport",
  "spiegelbild-wire",
  "tokio",
 ]

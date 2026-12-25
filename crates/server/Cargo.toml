@@ -2,9 +2,17 @@
 name = "spiegelbild-server"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "The server of Spiegelbild: it carries out the server machine's commands on the archive"
+
+[features]
+# Hooks for the tests: the switches SPIEGELBILD_TEST_UID and
+# SPIEGELBILD_TEST_PANIC of the program, and the hidden setting and calls of
+# `serve`. Off by default; the tests turn it on (the dev-dependency on this
+# very package below), so a release build has none of them.
+test-hooks = []
 
 [[bin]]
 name = "spiegelbild"
@@ -19,3 +27,4 @@ tokio = { version = "1.55.0", default-features = false, features = ["rt", "signa
 
 [dev-dependencies]
 spiegelbild-client = { path = "../client" }
+spiegelbild-server = { path = ".", features = ["test-hooks"] }

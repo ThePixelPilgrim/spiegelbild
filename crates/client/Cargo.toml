@@ -14,5 +14,5 @@ tokio = { version = "1.55.0", default-features = false, features = ["rt", "sync"
 
 [dev-dependencies]
 spiegelbild-archive = { path = "../archive" }
-spiegelbild-server = { path = "../server" }
+spiegelbild-server = { path = "../server", features = ["test-hooks"] }
 tokio = { version = "1.55.0", default-features = false, features = ["rt", "sync", "time"] }

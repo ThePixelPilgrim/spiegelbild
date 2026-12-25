@@ -471,15 +471,33 @@ fn check_name(what: &'static str, typed: &str) -> Result<(), RegistryError> {
     Ok(())
 }
 
-/// The format characters that reorder or hide text: the Arabic letter
-/// mark, the zero-width spaces and joiners, the marks and embeddings of
-/// direction, the invisible operators and isolates, and the byte order
-/// mark.
+/// The characters that reorder or hide text: every format character
+/// (general category Cf) as far as it can be listed without a crate of the
+/// Unicode tables (the soft hyphen, the Arabic number signs and letter
+/// mark, the Syriac abbreviation mark, the Mongolian vowel separator, the
+/// zero-width spaces and joiners, the marks, embeddings and isolates of
+/// direction, the invisible operators, the deprecated format characters,
+/// the byte order mark, the interlinear annotation marks and the tags),
+/// and the line and paragraph separators. So a name of emoji joined by
+/// U+200D (the zero-width joiner) is refused too, and told the form
+/// without it.
 fn reorders_or_hides(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}'
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 

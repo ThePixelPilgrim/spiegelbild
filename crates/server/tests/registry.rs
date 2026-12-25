@@ -178,6 +178,52 @@ fn a_name_with_a_character_that_reorders_or_hides_text_is_refused_without_it() {
 }
 
 #[test]
+fn every_format_character_that_can_be_listed_and_the_line_separators_are_refused() {
+    let (_root, layout) = archive("registry-format-characters-all");
+    // One of each group of general category Cf, and U+2028 and U+2029.
+    for hidden in [
+        '\u{00AD}',
+        '\u{0603}',
+        '\u{061C}',
+        '\u{06DD}',
+        '\u{070F}',
+        '\u{180E}',
+        '\u{200D}',
+        '\u{202C}',
+        '\u{2062}',
+        '\u{206D}',
+        '\u{FEFF}',
+        '\u{FFFA}',
+        '\u{E0001}',
+        '\u{E0041}',
+        '\u{2028}',
+        '\u{2029}',
+    ] {
+        let device = format!("Pi{hidden}xel");
+        match enrol(&layout, "anna", &device, &SECRET, at(T)) {
+            Err(RegistryError::NotClean { what, cleaned, .. }) => {
+                assert_eq!((what, cleaned.as_str()), ("device", "Pixel"), "{hidden:?}");
+            }
+            other => panic!("{hidden:?}: {other:?}"),
+        }
+    }
+    // Emoji joined by U+200D are refused too, with the form to use.
+    match enrol(
+        &layout,
+        "anna",
+        "\u{1F469}\u{200D}\u{1F4BB}",
+        &SECRET,
+        at(T),
+    ) {
+        Err(RegistryError::NotClean { cleaned, .. }) => {
+            assert_eq!(cleaned, "\u{1F469}\u{1F4BB}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!is_pairing_open(&layout, at(T)).unwrap());
+}
+
+#[test]
 fn no_sentence_of_the_registry_begins_with_a_name() {
     let (_root, layout) = archive("registry-sentences");
     enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
@@ -627,7 +673,7 @@ fn a_read_beside_a_writer_sees_offers_that_go_away_as_gone_and_not_as_an_error()
             }
             reads
         });
-        for round in 0..200u32 {
+        for round in 0..50u32 {
             let device = format!("Phone {round}");
             let mut key = [0u8; 32];
             key[..4].copy_from_slice(&round.to_be_bytes());

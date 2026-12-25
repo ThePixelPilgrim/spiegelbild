@@ -149,6 +149,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[OsString]) -> Result<(), Exit> {
     // A fault on demand, for the test of how one is told.
+    #[cfg(feature = "test-hooks")]
     if std::env::var_os("SPIEGELBILD_TEST_PANIC").is_some() {
         panic!("a fault for the tests");
     }
@@ -304,10 +305,11 @@ fn address(text: &str, zero: bool) -> Result<SocketAddr, Exit> {
 
 /// `at`, if a phone can reach one server there: not every address of the
 /// server (`[::]`, `0.0.0.0`, as the start line shows them), not a group,
-/// not the broadcast address. Loopback is taken (tests, an emulator on the
-/// same machine).
+/// not the broadcast address, in their IPv4 forms and the IPv4-mapped IPv6
+/// forms of them. Loopback is taken (tests, an emulator on the same
+/// machine).
 fn reachable(text: &str, at: SocketAddr) -> Result<SocketAddr, Exit> {
-    let ip = at.ip();
+    let ip = at.ip().to_canonical();
     let why = if ip.is_unspecified() {
         "means every address of this server"
     } else if ip.is_multicast() {
@@ -447,7 +449,6 @@ async fn serving(
 ) -> Result<(), Exit> {
     let settings = Settings {
         stop_within: STOP_WITHIN,
-        tell_arrivals: true,
         ..Settings::default()
     };
     let server = spiegelbild_server::serve(
@@ -490,6 +491,14 @@ fn serve_failed(error: ServeError, by_default: bool) -> Exit {
                  start this one with --listen and another port, such as --listen {}",
                 at.port(),
                 SocketAddr::new(at.ip(), other)
+            ))
+        }
+        ServeError::Bind { at, source }
+            if source.kind() == io::ErrorKind::PermissionDenied && at.port() >= 1024 =>
+        {
+            failed(format!(
+                "the server may not listen on {at} ({source}); give --listen another address \
+                 or port, such as --listen [::]:{PORT}, or leave --listen out"
             ))
         }
         ServeError::Bind { at, source } if source.kind() == io::ErrorKind::PermissionDenied => {
@@ -825,8 +834,9 @@ fn probe_path(dir: &Path) -> PathBuf {
 /// The owner a file made in `dir` gets: a probe made there anew
 /// (`create_new`, which follows no link) and removed. A file already at
 /// its name (a probe a killed run left, or a link planted there) is
-/// removed first, never opened. `SPIEGELBILD_TEST_UID` stands in for the
-/// owner it is taken to have, for the tests.
+/// removed first, never opened. With the feature `test-hooks` (the
+/// tests), `SPIEGELBILD_TEST_UID` stands in for the owner it is taken to
+/// have.
 fn probe_owner(dir: &Path) -> io::Result<u32> {
     let probe = probe_path(dir);
     let make = || {
@@ -847,10 +857,14 @@ fn probe_owner(dir: &Path) -> io::Result<u32> {
     drop(file);
     let _ = fs::remove_file(&probe);
     let owner = owner?;
-    Ok(std::env::var("SPIEGELBILD_TEST_UID")
+    #[cfg(feature = "test-hooks")]
+    if let Some(uid) = std::env::var("SPIEGELBILD_TEST_UID")
         .ok()
         .and_then(|uid| uid.parse().ok())
-        .unwrap_or(owner))
+    {
+        return Ok(uid);
+    }
+    Ok(owner)
 }
 
 /// The sentence for an archive of user `owner` (`None`: who it is cannot
@@ -986,6 +1000,24 @@ mod tests {
             sentence.contains("for example: sudo -u '#4000000000' spiegelbild serve"),
             "{sentence}"
         );
+    }
+
+    #[test]
+    fn a_port_from_1024_up_that_may_not_be_taken_is_not_said_to_be_kept_for_root() {
+        let denied = |port: u16| {
+            let at = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            let source = io::Error::from(io::ErrorKind::PermissionDenied);
+            match serve_failed(ServeError::Bind { at, source }, false) {
+                Exit::Failed(sentence) => sentence,
+                _ => panic!("not a failure"),
+            }
+        };
+        let low = denied(80);
+        assert!(low.contains("below 1024"), "{low}");
+        let high = denied(5000);
+        assert!(!high.contains("below 1024"), "{high}");
+        assert!(high.contains("127.0.0.1:5000"), "{high}");
+        assert!(high.contains("--listen"), "{high}");
     }
 
     #[test]

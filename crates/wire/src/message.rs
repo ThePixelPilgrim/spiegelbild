@@ -1,0 +1,362 @@
+//! The messages, their encoding and decoding.
+
+use crate::limits::Limits;
+use crate::varint::{self, Reader};
+
+/// The 32 raw bytes of a content's hash (BLAKE3). No hashing is done here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Hash(pub [u8; 32]);
+
+/// What was wrong with the bytes the other end sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    /// A field reaches past the end of its body.
+    Truncated,
+    /// The stream ended inside a frame.
+    EndedInFrame,
+    /// An integer is written in a longer form than it needs.
+    NonMinimalInteger,
+    /// A string is not UTF-8.
+    NotUtf8,
+    /// A message of a type this version does not know.
+    UnknownType(u8),
+    /// A body (or a frame) has bytes left over after its fields.
+    TrailingBytes,
+    /// A `count` names more entries than the rest of the body could hold.
+    CountExceedsBody,
+    /// An answer of a Want other than 0, 1 or 2.
+    UnknownAnswer(u8),
+    /// A reason of a Refusal other than 1 to 4.
+    UnknownReason(u8),
+    /// A frame's body is longer than [`Limits::frame_body`].
+    FrameTooLarge { len: u64, limit: usize },
+    /// A string is longer than [`Limits::string`].
+    StringTooLong { len: u64, limit: usize },
+    /// An Offer or Want holds more pictures than [`Limits::offer`], or a
+    /// Receipt more than [`Limits::unsettled`].
+    TooManyPictures { count: u64, limit: usize },
+}
+
+/// A message could not be encoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    /// An integer field (or the zigzag form of `reported`) is not below 2^62.
+    IntegerTooLarge(u64),
+}
+
+/// Device to server: the first message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hello {
+    pub version: u64,
+}
+
+/// Server to device: the answer to Hello.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Welcome {
+    pub version: u64,
+}
+
+/// One picture of an Offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offered {
+    pub hash: Hash,
+    pub size: u64,
+    /// Seconds since 1970 as the phone reports them; may be negative.
+    pub reported: i64,
+    pub album: String,
+    pub name: String,
+}
+
+/// Device to server: pictures numbered `first`, `first + 1`, ...
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub first: u64,
+    pub pictures: Vec<Offered>,
+}
+
+/// The server's answer for one offered picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Stored already; send nothing.
+    Stored,
+    /// Send, beginning at byte `from`.
+    Send { from: u64 },
+    /// Busy; offer again later.
+    Busy,
+}
+
+/// Server to device: one answer per picture of the Offer with this `first`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Want {
+    pub first: u64,
+    pub answers: Vec<Answer>,
+}
+
+/// Server to device: these pictures are archived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub pictures: Vec<u64>,
+}
+
+/// Why the server refused a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// `1`: the bytes did not match the hash; offer again.
+    Mismatch,
+    /// `2`: cannot be archived under this album and name.
+    CannotArchive,
+    /// `3`: busy; offer again later.
+    Busy,
+    /// `4`: the server could not do it now; offer again later.
+    NotNow,
+}
+
+/// Server to device: a picture is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub picture: u64,
+    pub reason: Reason,
+}
+
+/// A control message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    Hello(Hello),
+    Welcome(Welcome),
+    Offer(Offer),
+    Want(Want),
+    Receipt(Receipt),
+    Refusal(Refusal),
+}
+
+const HELLO: u8 = 0x01;
+const WELCOME: u8 = 0x02;
+const OFFER: u8 = 0x10;
+const WANT: u8 = 0x11;
+const RECEIPT: u8 = 0x12;
+const REFUSAL: u8 = 0x13;
+
+/// The fewest bytes of one offered picture: the hash and four one-byte fields.
+const SMALLEST_OFFERED: usize = 32 + 4;
+
+/// The zigzag form of a signed number: 0, -1, 1, -2, ... become 0, 1, 2, 3, ...
+fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+fn unzigzag(value: u64) -> i64 {
+    ((value >> 1) as i64) ^ -((value & 1) as i64)
+}
+
+impl Reason {
+    fn byte(self) -> u8 {
+        match self {
+            Reason::Mismatch => 1,
+            Reason::CannotArchive => 2,
+            Reason::Busy => 3,
+            Reason::NotNow => 4,
+        }
+    }
+}
+
+impl Message {
+    /// Appends the message's bytes (type, body length, body) to `out`.
+    /// On an error `out` is left as it was.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let start = out.len();
+        let result = self.encode_unchecked(out);
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
+
+    fn encode_unchecked(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        out.push(self.type_byte());
+        let length_at = out.len();
+        self.encode_body(out)?;
+        // The body is written; its length goes in front of it.
+        let body_len = out.len() - length_at;
+        varint::put(out, body_len as u64)?;
+        let length_len = out.len() - length_at - body_len;
+        out[length_at..].rotate_right(length_len);
+        Ok(())
+    }
+
+    fn type_byte(&self) -> u8 {
+        match self {
+            Message::Hello(_) => HELLO,
+            Message::Welcome(_) => WELCOME,
+            Message::Offer(_) => OFFER,
+            Message::Want(_) => WANT,
+            Message::Receipt(_) => RECEIPT,
+            Message::Refusal(_) => REFUSAL,
+        }
+    }
+
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        match self {
+            Message::Hello(Hello { version }) | Message::Welcome(Welcome { version }) => {
+                varint::put(out, *version)
+            }
+            Message::Offer(offer) => {
+                varint::put(out, offer.first)?;
+                varint::put(out, offer.pictures.len() as u64)?;
+                for picture in &offer.pictures {
+                    out.extend_from_slice(&picture.hash.0);
+                    varint::put(out, picture.size)?;
+                    varint::put(out, zigzag(picture.reported))?;
+                    varint::put_string(out, &picture.album)?;
+                    varint::put_string(out, &picture.name)?;
+                }
+                Ok(())
+            }
+            Message::Want(want) => {
+                varint::put(out, want.first)?;
+                varint::put(out, want.answers.len() as u64)?;
+                for answer in &want.answers {
+                    match answer {
+                        Answer::Stored => out.push(0),
+                        Answer::Send { from } => {
+                            out.push(1);
+                            varint::put(out, *from)?;
+                        }
+                        Answer::Busy => out.push(2),
+                    }
+                }
+                Ok(())
+            }
+            Message::Receipt(receipt) => {
+                varint::put(out, receipt.pictures.len() as u64)?;
+                for &picture in &receipt.pictures {
+                    varint::put(out, picture)?;
+                }
+                Ok(())
+            }
+            Message::Refusal(refusal) => {
+                varint::put(out, refusal.picture)?;
+                out.push(refusal.reason.byte());
+                Ok(())
+            }
+        }
+    }
+
+    /// Decodes one message from `frame`, which holds exactly one whole
+    /// message: type, body length, body.
+    pub fn decode(frame: &[u8], limits: &Limits) -> Result<Message, ProtocolError> {
+        let mut reader = Reader::new(frame);
+        let kind = reader.byte()?;
+        let len = frame_len(reader.int()?, limits)?;
+        let body = reader.bytes(len)?;
+        if reader.remaining() > 0 {
+            return Err(ProtocolError::TrailingBytes);
+        }
+        decode_body(kind, body, limits)
+    }
+}
+
+/// A frame's body length, refused if over the limit.
+pub(crate) fn frame_len(len: u64, limits: &Limits) -> Result<usize, ProtocolError> {
+    if len > limits.frame_body as u64 {
+        return Err(ProtocolError::FrameTooLarge {
+            len,
+            limit: limits.frame_body,
+        });
+    }
+    Ok(len as usize)
+}
+
+/// Decodes the body of a message of type `kind`.
+pub(crate) fn decode_body(
+    kind: u8,
+    body: &[u8],
+    limits: &Limits,
+) -> Result<Message, ProtocolError> {
+    let mut reader = Reader::new(body);
+    let message = match kind {
+        HELLO => Message::Hello(Hello {
+            version: reader.int()?,
+        }),
+        WELCOME => Message::Welcome(Welcome {
+            version: reader.int()?,
+        }),
+        OFFER => {
+            let first = reader.int()?;
+            let count = reader.count(SMALLEST_OFFERED, limits.offer)?;
+            let mut pictures = Vec::with_capacity(count);
+            for _ in 0..count {
+                let hash = reader.bytes(32)?;
+                let mut raw = [0; 32];
+                raw.copy_from_slice(hash);
+                pictures.push(Offered {
+                    hash: Hash(raw),
+                    size: reader.int()?,
+                    reported: unzigzag(reader.int()?),
+                    album: reader.string(limits.string)?,
+                    name: reader.string(limits.string)?,
+                });
+            }
+            Message::Offer(Offer { first, pictures })
+        }
+        WANT => {
+            let first = reader.int()?;
+            let count = reader.count(1, limits.offer)?;
+            let mut answers = Vec::with_capacity(count);
+            for _ in 0..count {
+                answers.push(match reader.byte()? {
+                    0 => Answer::Stored,
+                    1 => Answer::Send {
+                        from: reader.int()?,
+                    },
+                    2 => Answer::Busy,
+                    other => return Err(ProtocolError::UnknownAnswer(other)),
+                });
+            }
+            Message::Want(Want { first, answers })
+        }
+        RECEIPT => {
+            let count = reader.count(1, limits.unsettled)?;
+            let mut pictures = Vec::with_capacity(count);
+            for _ in 0..count {
+                pictures.push(reader.int()?);
+            }
+            Message::Receipt(Receipt { pictures })
+        }
+        REFUSAL => {
+            let picture = reader.int()?;
+            let reason = match reader.byte()? {
+                1 => Reason::Mismatch,
+                2 => Reason::CannotArchive,
+                3 => Reason::Busy,
+                4 => Reason::NotNow,
+                other => return Err(ProtocolError::UnknownReason(other)),
+            };
+            Message::Refusal(Refusal { picture, reason })
+        }
+        other => return Err(ProtocolError::UnknownType(other)),
+    };
+    if reader.remaining() > 0 {
+        return Err(ProtocolError::TrailingBytes);
+    }
+    Ok(message)
+}
+
+/// The start of an upload stream: the picture's number and the first byte
+/// of the content that follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadHeader {
+    pub picture: u64,
+    pub from: u64,
+}
+
+impl UploadHeader {
+    /// Appends the header's bytes to `out`. On an error `out` is left as it was.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let start = out.len();
+        let result = varint::put(out, self.picture).and_then(|()| varint::put(out, self.from));
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
+}

@@ -66,3 +66,6 @@ decision ARCH_P6 @origin("proposal") @agreed("2026-12-24") "the app synchronises
 
 decision ARCH_P7 @origin("proposal") @agreed("2026-12-24") "the server finds the addresses it can be reached at from outside by itself, IPv6 first, asks the home router to open the way where the router allows it, and tells its devices; with no such address pictures are sent at home only"
   see "docs/decisions.md#ARCH_P7"
+
+decision ARCH_P8 @origin("proposal") @agreed("2026-12-26") "the connection is QUIC by the crates quinn and tokio with rustls and ring; each end proves a raw public key and accepts only the key it knows from the pairing"
+  see "docs/decisions.md#ARCH_P8"

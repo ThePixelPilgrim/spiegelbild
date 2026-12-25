@@ -20,7 +20,7 @@ component Pairing @core
 component ServerLink @core
   for      "the phone reaches its server wherever it is, and talks to nobody else"
   see      ARCH_D6, ARCH_D11, ARCH_P1
-  see      ARCH_P7
+  see      ARCH_P7, ARCH_P8
   needs    pairing_record, device_key, server_announcement, reachable_addresses
   owns     server_addresses    copies reachable_addresses  derives from pairing_record  on reachable_addresses
   owns     connection_attempt  derives from pairing_record, device_key, server_announcement, server_addresses

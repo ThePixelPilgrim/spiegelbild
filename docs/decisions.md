@@ -312,3 +312,43 @@ changed address while the phone is away.
 
 Confirmed by the user on 2026-12-24: "Das ist derzeitiges 80 20 ohne ein
 vps zu benötigen right? Agreed."
+
+## ARCH_P8
+
+**Proposal: the connection is made with `quinn` and `tokio`, `rustls`
+and `ring`, and each end proves a raw public key.** No certificate, no
+certificate authority, no name: each end holds an Ed25519 key pair, shows
+its public key in the TLS 1.3 handshake as a raw public key (RFC 7250),
+and accepts exactly the key it knows from the pairing. The server learns
+from the handshake which paired device connected; a key it does not know
+is refused in the handshake, before any stream.
+
+Agreed by the user on 2026-12-26: "I go with your recommendation".
+
+Found by a spike on 2026-12-26 (programs that ran):
+- Raw public keys work on both sides with the stable releases
+  (`rustls` 0.23.49, `quinn` 0.11.12); no crate for certificates is
+  needed.
+- `quinn` with `tokio` is 37 crates; `quinn-proto` alone with a loop of
+  our own is 32. The five more do the work at the socket that a loop of
+  our own would most likely get wrong (the address a server with several
+  addresses answers from, IPv6 above all; path MTU; GSO; ECN). The
+  protocol itself stays without input or output (ARCH_D14); `tokio` is
+  in the driver around it only.
+- `ring` builds with a C compiler alone. `aws-lc-rs`, which `rustls` now
+  prefers, brings `cmake` into the build. The `ring` provider is marked
+  deprecated in `rustls` since 0.23.48 because it has no post-quantum key
+  exchange; it works, and the provider is exchanged in one place if that
+  is wanted later.
+- The same program builds and links for `aarch64-linux-android`,
+  `armv7-linux-androideabi` and `x86_64-linux-android` with the NDK
+  (30.0.16248370) and nothing else.
+- A stream the receiver stops is not reset by the sender's library: the
+  sender's driver resets it, or the receiver's count of streams stays
+  taken. A reset can lose bytes sent before it, the header of an upload
+  included.
+
+Considered: self-signed certificates with a check of our own (works,
+more code and nothing gained); a loop of our own over `quinn-proto`
+(five crates fewer, several hundred lines of socket code to own).
+

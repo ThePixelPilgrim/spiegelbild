@@ -57,7 +57,7 @@ component Reachability
 
 component Gate
   for      "nobody but a paired device makes the server do anything"
-  see      ARCH_D6, ARCH_P1
+  see      ARCH_D6, ARCH_P1, ARCH_P8
   needs    connection_attempt, device_identity
   owns     server_key
   owns     authenticated_peer  derives from connection_attempt, device_identity, server_key

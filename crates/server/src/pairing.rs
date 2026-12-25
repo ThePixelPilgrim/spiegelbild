@@ -1,0 +1,304 @@
+//! The driver of a pairing connection: the one stream the device opens,
+//! carried through the server's pairing machine ([`ServerPairing`]), whose
+//! one look-up is the registry's [`pair`](registry::pair).
+//!
+//! **What a pairing connection may do.** It is let in by the gate while an
+//! offer is open, under any key, and taken only while fewer than
+//! [`MOST_PAIRINGS`] pairings hold a place; one more is closed with
+//! [`close::BUSY`] before its grant. Its grant is one bidirectional stream
+//! at a time and a window of 4 KiB. It has [`Settings::pairing_within`]
+//! (10 seconds) from its handshake, then it is closed with
+//! [`close::TIMED_OUT`]. The machine reads at most the bytes of one
+//! request; a second stream, a reset of the first or anything the machine
+//! does not take ends it with [`close::PROTOCOL`]. After the answer is
+//! written and acknowledged, the connection is closed with
+//! [`close::DONE`].
+//!
+//! **The look-up runs off the runtime.** [`registry::pair`] takes the
+//! registry's lock, which an operator's command may hold without limit, so
+//! it runs on a blocking thread, with the key the device proved in the
+//! handshake and the time of the server's clock. After it, and before the
+//! answer is sent, the gate's snapshot is refreshed, so that a device just
+//! paired is known to the gate when its first sync connection comes.
+//!
+//! **The deadline does not wait for the look-up.** At the deadline the
+//! connection is closed, whatever the look-up does; a look-up that
+//! finishes later has paired the device on the disk all the same (the
+//! offer is used up), and the device learns that by trying to sync. The
+//! look-up keeps the pairing's place until it finishes, so that a held
+//! lock cannot pile up waiting look-ups: at most [`MOST_PAIRINGS`]
+//! pairings, connections or look-ups, are under way at once.
+
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
+
+use spiegelbild_archive::Layout;
+use spiegelbild_transport::quinn::{self, ReadError, VarInt};
+use spiegelbild_transport::{Admitted, PublicKey};
+use spiegelbild_wire::{LookedUp, PairingCommand, Secret, ServerPairing, close};
+
+use crate::gate::Gate;
+use crate::registry::{self, Pairing, RegistryError};
+use crate::serve::{Clock, Note, Settings, Sink};
+
+/// The most pairings under way at once.
+pub(crate) const MOST_PAIRINGS: usize = 4;
+
+/// The most bytes of the device's stream read at once: the connection's
+/// window.
+const CHUNK: usize = 4 * 1024;
+
+/// What a pairing needs of the server.
+pub(crate) struct Pairings {
+    pub(crate) gate: Arc<Gate>,
+    pub(crate) layout: Arc<Layout>,
+    pub(crate) clock: Clock,
+    pub(crate) sink: Sink,
+    pub(crate) settings: Settings,
+    /// The places taken, of [`MOST_PAIRINGS`].
+    pub(crate) under_way: Arc<AtomicUsize>,
+    /// The connections handed to the driver, ever; for tests.
+    pub(crate) handed: Arc<AtomicUsize>,
+}
+
+/// One of the places for pairings under way, given back when the
+/// connection and its look-up, if any, are both done.
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    fn take(under_way: &Arc<AtomicUsize>) -> Option<Place> {
+        under_way
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+                (taken < MOST_PAIRINGS).then_some(taken + 1)
+            })
+            .ok()
+            .map(|_| Place(under_way.clone()))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Drives the pairing connection `admitted` to its end. Called right after
+/// its handshake.
+pub(crate) async fn drive(pairings: Arc<Pairings>, admitted: Admitted) {
+    let connection = admitted.connection.clone();
+    let Some(place) = Place::take(&pairings.under_way) else {
+        // Closed before its grant: it never had a stream.
+        connection.close(
+            VarInt::from_u32(close::BUSY),
+            b"the server has as many pairings under way as it takes; try again in a moment",
+        );
+        return;
+    };
+    pairings.handed.fetch_add(1, Ordering::AcqRel);
+    admitted.grant();
+    let within = pairings.settings.pairing_within;
+    let exchange = first(
+        exchange(&pairings, &connection, admitted.key, Arc::new(place)),
+        connection.closed(),
+    );
+    if tokio::time::timeout(within, exchange).await.is_err() {
+        connection.close(
+            VarInt::from_u32(close::TIMED_OUT),
+            b"the pairing took longer than the server allows",
+        );
+    }
+}
+
+/// What came while the driver waited.
+enum Came {
+    Read(Result<Option<quinn::Chunk>, ReadError>),
+    Looked(Result<LookedUp, Failed>),
+    SecondStream,
+}
+
+/// Why a look-up gave no answer.
+enum Failed {
+    Registry(RegistryError),
+    /// Its thread panicked, or could not be started.
+    Thread,
+}
+
+type LookUp = Pin<Box<dyn Future<Output = Result<LookedUp, Failed>> + Send>>;
+
+async fn exchange(
+    pairings: &Arc<Pairings>,
+    connection: &quinn::Connection,
+    key: PublicKey,
+    place: Arc<Place>,
+) {
+    let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+        return;
+    };
+    let mut machine = ServerPairing::new(pairings.settings.limits);
+    let mut looking: Option<LookUp> = None;
+    let mut device_done = false;
+    let mut out = Vec::new();
+    loop {
+        // Every output after every input.
+        loop {
+            out.extend(machine.take_bytes());
+            let Some(command) = machine.next_command() else {
+                break;
+            };
+            match command {
+                PairingCommand::LookUp(secret) => {
+                    looking = Some(Box::pin(look_up(
+                        pairings.clone(),
+                        secret,
+                        key,
+                        place.clone(),
+                    )));
+                }
+                PairingCommand::Done => {
+                    if send.write_all(&out).await.is_ok() && send.finish().is_ok() {
+                        // Closed once the device has the answer: a close
+                        // at once would drop what is not yet sent.
+                        let _ = send.stopped().await;
+                    }
+                    connection.close(VarInt::from_u32(close::DONE), b"");
+                    return;
+                }
+                PairingCommand::End(error) => {
+                    let reason = format!("{error:?}");
+                    connection.close(VarInt::from_u32(close::PROTOCOL), reason.as_bytes());
+                    return;
+                }
+            }
+        }
+        let came = {
+            let read = async {
+                if device_done {
+                    std::future::pending().await
+                } else {
+                    Came::Read(recv.read_chunk(CHUNK, true).await)
+                }
+            };
+            let looked = async {
+                match looking.as_mut() {
+                    Some(looking) => Came::Looked(looking.await),
+                    None => std::future::pending().await,
+                }
+            };
+            // The credit of the one stream comes back only when it is
+            // done; a stream more is a protocol error all the same.
+            let second = async {
+                match connection.accept_bi().await {
+                    Ok(_) => Came::SecondStream,
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            match first(first(read, looked), second).await {
+                First::A(First::A(came) | First::B(came)) | First::B(came) => came,
+            }
+        };
+        match came {
+            Came::Read(Ok(Some(chunk))) => machine.received(&chunk.bytes),
+            Came::Read(Ok(None)) => {
+                device_done = true;
+                machine.ended();
+            }
+            Came::Read(Err(ReadError::Reset(_))) => {
+                connection.close(
+                    VarInt::from_u32(close::PROTOCOL),
+                    b"the device reset its pairing stream",
+                );
+                return;
+            }
+            // The connection is gone.
+            Came::Read(Err(_)) => return,
+            Came::Looked(Ok(looked_up)) => {
+                looking = None;
+                machine.answer(looked_up);
+            }
+            Came::Looked(Err(failed)) => {
+                if let Failed::Registry(error) = failed {
+                    let sink = pairings.sink.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            sink(Note::PairingFault(error))
+                        }));
+                    });
+                }
+                connection.close(
+                    VarInt::from_u32(close::SERVER_FAULT),
+                    b"the server failed on the pairing; try again later",
+                );
+                return;
+            }
+            Came::SecondStream => {
+                connection.close(
+                    VarInt::from_u32(close::PROTOCOL),
+                    b"a pairing has one stream",
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// The registry's pairing of `key` with `secret`, on a blocking thread
+/// that keeps `place` until it is done, then the gate's snapshot
+/// refreshed.
+async fn look_up(
+    pairings: Arc<Pairings>,
+    secret: Secret,
+    key: PublicKey,
+    place: Arc<Place>,
+) -> Result<LookedUp, Failed> {
+    let joined = tokio::task::spawn_blocking(move || {
+        let _place = place;
+        let paired = registry::pair(
+            &pairings.layout,
+            secret.expose(),
+            key.as_bytes(),
+            (pairings.clock)(),
+        );
+        if paired.is_ok() {
+            for error in pairings.gate.refresh(&pairings.layout, (pairings.clock)()) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (pairings.sink)(Note::RegistryUnreadable(error))
+                }));
+            }
+        }
+        paired
+    })
+    .await;
+    match joined {
+        Ok(Ok(Pairing::Paired(device))) => Ok(LookedUp::PairAs {
+            person: device.person().to_string(),
+            device: device.device().to_string(),
+        }),
+        Ok(Ok(Pairing::NoSuchOffer)) => Ok(LookedUp::NoSuchOffer),
+        Ok(Err(error)) => Err(Failed::Registry(error)),
+        Err(_) => Err(Failed::Thread),
+    }
+}
+
+/// The first of two futures to be ready.
+enum First<A, B> {
+    A(A),
+    B(B),
+}
+
+async fn first<A: Future, B: Future>(a: A, b: B) -> First<A::Output, B::Output> {
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    poll_fn(|cx| {
+        if let Poll::Ready(out) = a.as_mut().poll(cx) {
+            return Poll::Ready(First::A(out));
+        }
+        if let Poll::Ready(out) = b.as_mut().poll(cx) {
+            return Poll::Ready(First::B(out));
+        }
+        Poll::Pending
+    })
+    .await
+}

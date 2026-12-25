@@ -32,6 +32,7 @@ use spiegelbild_wire::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::identity::Identity;
+use crate::pairing::{Record, ipv6_first};
 
 /// Where the contents of the pictures are read. Called on a thread that may
 /// block, for one picture at a time per upload. A read that fails or
@@ -284,6 +285,34 @@ pub async fn connect(
         },
         events: Events { events, connection },
     })
+}
+
+/// Connects as `identity` to the server it is paired with, by its pairing
+/// `record`: the server's key, and its addresses tried IPv6 first, then
+/// IPv4, one after another, each within [`Settings::connect_within`]. The
+/// next address is tried when one cannot be reached or did not prove the
+/// server's key; any other answer stands. With none reached, the last
+/// [`Closed::NotTheServer`] if any address gave one, else the last
+/// [`Closed::Unreachable`]. For 8 addresses that cannot be reached, at
+/// most 8 × 30 seconds by default.
+pub async fn connect_paired(
+    identity: &Identity,
+    record: &Record,
+    source: Arc<dyn Source>,
+    settings: Settings,
+) -> Result<Connection, Closed> {
+    let mut unreachable = None;
+    let mut not_the_server = None;
+    for at in ipv6_first(record.addresses()) {
+        match connect(identity, record.server(), at, source.clone(), settings).await {
+            Err(Closed::NotTheServer) => not_the_server = Some(Closed::NotTheServer),
+            Err(why @ Closed::Unreachable(_)) => unreachable = Some(why),
+            other => return other,
+        }
+    }
+    Err(not_the_server
+        .or(unreachable)
+        .unwrap_or_else(|| Closed::Unworkable("the pairing record names no address".into())))
 }
 
 impl Connection {

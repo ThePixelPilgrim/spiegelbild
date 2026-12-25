@@ -29,6 +29,17 @@
 //! at once, though its session's thread may take a moment to let go). The
 //! server besides has one thread that reads the registry and a timer that
 //! looks at the snapshot's age.
+//!
+//! **What a pairing costs.** A pairing connection is let in, under any
+//! key, only while an offer is open (as the gate saw at its last refresh,
+//! about every 500 ms: an offer made by the operator's command in another
+//! process is seen within about a second). It is a task on the runtime and
+//! a window of 4 KiB; while its secret is looked up, a blocking thread of
+//! the runtime too, which may wait on the registry's lock without limit
+//! (the runtime's shutdown waits for it). At most four pairings are under
+//! way at once, counted apart from the sync connections, each for at most
+//! [`Settings::pairing_within`] from its handshake and its look-up for as
+//! long as the lock is held: see the driver's doc (`pairing.rs`).
 
 use std::fmt;
 use std::io;
@@ -37,7 +48,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use spiegelbild_archive::{DeviceId, Layout, LayoutError};
 use spiegelbild_transport::{
@@ -47,6 +58,7 @@ use spiegelbild_wire::{Limits, close};
 
 use crate::connection;
 use crate::gate::{self, Gate, Taken};
+use crate::pairing::{self, Pairings};
 use crate::registry::RegistryError;
 use crate::session::Fault;
 
@@ -74,15 +86,26 @@ pub enum Note {
     /// read: every connection is ended as a fault of the server and none
     /// is taken until it is read again. Told once each time it goes stale.
     RegistryStale,
+    /// The registry failed while a device paired (its look-up of the
+    /// secret); the device was told the server failed. Only a device let
+    /// in while an offer is open can come so far, at most four at once.
+    PairingFault(RegistryError),
 }
 
-/// Where the server's notes go. Called on the sessions' threads and the
-/// registry's thread, and, for what [`serve`] reads at the start and what
+/// Where the server's notes go. Called on the sessions' threads, the
+/// registry's thread and the runtime's blocking threads (for a pairing),
+/// and, for what [`serve`] reads at the start and what
 /// [`Server::stop`] leaves running, on the caller's. A sink that blocks
 /// holds up the connection whose note it is; one that panics ends that
 /// connection (on a session's thread) or loses the note (elsewhere), and
 /// the server goes on.
 pub type Sink = Arc<dyn Fn(Note) + Send + Sync>;
+
+/// The present time as the registry sees it: when an offer ends, and the
+/// time a pairing is made at. Called off the runtime, on the registry's
+/// thread and the pairings' blocking threads. The server's own deadlines
+/// do not read it.
+pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 /// How the server runs.
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +119,9 @@ pub struct Settings {
     pub first_bytes_within: Duration,
     /// How long [`Server::stop`] waits for the sessions to end.
     pub stop_within: Duration,
+    /// How long a pairing connection may take from its handshake to its
+    /// end; then it is closed with [`close::TIMED_OUT`].
+    pub pairing_within: Duration,
     /// For tests of a registry no longer read: the registry is read for
     /// this long, then no more, as by a refresh thread that died. `None`
     /// (the default): read for as long as the server runs.
@@ -110,6 +136,7 @@ impl Default for Settings {
             most_connections: 64,
             first_bytes_within: Duration::from_secs(10),
             stop_within: Duration::from_secs(5),
+            pairing_within: Duration::from_secs(10),
             read_registry_for: None,
         }
     }
@@ -149,6 +176,8 @@ impl std::error::Error for ServeError {}
 /// the endpoint and its connections without waiting for them.
 pub struct Server {
     addr: SocketAddr,
+    gate: Arc<Gate>,
+    handed: Arc<AtomicUsize>,
     key: PublicKey,
     endpoint: quinn::Endpoint,
     accepting: Option<tokio::task::JoinHandle<()>>,
@@ -170,12 +199,13 @@ pub fn serve(
     root: &Path,
     at: SocketAddr,
     settings: Settings,
+    clock: Clock,
     sink: Sink,
 ) -> Result<Server, ServeError> {
     let layout = Arc::new(Layout::open(root).map_err(ServeError::Archive)?);
     let keys = KeyPair::load_or_make(layout.server_key()).map_err(ServeError::Key)?;
     let gate = Gate::new(settings.most_connections);
-    for error in gate.refresh(&layout) {
+    for error in gate.refresh(&layout, clock()) {
         tell(&sink, Note::RegistryUnreadable(error));
     }
     let end =
@@ -193,6 +223,7 @@ pub fn serve(
         gate::watch(
             gate.clone(),
             layout.clone(),
+            clock.clone(),
             report,
             stopped,
             settings.read_registry_for,
@@ -218,6 +249,17 @@ pub fn serve(
     let threads = Arc::new(Mutex::new(Vec::new()));
     let running = Arc::new(AtomicUsize::new(0));
     let stop_sink = sink.clone();
+    let gate_kept = gate.clone();
+    let handed = Arc::new(AtomicUsize::new(0));
+    let pairings = Arc::new(Pairings {
+        gate: gate.clone(),
+        layout: layout.clone(),
+        clock,
+        sink: sink.clone(),
+        settings,
+        under_way: Arc::new(AtomicUsize::new(0)),
+        handed: handed.clone(),
+    });
     let accepting = tokio::spawn(accept(Accepting {
         running: running.clone(),
         endpoint: endpoint.clone(),
@@ -227,9 +269,12 @@ pub fn serve(
         settings,
         sink,
         threads: threads.clone(),
+        pairings,
     }));
     Ok(Server {
         addr,
+        gate: gate_kept,
+        handed,
         key: keys.public(),
         endpoint,
         accepting: Some(accepting),
@@ -252,6 +297,19 @@ impl Server {
     /// The server's public key, which a device pins.
     pub fn key(&self) -> PublicKey {
         self.key
+    }
+
+    /// For tests: how many pairing connections were handed to the pairing
+    /// driver, past the handshake and the cap.
+    #[doc(hidden)]
+    pub fn pairings(&self) -> usize {
+        self.handed.load(Ordering::Acquire)
+    }
+
+    /// For tests: whether the gate's snapshot says an offer is open.
+    #[doc(hidden)]
+    pub fn pairing_open(&self) -> bool {
+        self.gate.pairing_open()
     }
 
     /// Stops the server: the endpoint and every connection are closed, and
@@ -321,6 +379,7 @@ struct Accepting {
     sink: Sink,
     running: Arc<AtomicUsize>,
     threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    pairings: Arc<Pairings>,
 }
 
 /// A session's thread counted as running, until it is dropped.
@@ -359,9 +418,8 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
     };
     let connection = admitted.connection.clone();
     let refuse = |why: &[u8]| connection.close(quinn::VarInt::from_u32(close::REFUSED), why);
-    if admitted.protocol != Protocol::Sync {
-        // The pairing is not served yet; the gate refuses it before this.
-        return refuse(b"no pairing is open");
+    if admitted.protocol == Protocol::Pairing {
+        return pairing::drive(accepting.pairings.clone(), admitted).await;
     }
     let (device, ticket) = match accepting.gate.take(&admitted.key, &connection) {
         Taken::In { device, ticket } => (device, ticket),

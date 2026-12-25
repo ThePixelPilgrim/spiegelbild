@@ -1,5 +1,8 @@
-//! The device's end of Spiegelbild as a library: the device's key, and a
-//! sync connection that sends pictures to the server it is paired with.
+//! The device's end of Spiegelbild as a library: the device's key, its
+//! pairing with a server by the code a person types ([`pair`], which keeps
+//! a [`Record`] beside the key), and a sync connection that sends pictures
+//! to the server it is paired with ([`connect_paired`]; [`connect`] takes
+//! the server's key and address as given).
 //!
 //! **The runtime is the caller's.** [`connect`] is called on a tokio
 //! runtime, and the connection lives in that runtime's tasks: the runtime
@@ -21,8 +24,12 @@
 
 mod connection;
 mod identity;
+mod pairing;
 
-pub use connection::{Closed, Connection, Event, Events, Offering, Settings, Source, connect};
+pub use connection::{
+    Closed, Connection, Event, Events, Offering, Settings, Source, connect, connect_paired,
+};
 pub use identity::Identity;
+pub use pairing::{PairingFailed, Record, RecordError, pair};
 pub use spiegelbild_transport::{KeyError, PublicKey};
 pub use spiegelbild_wire::{Ending, Handle, Hash, Limits, Picture, ProtocolError};

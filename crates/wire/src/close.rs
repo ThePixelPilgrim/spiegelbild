@@ -20,3 +20,8 @@ pub const BUSY: u32 = 3;
 /// The server failed on this connection (a fault of its own, not of the
 /// device); the device may try again.
 pub const SERVER_FAULT: u32 = 4;
+
+/// The connection's time ran out before its exchange was done: a pairing
+/// has 10 seconds from its handshake. Nothing says whether the server
+/// carried out what it was asked.
+pub const TIMED_OUT: u32 = 5;

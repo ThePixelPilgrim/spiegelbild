@@ -35,8 +35,15 @@
 //!   device at once, the newest wins.
 //! - **The cap**: at most as many sync connections hold a place as the gate
 //!   was made with; one more is [`Taken::Busy`].
-//! - **Pairing** is refused until the snapshot says an offer is open (it
-//!   never does yet: the pairing is not served).
+//! - **Pairing**: any key is accepted under `spiegelbild-pair/1` exactly
+//!   while the snapshot, fresh enough, says an offer is open at the time of
+//!   the server's clock as of its read; offers that cannot be read open
+//!   none (the error is reported once while it stays). An offer made by the
+//!   operator's command in another process is so seen within about a
+//!   second (the next refresh); a pairing refreshes the snapshot itself
+//!   before it answers, so that the device it paired is known to the gate
+//!   before its first sync connection comes, and a refresh begun before
+//!   another one that was taken is not taken.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -44,13 +51,14 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_transport::{Judge, PublicKey, Verdict, Verdicts, quinn};
 use spiegelbild_wire::close;
 
 use crate::registry::{self, RegistryError};
+use crate::serve::Clock;
 
 /// How often the registry is read while the server runs.
 pub(crate) const REFRESH: Duration = Duration::from_millis(500);
@@ -64,6 +72,8 @@ pub(crate) const MOST_AGE: Duration = Duration::from_secs(5);
 struct Snapshot {
     /// By the bytes of the key.
     devices: BTreeMap<[u8; 32], Known>,
+    /// An offer is open: any key may pair.
+    pairing: bool,
     read_at: Instant,
 }
 
@@ -74,7 +84,7 @@ enum Known {
 }
 
 impl Snapshot {
-    fn of(devices: Vec<registry::Device>, read_at: Instant) -> Snapshot {
+    fn of(devices: Vec<registry::Device>, pairing: bool, read_at: Instant) -> Snapshot {
         let mut known = BTreeMap::new();
         for device in devices {
             let key = device.key;
@@ -95,12 +105,17 @@ impl Snapshot {
         }
         Snapshot {
             devices: known,
+            pairing,
             read_at,
         }
     }
 
     fn fresh(&self) -> bool {
         self.read_at.elapsed() <= MOST_AGE
+    }
+
+    fn pairing_open(&self) -> bool {
+        self.pairing && self.fresh()
     }
 
     fn device(&self, key: &PublicKey) -> Option<&DeviceId> {
@@ -115,6 +130,27 @@ impl Snapshot {
             Some(Known::Paired(id)) if self.fresh() => Look::Fresh(id),
             Some(Known::Paired(_)) => Look::Stale,
             _ => Look::No,
+        }
+    }
+}
+
+/// A read of the registry, not yet taken by the gate.
+pub(crate) struct Read {
+    listing: Result<(Vec<registry::Device>, Vec<RegistryError>), RegistryError>,
+    /// Whether an offer is open, or why that cannot be read.
+    pairing: Result<bool, RegistryError>,
+    read_at: Instant,
+}
+
+impl Read {
+    /// Reads the registry, with `now` the time of the offers; no lock is
+    /// taken.
+    pub(crate) fn of(layout: &Layout, now: SystemTime) -> Read {
+        let read_at = Instant::now();
+        Read {
+            listing: registry::list_readable(layout),
+            pairing: registry::is_pairing_open(layout, now),
+            read_at,
         }
     }
 }
@@ -234,15 +270,18 @@ impl Gate {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Reads the registry and takes what it says; closes the open
+    /// Reads the registry and takes what it says: see [`Gate::take_read`].
+    pub(crate) fn refresh(&self, layout: &Layout, now: SystemTime) -> Vec<RegistryError> {
+        self.take_read(Read::of(layout, now))
+    }
+
+    /// Takes what a read of the registry says; closes the open
     /// connections whose key it no longer accepts. Gives back the errors
     /// not reported before: each bad file once while it stays bad, and a
     /// directory of the devices that cannot be read once while it stays so
     /// (the snapshot is then left as it was, and ages).
-    pub(crate) fn refresh(&self, layout: &Layout) -> Vec<RegistryError> {
-        let read_at = Instant::now();
-        let read = registry::list_readable(layout);
-        let (devices, bad) = match read {
+    pub(crate) fn take_read(&self, read: Read) -> Vec<RegistryError> {
+        let (devices, bad) = match read.listing {
             Ok(listing) => listing,
             Err(error) => {
                 let mut state = self.lock();
@@ -251,10 +290,25 @@ impl Gate {
                 return if first { vec![error] } else { Vec::new() };
             }
         };
+        // Offers that cannot be read open no pairing: it fails closed.
+        let (pairing, bad) = match read.pairing {
+            Ok(open) => (open, bad),
+            Err(error) => (false, bad.into_iter().chain([error]).collect()),
+        };
         // The map is built before the lock is taken.
-        let snapshot = Snapshot::of(devices, read_at);
+        let snapshot = Snapshot::of(devices, pairing, read.read_at);
         let bad_paths: BTreeSet<PathBuf> = bad.iter().filter_map(path_of).collect();
         let mut state = self.lock();
+        // A read begun before the one taken last says less: a pairing
+        // refreshes the snapshot beside the refresh thread, and what it
+        // read must not be undone by a read the thread began before it.
+        if state
+            .snapshot
+            .as_ref()
+            .is_some_and(|taken| taken.read_at > read.read_at)
+        {
+            return Vec::new();
+        }
         state.unreadable = false;
         let new: Vec<RegistryError> = bad
             .into_iter()
@@ -269,6 +323,14 @@ impl Gate {
         state.snapshot = Some(snapshot);
         state.stale_told = false;
         new
+    }
+
+    /// Whether the last snapshot, fresh enough, says an offer is open.
+    pub(crate) fn pairing_open(&self) -> bool {
+        self.lock()
+            .snapshot
+            .as_ref()
+            .is_some_and(Snapshot::pairing_open)
     }
 
     /// Closes every open connection as a fault of the server when the
@@ -369,11 +431,14 @@ impl Judge for Gate {
             Some(Look::Fresh(_) | Look::Stale) => Verdict::Accept,
             Some(Look::No) | None => Verdict::Refuse,
         };
-        // The pairing is not served yet.
-        Verdicts {
-            sync,
-            pairing: Verdict::Refuse,
-        }
+        // Any key may pair while an offer is open, in a snapshot fresh
+        // enough.
+        let pairing = if state.snapshot.as_ref().is_some_and(Snapshot::pairing_open) {
+            Verdict::Accept
+        } else {
+            Verdict::Refuse
+        };
+        Verdicts { sync, pairing }
     }
 }
 
@@ -384,6 +449,7 @@ impl Judge for Gate {
 pub(crate) fn watch(
     gate: Arc<Gate>,
     layout: Arc<Layout>,
+    clock: Clock,
     report: impl Fn(RegistryError) + Send + 'static,
     stop: mpsc::Receiver<()>,
     read_for: Option<Duration>,
@@ -396,7 +462,7 @@ pub(crate) fn watch(
                 if read_for.is_some_and(|read_for| started.elapsed() > read_for) {
                     return;
                 }
-                for error in gate.refresh(&layout) {
+                for error in gate.refresh(&layout, clock()) {
                     let _ = catch_unwind(AssertUnwindSafe(|| report(error)));
                 }
             }
@@ -444,7 +510,7 @@ mod tests {
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
         let gate = Gate::new(64);
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         let verdicts = gate.judge(&PublicKey::from_bytes(KEY));
         assert_eq!(verdicts.sync, Verdict::Accept);
         assert_eq!(verdicts.pairing, Verdict::Refuse);
@@ -459,14 +525,21 @@ mod tests {
         paired(&layout, "anna", "phone", KEY);
         paired(&layout, "ben", "phone", OTHER);
         let gate = Gate::new(64);
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         let stray = layout.registry().join("devices").join("anna").join("stray");
         fs::write(&stray, b"not a device\n").unwrap();
-        assert_eq!(gate.refresh(&layout).len(), 1, "the first time");
-        assert!(gate.refresh(&layout).is_empty(), "not reported again");
+        assert_eq!(
+            gate.refresh(&layout, SystemTime::now()).len(),
+            1,
+            "the first time"
+        );
+        assert!(
+            gate.refresh(&layout, SystemTime::now()).is_empty(),
+            "not reported again"
+        );
         // A device revoked while the stray file stays.
         registry::revoke(&layout, "anna", "phone").unwrap();
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         assert_eq!(
             gate.judge(&PublicKey::from_bytes(KEY)).sync,
             Verdict::Refuse
@@ -477,9 +550,13 @@ mod tests {
         );
         // Gone, and back: reported again.
         fs::remove_file(&stray).unwrap();
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         fs::write(&stray, b"not a device\n").unwrap();
-        assert_eq!(gate.refresh(&layout).len(), 1, "reported again");
+        assert_eq!(
+            gate.refresh(&layout, SystemTime::now()).len(),
+            1,
+            "reported again"
+        );
     }
 
     #[test]
@@ -489,11 +566,11 @@ mod tests {
         paired(&layout, "anna", "phone", KEY);
         paired(&layout, "ben", "phone", OTHER);
         let gate = Gate::new(64);
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         let file = layout.registry().join("devices").join("anna").join("phone");
         let text = fs::read_to_string(&file).unwrap();
         fs::write(&file, format!("{text}Revoked\n")).unwrap();
-        assert_eq!(gate.refresh(&layout).len(), 1);
+        assert_eq!(gate.refresh(&layout, SystemTime::now()).len(), 1);
         assert_eq!(
             gate.judge(&PublicKey::from_bytes(KEY)).sync,
             Verdict::Refuse
@@ -517,7 +594,7 @@ mod tests {
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
         let gate = Gate::new(64);
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         age(&gate);
         // Through the handshake, so that it is not told "refused".
         assert_eq!(
@@ -540,12 +617,12 @@ mod tests {
             !gate.sweep_stale(),
             "never read: told as unreadable instead"
         );
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         assert!(!gate.sweep_stale(), "fresh");
         age(&gate);
         assert!(gate.sweep_stale(), "told the first time");
         assert!(!gate.sweep_stale(), "not told again");
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         assert!(!gate.sweep_stale(), "fresh again");
         age(&gate);
         assert!(gate.sweep_stale(), "told again after a read");
@@ -563,7 +640,8 @@ mod tests {
             let _ = reported.send(error.to_string());
             panic!("a sink that panics");
         };
-        let thread = watch(gate.clone(), layout.clone(), report, stopped, None).unwrap();
+        let clock: Clock = Arc::new(SystemTime::now);
+        let thread = watch(gate.clone(), layout.clone(), clock, report, stopped, None).unwrap();
         let devices = layout.registry().join("devices").join("anna");
         fs::write(devices.join("stray-1"), b"x\n").unwrap();
         let wait = Duration::from_secs(10);
@@ -667,7 +745,7 @@ mod tests {
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
         let gate = Gate::new(64);
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         let connections = connections(2);
         let [older, newer] = &connections.server_side[..] else {
             unreachable!()
@@ -693,7 +771,7 @@ mod tests {
         paired(&layout, "anna", "phone", KEY);
         paired(&layout, "ben", "phone", OTHER);
         let gate = Gate::new(1);
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         let connections = connections(4);
         let c = &connections.server_side;
         let (anna, ben) = (PublicKey::from_bytes(KEY), PublicKey::from_bytes(OTHER));
@@ -711,14 +789,87 @@ mod tests {
     }
 
     #[test]
+    fn while_an_offer_is_open_any_key_is_accepted_for_pairing_and_none_after_it_ends() {
+        let root = fresh_dir("gate-pairing-open");
+        let layout = Layout::open(&root).unwrap();
+        paired(&layout, "anna", "phone", KEY);
+        let now = SystemTime::now();
+        registry::enrol(&layout, "anna", "tablet", &[3; 16], now).unwrap();
+        let gate = Gate::new(64);
+        assert!(gate.refresh(&layout, now).is_empty());
+        assert!(gate.pairing_open());
+        let stranger = PublicKey::from_bytes([8; 32]);
+        assert_eq!(gate.judge(&stranger).pairing, Verdict::Accept);
+        assert_eq!(gate.judge(&stranger).sync, Verdict::Refuse);
+        assert_eq!(
+            gate.judge(&PublicKey::from_bytes(KEY)).pairing,
+            Verdict::Accept
+        );
+        // Ten minutes and a second later, by the clock given.
+        let later = now + Duration::from_secs(10 * 60 + 1);
+        assert!(gate.refresh(&layout, later).is_empty());
+        assert!(!gate.pairing_open());
+        assert_eq!(gate.judge(&stranger).pairing, Verdict::Refuse);
+    }
+
+    #[test]
+    fn a_snapshot_too_old_takes_no_pairing() {
+        let root = fresh_dir("gate-pairing-stale");
+        let layout = Layout::open(&root).unwrap();
+        let now = SystemTime::now();
+        registry::enrol(&layout, "anna", "tablet", &[3; 16], now).unwrap();
+        let gate = Gate::new(64);
+        assert!(gate.refresh(&layout, now).is_empty());
+        age(&gate);
+        assert!(!gate.pairing_open());
+        let stranger = PublicKey::from_bytes([8; 32]);
+        assert_eq!(gate.judge(&stranger).pairing, Verdict::Refuse);
+    }
+
+    #[test]
+    fn offers_that_cannot_be_read_open_no_pairing_and_are_reported_once() {
+        let root = fresh_dir("gate-pairing-unreadable");
+        let layout = Layout::open(&root).unwrap();
+        let now = SystemTime::now();
+        registry::enrol(&layout, "anna", "tablet", &[3; 16], now).unwrap();
+        let offers = layout.registry().join("offers");
+        fs::write(offers.join("stray"), b"not an offer\n").unwrap();
+        let gate = Gate::new(64);
+        assert_eq!(gate.refresh(&layout, now).len(), 1, "the first time");
+        assert!(gate.refresh(&layout, now).is_empty(), "not again");
+        assert!(!gate.pairing_open(), "fails closed");
+        fs::remove_file(offers.join("stray")).unwrap();
+        assert!(gate.refresh(&layout, now).is_empty());
+        assert!(gate.pairing_open());
+    }
+
+    #[test]
+    fn a_read_begun_before_another_does_not_undo_what_the_later_one_took() {
+        let root = fresh_dir("gate-later-read-wins");
+        let layout = Layout::open(&root).unwrap();
+        let now = SystemTime::now();
+        let gate = Gate::new(64);
+        let early = Read::of(&layout, now);
+        // The device is paired between the two reads.
+        paired(&layout, "anna", "phone", KEY);
+        let late = Read::of(&layout, now);
+        assert!(gate.take_read(late).is_empty());
+        assert!(gate.take_read(early).is_empty());
+        assert_eq!(
+            gate.judge(&PublicKey::from_bytes(KEY)).sync,
+            Verdict::Accept
+        );
+    }
+
+    #[test]
     fn a_revoked_key_is_refused_after_the_refresh() {
         let root = fresh_dir("gate-revoked");
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
         let gate = Gate::new(64);
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         registry::revoke(&layout, "anna", "phone").unwrap();
-        assert!(gate.refresh(&layout).is_empty());
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         assert_eq!(
             gate.judge(&PublicKey::from_bytes(KEY)).sync,
             Verdict::Refuse

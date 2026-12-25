@@ -4,7 +4,10 @@
 //! The key is the device's standing with the server: who holds it is the
 //! paired device. On Android the directory must be one excluded from backup
 //! (the app's no-backup directory), so that the key does not leave the
-//! device in a backup of the app.
+//! device in a backup of the app. The pairing record ([`Record`]) lies
+//! beside the key.
+//!
+//! [`Record`]: crate::Record
 
 use std::path::Path;
 

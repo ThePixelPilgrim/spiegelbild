@@ -4,6 +4,7 @@
 
 mod connection;
 mod gate;
+mod pairing;
 mod registry;
 mod serve;
 mod session;
@@ -13,5 +14,5 @@ pub use registry::{
     pair, revoke, who_is,
 };
 
-pub use serve::{Note, ServeError, Server, Settings, Sink, serve};
+pub use serve::{Clock, Note, ServeError, Server, Settings, Sink, serve};
 pub use session::{Fault, Order, Session, Step, UnworkableLimits};

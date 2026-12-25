@@ -19,6 +19,8 @@ pub enum Order {
     /// Stop reading upload stream `stream` and drop what is held of it.
     StopReading { stream: u64 },
     /// Hand in again the bytes of upload stream `stream` not yet taken.
+    /// Given only for a stream that goes on: not for one the machine
+    /// stopped.
     Resume { stream: u64 },
     /// Hand in again the control bytes not yet taken.
     ResumeControl,
@@ -113,8 +115,10 @@ impl fmt::Display for Fault {
 ///   of it;
 /// - give the peer credit for a new upload stream only once the session
 ///   was told of an old one's end or reset, or stopped it, and never allow
-///   more than twice [`Limits::uploads`] at once; its receive window must
-///   leave room for that many streams whose bytes are not yet read;
+///   more than twice [`Limits::uploads`] at once; the connection's receive
+///   window must leave room for that many streams whose bytes are not yet
+///   read and for the control stream's window besides (control bytes held
+///   back take connection credit too);
 /// - tell [`gone`] when the connection ends, also after [`Order::End`].
 ///
 /// Memory is bounded by the [`Limits`]: one `Receiving` per content the
@@ -137,7 +141,8 @@ pub struct Session<'a> {
     out: Vec<u8>,
     orders: VecDeque<Order>,
     faults: Vec<Fault>,
-    /// Upload streams whose begin was answered during the current input.
+    /// Upload streams whose begin was answered during the current input
+    /// and that the machine did not stop.
     resumed: BTreeSet<u64>,
     /// Whether an answer was given during the current input.
     answered: bool,
@@ -171,6 +176,27 @@ impl<'a> Session<'a> {
     /// Bytes of the control stream. Advances `bytes` past what the machine
     /// took; the rest is to be handed in again on [`Order::ResumeControl`]
     /// (or with new bytes).
+    ///
+    /// Within one call the session hands the rest of the input to the
+    /// machine while its own output of that input is not yet sent. What
+    /// bounds that output: the session answers every command at once, so
+    /// the messages a control message brings about come in the same call,
+    /// and they are at most 15 times the input's length, and once per call
+    /// `22 × uploads` (of [`Limits`]) bytes more:
+    /// - a Hello (at least 3 bytes) gets the Welcome (at most 43: type,
+    ///   length, version and five limits);
+    /// - an Offer of `n` pictures (at least `4 + 36 n` bytes: each picture
+    ///   is a hash and four fields) gets its Want (at most `25 + 9 n`) and,
+    ///   per picture, a Refusal or an entry of a Receipt (at most 11 each);
+    /// - a GivenUp (at least 3 bytes) brings about nothing for its own
+    ///   picture; the place its let-go frees may let a held-back begin go
+    ///   out, which, answered busy, stored or failed, frees the next. Each
+    ///   of those pictures, at most twice `uploads` (the streams the
+    ///   machine reads), gets one Refusal or Receipt entry (at most 11).
+    ///
+    /// The transport must leave room for it: the send buffer of the control
+    /// stream must take 15 times the control bytes it hands in at once and
+    /// `22 × uploads` bytes more, besides what it holds unwritten.
     pub fn control_bytes(&mut self, bytes: &mut &[u8]) {
         loop {
             self.machine.control_bytes(bytes);
@@ -377,6 +403,9 @@ impl<'a> Session<'a> {
                 None
             }
             Command::StopReading { stream } => {
+                // A stream the machine stops does not go on: its begin, if
+                // answered in this input, is not resumed.
+                self.resumed.remove(&stream);
                 self.orders.push_back(Order::StopReading { stream });
                 None
             }

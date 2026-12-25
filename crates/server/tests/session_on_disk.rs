@@ -41,6 +41,10 @@ fn new_pictures_from_one_device_are_stored_and_filed() {
                 .join(&photo.picture.album)
                 .join(&photo.picture.name);
             assert_eq!(std::fs::read(&entry).unwrap(), photo.content, "{entry:?}");
+            assert!(
+                common::entries_on_disk(&layout, &phone(), photo),
+                "the entries of {handle:?} are not links to the stored content"
+            );
             assert_eq!(
                 device_note_lines(&layout, &photo.hash()),
                 vec![format!(
@@ -238,6 +242,10 @@ fn bytes_that_do_not_match_the_hash_leave_nothing_behind() {
 
 /// The link checks every Receipt as its bytes come out of the session: each
 /// picture it names has its device entry and its shared entry on the disk.
+/// The check runs when the session hands its bytes to the transport
+/// (`take_bytes`): before anything is sent, but after the machine wrote the
+/// Receipt. It shows that the session gives out no Receipt before the
+/// entries are made, not when the machine wrote it.
 #[test]
 fn a_receipt_names_only_pictures_whose_entries_are_on_the_disk() {
     for carriage in [Carriage::whole(), Carriage::pieces(5)] {
@@ -416,4 +424,114 @@ fn a_begin_held_back_resumes_its_stream() {
         assert!(round.faults.is_empty(), "seed {seed}: {:?}", round.faults);
     }
     assert!(resumes > 0, "no begin was held back");
+}
+
+/// Begins answered busy, among pictures given up, with one upload at a
+/// time and in orders a seed chooses: a begin the machine held back goes out
+/// on another input than its stream's, the machine stops the stream, and
+/// the session does not tell the transport to hand its bytes in again.
+#[test]
+fn a_stream_the_machine_stops_is_not_resumed() {
+    let limits = Limits {
+        uploads: 1,
+        ..Limits::default()
+    };
+    let mut stopped_resumes = 0;
+    let mut busy = 0;
+    for seed in 0..48 {
+        let root = fresh_dir("busy-not-resumed");
+        let layout = Layout::open(&root).unwrap();
+        let mut photos = Vec::new();
+        for i in 0..4 {
+            let mut given_up = Photo::new(
+                10 + i,
+                "Lost",
+                &format!("LOST_{i}.jpg"),
+                bytes(70 + i, 10 + 40 * i as usize),
+            );
+            given_up.unreadable = true;
+            photos.push(given_up);
+            photos.push(Photo::new(
+                20 + i,
+                "Camera",
+                &format!("IMG_{i}.jpg"),
+                bytes(80 + i, 30 + 40 * i as usize),
+            ));
+        }
+        // Another connection holds the contents that are not given up.
+        let store = ContentStore::new(&layout);
+        let elsewhere: Vec<_> = photos
+            .iter()
+            .filter(|p| !p.unreadable)
+            .map(|p| store.receive(p.hash(), p.content.len() as u64).unwrap())
+            .collect();
+        let round = Link::new(
+            limits,
+            &layout,
+            phone(),
+            &photos,
+            Carriage {
+                seed: Some(seed),
+                ..Carriage::whole()
+            },
+        )
+        .run();
+        drop(elsewhere);
+        for photo in &photos {
+            let handle = photo.picture.handle;
+            assert_eq!(
+                round.endings[&handle],
+                Ending::OfferAgainLater,
+                "seed {seed}"
+            );
+        }
+        busy += round
+            .refusals
+            .values()
+            .filter(|r| **r == spiegelbild_wire::Reason::Busy)
+            .count();
+        stopped_resumes += round.stopped_resumes;
+    }
+    assert!(busy > 0, "no begin was answered busy");
+    assert_eq!(stopped_resumes, 0, "stopped streams told to go on");
+}
+
+/// A device gives a picture up in the middle of its upload: its read fails.
+/// While the connection lives, the content is free for another sender, and
+/// it goes on from the bytes received.
+#[test]
+fn a_let_go_frees_the_content_while_the_session_lives() {
+    let root = fresh_dir("let-go-frees");
+    let layout = Layout::open(&root).unwrap();
+    let mut photo = Photo::new(1, "Camera", "VID_0002.mp4", bytes(10, 40_000));
+    photo.fails_at = Some(8192);
+    let size = photo.content.len() as u64;
+    let carriage = Carriage {
+        piece: 1024,
+        window: 4096,
+        read: 4096,
+        cut: None,
+        seed: None,
+    };
+    let mut link = Link::new(
+        Limits::default(),
+        &layout,
+        phone(),
+        std::slice::from_ref(&photo),
+        carriage,
+    );
+    link.settle();
+    let store = ContentStore::new(&layout);
+    let held = store.received_len(&photo.hash());
+    assert!(held > 0 && held < size, "{held} of {size} received");
+    match store.receive(photo.hash(), size) {
+        Ok(receiving) => assert_eq!(receiving.offset(), held),
+        Err(error) => panic!("the content is not free while the session lives: {error:?}"),
+    }
+    let round = link.hang_up();
+    assert_eq!(
+        round.endings[&photo.picture.handle],
+        Ending::OfferAgainLater
+    );
+    assert!(round.faults.is_empty(), "{:?}", round.faults);
 }

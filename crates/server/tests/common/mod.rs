@@ -40,6 +40,9 @@ pub struct Photo {
     pub content: Vec<u8>,
     /// Reading it fails: the device gives it up.
     pub unreadable: bool,
+    /// Reading it fails from this byte on: the device gives it up in the
+    /// middle of its upload.
+    pub fails_at: Option<u64>,
 }
 
 impl Photo {
@@ -57,6 +60,7 @@ impl Photo {
             },
             content,
             unreadable: false,
+            fails_at: None,
         }
     }
 
@@ -176,6 +180,9 @@ pub struct Round {
     /// The orders to hand in again the bytes of a stream that found bytes
     /// the session had not taken.
     pub resumes: usize,
+    /// The orders to hand in again the bytes of a stream the session had
+    /// stopped.
+    pub stopped_resumes: usize,
     pub cut: bool,
 }
 
@@ -258,6 +265,7 @@ impl<'a> Link<'a> {
                 receipts: Vec::new(),
                 faults: Vec::new(),
                 resumes: 0,
+                stopped_resumes: 0,
                 cut: false,
             },
             hanging_up: false,
@@ -268,6 +276,12 @@ impl<'a> Link<'a> {
     /// Moves until nothing can move or the cut comes, then hangs up: both
     /// machines are told the connection is gone.
     pub fn run(mut self) -> Round {
+        self.settle();
+        self.hang_up()
+    }
+
+    /// Moves until nothing can move or the cut comes; the connection stays.
+    pub fn settle(&mut self) {
         loop {
             self.pump();
             if self.carriage.cut.is_some_and(|cut| self.delivered >= cut) {
@@ -301,6 +315,10 @@ impl<'a> Link<'a> {
                 .collect();
             assert!(open.is_empty(), "quiet with {open:?} not ended");
         }
+    }
+
+    /// Both machines are told the connection is gone.
+    pub fn hang_up(mut self) -> Round {
         self.hanging_up = true;
         self.device.gone();
         self.take_device();
@@ -430,7 +448,8 @@ impl<'a> Link<'a> {
                 from,
                 len,
             } => {
-                if self.photos[&handle].unreadable {
+                let photo = &self.photos[&handle];
+                if photo.unreadable || photo.fails_at.is_some_and(|at| from >= at) {
                     self.device.read_failed(stream);
                     self.take_device_bytes();
                     return;
@@ -504,6 +523,9 @@ impl<'a> Link<'a> {
                             .is_some_and(|l| !l.untaken.is_empty())
                         {
                             self.round.resumes += 1;
+                        }
+                        if self.stops.contains(&stream) {
+                            self.round.stopped_resumes += 1;
                         }
                         self.feed_stream(stream);
                     }

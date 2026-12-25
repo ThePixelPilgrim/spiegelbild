@@ -796,8 +796,12 @@ fn existing(root: &Path, command: &str, writes: bool) -> Result<Layout, Exit> {
 /// the directory it lies in; so a share that maps owners to others is seen
 /// as the program sees it. Refused too when the directory cannot be looked
 /// at, or the probe not made in a directory its owner may write, because
-/// permission is denied. A directory not there yet, or one that not even
-/// its owner may write (the archive's own sentence says so), passes.
+/// permission is denied: so an immutable directory of this very user's
+/// (`chattr +i`) gets the owner sentence too. A directory not there yet,
+/// or one that not even its owner may write (the archive's own sentence
+/// says so), passes. Any other failure to make, look at or remove the
+/// probe (a directory planted at its name, say) is a refusal with its
+/// reason.
 fn same_owner(root: &Path, command: &str) -> Result<(), Exit> {
     let hidden = root.join(".spiegelbild");
     let dir = match fs::symlink_metadata(&hidden) {
@@ -815,16 +819,42 @@ fn same_owner(root: &Path, command: &str) -> Result<(), Exit> {
         }
         Err(_) => return Ok(()),
     };
-    let owner = Some(looked.uid());
-    match probe_owner(&dir) {
-        Ok(probe) if probe == looked.uid() => Ok(()),
-        Ok(_) => Err(failed(another_user(owner, command))),
-        Err(error)
-            if error.kind() == io::ErrorKind::PermissionDenied && looked.mode() & 0o200 != 0 =>
-        {
-            Err(failed(another_user(owner, command)))
+    match probed(probe_owner(&dir), looked.uid(), looked.mode()) {
+        Probed::Same | Probed::Unwritable => Ok(()),
+        Probed::Another => Err(failed(another_user(Some(looked.uid()), command))),
+        Probed::Failed(error) => Err(failed(format!(
+            "the owner of the archive cannot be checked: the probe file {} could not be made, \
+             looked at or removed ({error}); remove what lies at that path, then try again",
+            probe_path(&dir).display()
+        ))),
+    }
+}
+
+/// What a probe made in a directory of owner `owner` and mode `mode` says.
+#[derive(Debug)]
+enum Probed {
+    /// The program's files get the directory's owner.
+    Same,
+    /// They get another owner, or the directory's owner may write it and
+    /// this program may not: another user's.
+    Another,
+    /// Not even the directory's owner may write it: the archive's own
+    /// sentence says so.
+    Unwritable,
+    /// The probe could not be made, looked at or removed, for another
+    /// reason.
+    Failed(io::Error),
+}
+
+fn probed(probe: io::Result<u32>, owner: u32, mode: u32) -> Probed {
+    match probe {
+        Ok(probe) if probe == owner => Probed::Same,
+        Ok(_) => Probed::Another,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied && mode & 0o200 != 0 => {
+            Probed::Another
         }
-        Err(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Probed::Unwritable,
+        Err(error) => Probed::Failed(error),
     }
 }
 
@@ -866,8 +896,9 @@ fn probe_owner(dir: &Path) -> io::Result<u32> {
     };
     let owner = file.metadata().map(|meta| meta.uid());
     drop(file);
-    let _ = fs::remove_file(&probe);
+    let removed = fs::remove_file(&probe);
     let owner = owner?;
+    removed?;
     #[cfg(feature = "test-hooks")]
     if let Some(uid) = std::env::var("SPIEGELBILD_TEST_UID")
         .ok()
@@ -998,6 +1029,42 @@ mod tests {
             fs::symlink_metadata(probe_path(&dir)).is_err(),
             "the probe was left"
         );
+    }
+
+    #[test]
+    fn a_directory_planted_where_the_probe_goes_is_a_refusal_with_its_reason() {
+        let root = fresh_dir("probe-planted-directory");
+        let hidden = root.join(".spiegelbild");
+        let planted = probe_path(&hidden);
+        fs::create_dir_all(planted.join("inside")).unwrap();
+        let refused = same_owner(&root, "enrol");
+        fs::remove_dir_all(&planted).unwrap();
+        match refused {
+            Err(Exit::Failed(sentence)) => {
+                assert!(
+                    sentence.contains(&planted.display().to_string()),
+                    "{sentence}"
+                );
+                assert!(!sentence.starts_with("This archive belongs"), "{sentence}");
+            }
+            Err(_) => panic!("not a failure"),
+            Ok(()) => panic!("passed"),
+        }
+    }
+
+    #[test]
+    fn a_probe_refused_for_permission_is_another_user_s_only_where_the_owner_may_write() {
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        // Another user's 0700 directory, and an immutable one of this
+        // user's own: the owner may write by its mode, the probe is refused.
+        assert!(matches!(probed(denied(), 1000, 0o700), Probed::Another));
+        // A directory not even its owner may write passes to the archive's
+        // own sentence.
+        assert!(matches!(probed(denied(), 1000, 0o500), Probed::Unwritable));
+        assert!(matches!(probed(Ok(1000), 1000, 0o700), Probed::Same));
+        assert!(matches!(probed(Ok(1001), 1000, 0o700), Probed::Another));
+        let other = Err(io::Error::from(io::ErrorKind::IsADirectory));
+        assert!(matches!(probed(other, 1000, 0o700), Probed::Failed(_)));
     }
 
     #[test]

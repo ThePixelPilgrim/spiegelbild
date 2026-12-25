@@ -220,7 +220,7 @@ Its outputs:
 
 ## After the build: what the reviews changed and what they left for later
 
-Built on the branch `wire-sans-io` on 2026-12-25 and 26: five tasks, each reviewed, the machines twice, then a review of the whole branch and one of its fixes. The code and its tests are the truth where they differ from the task texts above; the wire format section was kept in step and is current.
+Built on the branch `wire-sans-io` on 2026-12-25: five tasks, each reviewed, the machines twice, then a review of the whole branch and one of its fixes. The code and its tests are the truth where they differ from the task texts above; the wire format section was kept in step and is current.
 
 **Changed by the reviews:** the message GivenUp, so that both ends count the unsettled pictures by control messages alone; the server's limits in Welcome, and a device that reads frames as large as the agreed limits allow; the server's machine stops reading control bytes instead of growing (tombstones for pictures given up while a command is out); an Offer is made when the driver takes the bytes, and refilled by whole batches; one upload place for the oldest picture, so that a video is not starved; a name too long for its hash suffix has its stem cut instead of being refused.
 

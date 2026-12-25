@@ -42,7 +42,7 @@ Given by the user on 2026-12-24; they hold for every session here.
   `cargo clippy --all-targets -- -D warnings`, `cargo test`, and
   `sdlint check design --deny-warnings --source .`; and the first line
   of `sdlint progress design --source .` says `0 missing` (`check` does
-  not report an `at` place that does not exist; found 2026-12-26).
+  not report an `at` place that does not exist; found 2026-12-25).
 - **Never build under `/tmp`.** A build outside the project's own
   directory goes to `~/.cache/claude-builds/<name>` or sets
   `CARGO_TARGET_DIR` to such a directory; every brief that lets an agent

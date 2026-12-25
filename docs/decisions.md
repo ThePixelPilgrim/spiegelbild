@@ -323,9 +323,9 @@ and accepts exactly the key it knows from the pairing. The server learns
 from the handshake which paired device connected; a key it does not know
 is refused in the handshake, before any stream.
 
-Agreed by the user on 2026-12-26: "I go with your recommendation".
+Agreed by the user on 2026-12-25: "I go with your recommendation".
 
-Found by a spike on 2026-12-26 (programs that ran):
+Found by a spike on 2026-12-25 (programs that ran):
 - Raw public keys work on both sides with the stable releases
   (`rustls` 0.23.49, `quinn` 0.11.12); no crate for certificates is
   needed.

@@ -2518,3 +2518,12 @@ The plan was built on the branch `archive-on-disk` on 2026-12-24: eight tasks, e
 - **Hardening against things only another program could put into the archive:** a symlink at a partial upload's path is followed; `Receiving::finish` accepts a file already at the content's path without checking it is the one it verified (unreachable from this crate alone); `create_dirs` accepts a file or symlink where it wants a directory.
 - **Small:** `Layout::open` with an empty path fails at the flush; `ContentHash::of_reader` does not try again on `Interrupted`; reading the capture month has no limit on the number of boxes of a video; JPEG fill bytes before the EXIF block lose the EXIF date (the name or the reported time is used).
 
+## Added on 2026-12-25: the note of a content's device entries (ARCH_D13)
+
+Beside each stored content, `<hash>.devices` holds one line per entry made for it in the device trees, relative to `devices/`; `device_entries` reads it and returns the noted places that hold the content now, each once. The note is only appended to. Built on the branch `entry-notes` and reviewed twice. Left for later:
+
+- **Building the notes again from the trees** when they are lost: no use reads them yet, and the first that does brings the rebuild with it.
+- **A directory in a device tree replaced by a symlink** is followed by the writer and the reader alike; the trees are trusted not to hold symlinks.
+- **A flush that failed once** may be reported as done by Linux on the retry; this holds for every flush of the crate, not only the note's.
+- **A failed flush of the note file itself** cannot be provoked in a test; only the flush of its directory is covered.
+

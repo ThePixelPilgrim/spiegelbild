@@ -579,6 +579,7 @@ fn no_arguments_help_and_a_wrong_command_show_the_usage_text() {
         lines.iter().all(|line| line.chars().count() <= 80),
         "{usage}"
     );
+    assert!(usage.contains("port 0"), "{usage}");
     for command in [
         "serve",
         "enrol",
@@ -762,7 +763,8 @@ fn a_device_pairs_with_the_printed_code_syncs_is_listed_and_once_revoked_is_refu
     let key = Identity::load_or_make(&phone).unwrap().public().to_string();
     let listed: Vec<&str> = devices.out.lines().collect();
     assert_eq!(listed.len(), 1, "{:?}", devices.out);
-    let words: Vec<&str> = listed[0].split_whitespace().collect();
+    // Tab-separated: names may hold spaces.
+    let words: Vec<&str> = listed[0].split('\t').collect();
     assert_eq!(words, ["anna", "phone", &key[..16]], "{:?}", listed[0]);
 
     let revoked = run(&["revoke", path(&root), "anna", "phone"]);
@@ -800,7 +802,7 @@ fn a_device_pairs_with_the_printed_code_syncs_is_listed_and_once_revoked_is_refu
         }
     });
     let devices = run(&["devices", path(&root)]);
-    let words: Vec<&str> = devices.out.split_whitespace().collect();
+    let words: Vec<&str> = devices.out.trim_end().split('\t').collect();
     assert_eq!(
         words,
         ["anna", "phone", &key[..16], "revoked"],
@@ -941,11 +943,77 @@ fn serve_on_a_port_taken_says_to_give_another_with_listen() {
     let args = ["serve", path(&root), "--listen", &at];
     let ran = run(&args);
     let sentence = one_sentence(&ran, &args);
+    // Another port of the address given.
+    let port = taken.local_addr().unwrap().port();
+    let other = if port == u16::MAX { port - 1 } else { port + 1 };
     assert!(
-        sentence.contains("taken") && sentence.contains("--listen"),
+        sentence.contains("taken") && sentence.contains(&format!("--listen 127.0.0.1:{other}")),
         "{sentence}"
     );
     drop(taken);
+    // The last port: the advice is the one below, not port 1 or 0.
+    if let Ok(last) = UdpSocket::bind("127.0.0.1:65535") {
+        let args = ["serve", path(&root), "--listen", "127.0.0.1:65535"];
+        let sentence = one_sentence(&run(&args), &args);
+        assert!(sentence.contains("--listen 127.0.0.1:65534"), "{sentence}");
+        drop(last);
+    }
+}
+
+#[test]
+fn serve_on_an_address_it_cannot_take_says_what_to_give() {
+    let dir = fresh_dir("cannot-bind");
+    let root = dir.join("archive");
+    // An address of no machine here (TEST-NET-1).
+    let args = ["serve", path(&root), "--listen", "192.0.2.1:0"];
+    let sentence = one_sentence(&run(&args), &args);
+    assert!(
+        sentence.contains("not an address of this machine"),
+        "{sentence}"
+    );
+    assert!(sentence.contains("--listen"), "{sentence}");
+    // A port below 1024, where the system keeps those for root.
+    let start = fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+        .ok()
+        .and_then(|text| text.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    if start > 1 && own_user().0 != 0 {
+        let args = ["serve", path(&root), "--listen", "127.0.0.1:1"];
+        let sentence = one_sentence(&run(&args), &args);
+        assert!(sentence.contains("below 1024"), "{sentence}");
+        assert!(sentence.contains("--listen [::]:47474"), "{sentence}");
+    }
+}
+
+#[test]
+fn revoking_a_device_already_revoked_says_so_and_succeeds() {
+    let dir = fresh_dir("revoked-twice");
+    let root = dir.join("archive");
+    let layout = Layout::open(&root).unwrap();
+    spiegelbild_server::enrol(
+        &layout,
+        "anna",
+        "phone",
+        &[3; 16],
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    spiegelbild_server::pair(&layout, &[3; 16], &[9; 32], std::time::SystemTime::now()).unwrap();
+    let first = run(&["revoke", path(&root), "anna", "phone"]);
+    assert!(first.status.success(), "{:?}", first.err);
+    assert!(
+        first.out.starts_with("revoked anna/phone"),
+        "{:?}",
+        first.out
+    );
+    let again = run(&["revoke", path(&root), "anna", "phone"]);
+    assert!(again.status.success(), "{:?}", again.err);
+    assert_eq!(again.err, "");
+    assert!(again.out.contains("already revoked"), "{:?}", again.out);
+    // A name in a sentence keeps its letters.
+    let args = ["revoke", path(&root), "anna", "ghost"];
+    let sentence = one_sentence(&run(&args), &args);
+    assert!(sentence.contains("\"anna\""), "{sentence}");
 }
 
 #[test]

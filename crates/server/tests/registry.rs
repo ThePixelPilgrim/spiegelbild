@@ -150,6 +150,48 @@ fn a_name_the_cleaning_would_change_is_refused_with_the_form_to_use() {
 }
 
 #[test]
+fn a_name_with_a_character_that_reorders_or_hides_text_is_refused_without_it() {
+    let (_root, layout) = archive("registry-format-characters");
+
+    for hidden in [
+        '\u{061C}', '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2060}', '\u{2069}',
+        '\u{FEFF}',
+    ] {
+        let device = format!("Pi{hidden}xel");
+        match enrol(&layout, "anna", &device, &SECRET, at(T)) {
+            Err(RegistryError::NotClean { what, cleaned, .. }) => {
+                assert_eq!((what, cleaned.as_str()), ("device", "Pixel"), "{hidden:?}");
+            }
+            other => panic!("{hidden:?}: {other:?}"),
+        }
+        let person = format!("{hidden}anna");
+        match enrol(&layout, &person, "Pixel", &SECRET, at(T)) {
+            Err(RegistryError::NotClean { what, cleaned, .. }) => {
+                assert_eq!((what, cleaned.as_str()), ("person", "anna"), "{hidden:?}");
+            }
+            other => panic!("{hidden:?}: {other:?}"),
+        }
+    }
+    assert!(!is_pairing_open(&layout, at(T)).unwrap());
+}
+
+#[test]
+fn no_sentence_of_the_registry_begins_with_a_name() {
+    let (_root, layout) = archive("registry-sentences");
+    enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
+    pair(&layout, &SECRET, &[1; 32], at(T)).unwrap();
+    let errors = [
+        enrol(&layout, "anna", "Pixel", &OTHER_SECRET, at(T)).unwrap_err(),
+        revoke(&layout, "anna", "ghost").unwrap_err(),
+    ];
+    for error in errors {
+        let text = error.to_string();
+        assert!(text.starts_with("the "), "{text}");
+        assert!(text.contains("\"anna\""), "{text}");
+    }
+}
+
+#[test]
 fn a_name_longer_than_a_file_name_is_refused() {
     let (_root, layout) = archive("registry-long-name");
     let long = "a".repeat(256);

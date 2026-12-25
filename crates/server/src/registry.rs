@@ -464,7 +464,10 @@ fn check_name(what: &'static str, typed: &str) -> Result<(), RegistryError> {
             len: typed.len(),
         });
     }
-    let id = DeviceId::new(typed, typed);
+    // Characters that reorder or hide text would make two names that look
+    // alike, or a list that reads otherwise than it is: kept out.
+    let visible: String = typed.chars().filter(|c| !reorders_or_hides(*c)).collect();
+    let id = DeviceId::new(&visible, &visible);
     let cleaned = id.person();
     if cleaned != typed {
         return Err(RegistryError::NotClean {
@@ -474,6 +477,18 @@ fn check_name(what: &'static str, typed: &str) -> Result<(), RegistryError> {
         });
     }
     Ok(())
+}
+
+/// The format characters that reorder or hide text: the Arabic letter
+/// mark, the zero-width spaces and joiners, the marks and embeddings of
+/// direction, the invisible operators and isolates, and the byte order
+/// mark.
+fn reorders_or_hides(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 fn seconds(time: SystemTime) -> u64 {
@@ -698,8 +713,8 @@ impl fmt::Display for RegistryError {
             ),
             Self::NameTaken { person, device } => write!(
                 f,
-                "{person} already has a device named \"{device}\" (paired or revoked); \
-                 names are not given twice, so choose another name."
+                "the person \"{person}\" already has a device named \"{device}\" (paired or \
+                 revoked); names are not given twice, so choose another name."
             ),
             Self::OfferOpen { person, device } => write!(
                 f,
@@ -708,7 +723,8 @@ impl fmt::Display for RegistryError {
             ),
             Self::UnknownDevice { person, device } => write!(
                 f,
-                "{person} has no device named \"{device}\"; the list of devices shows the names."
+                "the person \"{person}\" has no device named \"{device}\"; the list of devices \
+                 shows the names."
             ),
         }
     }

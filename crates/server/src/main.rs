@@ -63,7 +63,8 @@ usage:
   spiegelbild revoke <archive directory> <person> <device>
 
 serve    keeps the archive and takes pictures from the paired phones;
-         by default on UDP port 47474 of all addresses, IPv6 and IPv4
+         by default on UDP port 47474 of all addresses, IPv6 and IPv4;
+         --listen with port 0 lets the system choose the port
 enrol    makes a pairing code for one phone, valid for 10 minutes;
          --address is where the phone reaches the server (at most 8)
 devices  lists the phones: person, device, key, and whether revoked
@@ -464,11 +465,30 @@ async fn serving(
 fn serve_failed(error: ServeError, by_default: bool) -> Exit {
     match error {
         ServeError::Bind { at, source } if source.kind() == io::ErrorKind::AddrInUse => {
+            let other = match at.port() {
+                u16::MAX => u16::MAX - 1,
+                port => port + 1,
+            };
             failed(format!(
                 "the port {} is taken by another program (it may be a server already running); \
-                 start this one with --listen and another port, such as --listen [::]:{}",
+                 start this one with --listen and another port, such as --listen {}",
                 at.port(),
-                at.port().wrapping_add(1).max(1)
+                SocketAddr::new(at.ip(), other)
+            ))
+        }
+        ServeError::Bind { at, source } if source.kind() == io::ErrorKind::PermissionDenied => {
+            failed(format!(
+                "the server may not listen on port {} ({source}): this system keeps the ports \
+                 below 1024 for root; give --listen a port from 1024 up, such as \
+                 --listen [::]:{PORT}",
+                at.port()
+            ))
+        }
+        ServeError::Bind { at, source } if source.kind() == io::ErrorKind::AddrNotAvailable => {
+            failed(format!(
+                "the server cannot listen on {at}, which is not an address of this machine \
+                 ({source}); give --listen one of its addresses, or leave --listen out to \
+                 listen on all of them"
             ))
         }
         ServeError::Bind { at, source } if by_default => failed(format!(
@@ -644,24 +664,17 @@ fn devices(args: &[OsString]) -> Result<(), Exit> {
         say("no device is paired yet");
         return Ok(());
     }
-    let wide = |of: fn(&DeviceId) -> &str| {
-        devices
-            .iter()
-            .map(|device| of(&device.id).chars().count())
-            .max()
-            .unwrap_or(0)
-    };
-    let (persons, names) = (wide(DeviceId::person), wide(DeviceId::device));
+    // Tab-separated: names may hold spaces.
     for device in &devices {
         let key = PublicKey::from_bytes(device.key).to_string();
         let mut line = format!(
-            "{:persons$}  {:names$}  {}",
+            "{}\t{}\t{}",
             device.id.person(),
             device.id.device(),
             &key[..16]
         );
         if device.revoked {
-            line.push_str("  revoked");
+            line.push_str("\trevoked");
         }
         say(&line);
     }
@@ -685,10 +698,22 @@ fn revoke(args: &[OsString]) -> Result<(), Exit> {
     let layout = existing(&PathBuf::from(&parsed.places[0]), "revoke")?;
     let person = parsed.name(1, "person")?;
     let device = parsed.name(2, "device")?;
+    // Only read here, to say so: revoking again changes nothing.
+    let already = spiegelbild_server::list(&layout).is_ok_and(|devices| {
+        devices.iter().any(|known| {
+            known.revoked && known.id.person() == person && known.id.device() == device
+        })
+    });
     spiegelbild_server::revoke(&layout, &person, &device).map_err(failed)?;
-    say(&format!(
-        "revoked {person}/{device}: its key is no longer accepted, and its pictures stay"
-    ));
+    if already {
+        say(&format!(
+            "{person}/{device} was already revoked; nothing changed"
+        ));
+    } else {
+        say(&format!(
+            "revoked {person}/{device}: its key is no longer accepted, and its pictures stay"
+        ));
+    }
     Ok(())
 }
 
@@ -799,7 +824,8 @@ fn failed(error: impl Display) -> Exit {
 }
 
 /// `text` as a sentence: its first letter upper-case, a full stop at its
-/// end, on one line.
+/// end, on one line. No sentence given here begins with a name, so no
+/// name's letters are changed.
 fn sentence(text: impl Display) -> String {
     let text = text.to_string().replace('\n', " ");
     let text = text.trim_end();

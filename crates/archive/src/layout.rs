@@ -155,7 +155,8 @@ impl fmt::Display for LayoutError {
             Self::NotLinkable { from, to, source } => write!(
                 f,
                 "the archive cannot hard-link {} to {}: {source}. \
-                 The whole archive directory must lie on one file system.",
+                 The whole archive directory must lie on one file system that takes hard \
+                 links (FAT, exFAT and some network shares do not).",
                 from.display(),
                 to.display()
             ),

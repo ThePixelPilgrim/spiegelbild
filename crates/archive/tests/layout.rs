@@ -105,6 +105,8 @@ fn trees_on_two_file_systems_are_refused_by_trying_to_link() {
         "{error:?}"
     );
     assert!(error.to_string().contains("one file system"), "{error}");
+    // A file system without hard links is the other cause, and is named.
+    assert!(error.to_string().contains("FAT, exFAT"), "{error}");
 }
 
 #[test]

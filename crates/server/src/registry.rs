@@ -7,16 +7,35 @@
 //! ```text
 //! registry/devices/<person>/<device>   "key <64 hex digits>", then "revoked" when it is
 //! registry/offers/<id>                 "secret <hash>", "person …", "device …", "ends <seconds>"
-//! registry/wrong                       the count of wrong secrets since the last pairing
+//! registry/wrong                       the count of wrong secrets against the offers now open
 //! registry/lock                        locked by every change, never by a read
 //! ```
+//!
+//! A device's file holds exactly the line `key ` and 64 lower-case hex
+//! digits, and after it, when the device is revoked, exactly the line
+//! `revoked`. Any other line (`Revoked`, `revoked ` typed by hand) makes the
+//! file an error that names it, so that it never reads as "not revoked".
+//! Names in `devices/` and in a person's directory that begin with a dot are
+//! skipped (they are the registry's temporary files); anything else there
+//! that is not a device's file makes [`who_is`] and [`list`] fail with an
+//! error that names it.
+//!
+//! The count of wrong secrets belongs to the offers open together: it is
+//! set to 0 when an offer is made while none is open, is not set back by an
+//! offer made beside an open one, and is 0 again after a pairing and after
+//! the offers were voided. A wrong secret while no offer is open counts
+//! nothing. At 5 the open offers are void. A count that cannot be read or
+//! written voids them too: the limit fails closed.
 //!
 //! Every change is made under an exclusive lock on `registry/lock`, so the
 //! operator's command and the running server cannot lose each other's
 //! update or pair one offer twice; every file is written beside, flushed and
 //! renamed into place, and its directory flushed, so that after a crash it
 //! is whole or absent. The reads ([`who_is`], [`is_pairing_open`], [`list`])
-//! take no lock and make, change or remove nothing.
+//! take no lock and make, change or remove nothing. The changes ([`enrol`],
+//! [`pair`], [`revoke`]) wait for the lock without limit: an operator's
+//! command suspended while it holds the lock holds them up, so a caller on
+//! an async runtime runs them off the runtime (a blocking thread).
 //!
 //! Times are kept in whole seconds since 1970; a time before 1970 counts as
 //! 1970.
@@ -128,6 +147,10 @@ pub fn enrol(
     let _lock = registry.lock()?;
 
     let offers = registry.clear_ended(now)?;
+    if offers.is_empty() {
+        // The first offer of a new time in which offers are open.
+        registry.set_count(0)?;
+    }
     if offers
         .iter()
         .any(|offer| offer.person == person && offer.device == device)
@@ -190,22 +213,29 @@ pub fn pair(
     {
         return registry.no_such_offer(&offers);
     }
-    match devices.iter().find(|device| device.id == id) {
+    // What lies at the offer's path, and not what the list of devices
+    // calls by this name: a file system that ignores case finds another
+    // device's file there, which is never written over.
+    let path = registry.device_path(id.person(), id.device());
+    match read_device(&path) {
         // The crash between writing the device and removing the offer.
-        Some(device) if device.key == *key && !device.revoked => {}
-        Some(_) => return registry.no_such_offer(&offers),
-        None => {
+        Ok(device) if device.key == *key && !device.revoked => {}
+        Ok(_) => return registry.no_such_offer(&offers),
+        Err(RegistryError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             registry.dir("devices")?;
-            let person = registry.root.join("devices").join(id.person());
-            make_dir(&person)?;
+            make_dir(
+                path.parent()
+                    .expect("a device lies in its person's directory"),
+            )?;
             write_whole(
-                &person.join(id.device()),
+                &path,
                 format!("key {}\n", ContentHash::from_bytes(*key).to_hex()).as_bytes(),
             )?;
         }
+        Err(error) => return Err(error),
     }
     remove_all(std::slice::from_ref(offer))?;
-    write_whole(&registry.root.join("wrong"), b"0\n")?;
+    registry.set_count(0)?;
     Ok(Pairing::Paired(id))
 }
 
@@ -331,24 +361,32 @@ impl Registry {
         Ok(devices)
     }
 
-    /// Counts a try that paired nothing as a wrong secret; at the fifth
-    /// since the last pairing, removes every open offer.
+    /// Counts a try that paired nothing as a wrong secret against the
+    /// offers `open`; none open, it counts nothing. At the fifth, or where the
+    /// count cannot be read, the open offers are removed and flushed and then
+    /// the count is set to 0. Where the count cannot be written, the open
+    /// offers are removed before the error is returned.
     fn no_such_offer(&self, open: &[Offer]) -> Result<Pairing, RegistryError> {
-        let path = self.root.join("wrong");
-        let count = match fs::read_to_string(&path) {
-            Ok(text) => text
-                .trim_end()
-                .parse::<u64>()
-                .map_err(|_| invalid(&path, "this is no count of wrong secrets"))?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(source) => return Err(io_error(&path, source)),
+        if open.is_empty() {
+            return Ok(Pairing::NoSuchOffer);
         }
-        .saturating_add(1);
-        write_whole(&path, format!("{count}\n").as_bytes())?;
+        let path = self.root.join("wrong");
+        let count = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.strip_suffix('\n')?.parse::<u64>().ok())
+            .map_or(WRONG_SECRETS, |count| count.saturating_add(1));
         if count >= WRONG_SECRETS {
             remove_all(open)?;
+            self.set_count(0)?;
+        } else if let Err(error) = self.set_count(count) {
+            remove_all(open)?;
+            return Err(error);
         }
         Ok(Pairing::NoSuchOffer)
+    }
+
+    fn set_count(&self, count: u64) -> Result<(), RegistryError> {
+        write_whole(&self.root.join("wrong"), format!("{count}\n").as_bytes())
     }
 
     /// Removes the offers that have ended at `now`; returns the others.
@@ -366,6 +404,12 @@ fn check_name(what: &'static str, typed: &str) -> Result<(), RegistryError> {
     if typed.trim().is_empty() {
         return Err(RegistryError::EmptyName { what });
     }
+    if typed.len() > NAME_MAX {
+        return Err(RegistryError::TooLong {
+            what,
+            len: typed.len(),
+        });
+    }
     let id = DeviceId::new(typed, typed);
     let cleaned = id.person();
     if cleaned != typed {
@@ -373,12 +417,6 @@ fn check_name(what: &'static str, typed: &str) -> Result<(), RegistryError> {
             what,
             typed: typed.to_string(),
             cleaned: cleaned.to_string(),
-        });
-    }
-    if typed.len() > NAME_MAX {
-        return Err(RegistryError::TooLong {
-            what,
-            len: typed.len(),
         });
     }
     Ok(())
@@ -455,14 +493,22 @@ fn same_in_constant_time(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 fn read_device(path: &Path) -> Result<Device, RegistryError> {
     let text = fs::read_to_string(path).map_err(|source| io_error(path, source))?;
-    let (mut key, mut revoked) = (None, false);
-    for line in text.lines() {
-        if let Some(hex) = line.strip_prefix("key ") {
-            key = ContentHash::from_hex(hex).map(|hash| *hash.as_bytes());
-        } else if line == "revoked" {
-            revoked = true;
+    let mut lines = text.lines();
+    let key = lines
+        .next()
+        .and_then(|line| line.strip_prefix("key "))
+        .and_then(ContentHash::from_hex)
+        .map(|hash| *hash.as_bytes());
+    let revoked = match (lines.next(), lines.next()) {
+        (None, _) => false,
+        (Some("revoked"), None) => true,
+        _ => {
+            return Err(invalid(
+                path,
+                "a device's file holds its key line and, when it is revoked, the line \"revoked\", and nothing else",
+            ));
         }
-    }
+    };
     let name = |path: &Path| {
         path.file_name()
             .and_then(|name| name.to_str())
@@ -551,11 +597,9 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
     let dir = path
         .parent()
         .expect("a file of the registry has a directory");
-    let name = path.file_name().expect("a file of the registry has a name");
-    let mut beside = std::ffi::OsString::from(".");
-    beside.push(name);
-    beside.push(".new");
-    let beside = dir.join(beside);
+    // One name for every file of the directory, whatever the target's
+    // length: every write holds the registry's lock, and reads skip it.
+    let beside = dir.join(".new");
     (|| {
         let mut file = OpenOptions::new()
             .write(true)

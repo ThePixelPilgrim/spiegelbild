@@ -722,3 +722,203 @@ fn a_registry_that_cannot_be_read_is_an_error_and_not_an_unknown_device() {
     );
     assert!(!who_is(&layout, &KEY).unwrap().unwrap().revoked);
 }
+
+// --- after review --------------------------------------------------------
+
+fn wrong_tries(layout: &Layout, tries: u8, now: u64) {
+    for wrong in 0..tries {
+        assert_eq!(
+            pair(layout, &[100 + wrong; 16], &OTHER_KEY, at(now)).unwrap(),
+            Pairing::NoSuchOffer
+        );
+    }
+}
+
+#[test]
+fn a_count_that_is_not_a_number_voids_the_offers_at_the_next_wrong_try() {
+    let (root, layout) = archive("registry-count-garbled");
+    enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
+    fs::write(root.join(".spiegelbild/registry/wrong"), b"many\n").unwrap();
+
+    let answer = pair(&layout, &OTHER_SECRET, &KEY, at(T + 1));
+
+    assert!(!matches!(answer, Ok(Pairing::Paired(_))), "{answer:?}");
+    assert!(offers_of(&root).is_empty(), "{:?}", offers_of(&root));
+    assert!(!is_pairing_open(&layout, at(T + 1)).unwrap());
+}
+
+#[test]
+fn a_count_that_cannot_be_written_voids_the_offers() {
+    let (root, layout) = archive("registry-count-unwritable");
+    enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
+    let registry = root.join(".spiegelbild/registry");
+    let set = |mode: u32| fs::set_permissions(&registry, fs::Permissions::from_mode(mode)).unwrap();
+
+    set(0o500);
+    let writable = fs::write(registry.join(".probe"), b"").is_ok();
+    let answer = pair(&layout, &OTHER_SECRET, &KEY, at(T + 1));
+    set(0o700);
+    if writable {
+        eprintln!("skipped: this user writes what mode 500 forbids");
+        return;
+    }
+
+    assert!(
+        matches!(answer, Err(RegistryError::Io { .. })),
+        "{answer:?}"
+    );
+    assert!(offers_of(&root).is_empty(), "{:?}", offers_of(&root));
+    assert!(!is_pairing_open(&layout, at(T + 1)).unwrap());
+}
+
+#[test]
+fn a_name_of_the_longest_length_is_enrolled_paired_found_and_revoked() {
+    let (_root, layout) = archive("registry-longest-name");
+    let device = "d".repeat(255);
+    enrol(&layout, &"p".repeat(255), &device, &SECRET, at(T)).unwrap();
+
+    let id = DeviceId::new(&"p".repeat(255), &device);
+    assert_eq!(
+        pair(&layout, &SECRET, &KEY, at(T + 1)).unwrap(),
+        Pairing::Paired(id.clone())
+    );
+    assert_eq!(who_is(&layout, &KEY).unwrap().unwrap().id, id);
+    revoke(&layout, &"p".repeat(255), &device).unwrap();
+    assert!(who_is(&layout, &KEY).unwrap().unwrap().revoked);
+}
+
+#[test]
+fn a_temporary_file_left_by_a_crash_is_ignored_and_overwritten() {
+    let (root, layout) = paired_anna("registry-leftover");
+    let registry = root.join(".spiegelbild/registry");
+    let leftovers = [
+        registry.join(".new"),
+        registry.join("offers/.new"),
+        registry.join("devices/.new"),
+        registry.join("devices/anna/.new"),
+    ];
+    for leftover in &leftovers {
+        fs::write(leftover, b"half a file").unwrap();
+    }
+
+    assert_eq!(list(&layout).unwrap().len(), 1);
+    assert_eq!(who_is(&layout, &KEY).unwrap().unwrap().key, KEY);
+    assert!(!is_pairing_open(&layout, at(T + 1)).unwrap());
+
+    enrol(&layout, "anna", "Tablet", &OTHER_SECRET, at(T + 2)).unwrap();
+    pair(&layout, &OTHER_SECRET, &OTHER_KEY, at(T + 3)).unwrap();
+    for leftover in &leftovers[..2] {
+        assert!(!leftover.exists(), "{} is left", leftover.display());
+    }
+    assert!(!registry.join("devices/anna/.new").exists());
+    assert_eq!(list(&layout).unwrap().len(), 2);
+}
+
+#[test]
+fn after_the_offers_were_voided_a_new_offer_has_five_tries_of_its_own() {
+    let (root, layout) = archive("registry-count-after-void");
+    enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
+    wrong_tries(&layout, 5, T + 1);
+    assert!(offers_of(&root).is_empty());
+
+    enrol(&layout, "anna", "Pixel", &OTHER_SECRET, at(T + 2)).unwrap();
+    wrong_tries(&layout, 4, T + 3);
+
+    assert_eq!(
+        pair(&layout, &OTHER_SECRET, &KEY, at(T + 4)).unwrap(),
+        Pairing::Paired(DeviceId::new("anna", "Pixel"))
+    );
+}
+
+#[test]
+fn an_offer_made_beside_an_open_one_gives_it_no_more_tries() {
+    let (root, layout) = archive("registry-count-beside");
+    enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
+    wrong_tries(&layout, 3, T + 1);
+    enrol(&layout, "anna", "Tablet", &OTHER_SECRET, at(T + 2)).unwrap();
+
+    wrong_tries(&layout, 2, T + 3);
+
+    assert!(offers_of(&root).is_empty(), "{:?}", offers_of(&root));
+}
+
+#[test]
+fn wrong_secrets_while_no_offer_is_open_do_not_count_against_the_next() {
+    let (_root, layout) = archive("registry-count-none-open");
+    enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
+    // An old code used late: the offer has ended.
+    wrong_tries(&layout, 5, T + 600);
+
+    enrol(&layout, "anna", "Pixel", &OTHER_SECRET, at(T + 700)).unwrap();
+    wrong_tries(&layout, 4, T + 701);
+
+    assert!(is_pairing_open(&layout, at(T + 701)).unwrap());
+}
+
+/// A file system that ignores case finds "Mara/Pixel" at the path of an
+/// offer for "mara/Pixel"; here the clash is made by hand at the offer's path.
+#[test]
+fn a_device_file_at_the_path_of_an_offer_is_never_written_over() {
+    let (root, layout) = archive("registry-path-taken");
+    enrol(&layout, "mara", "Pixel", &SECRET, at(T)).unwrap();
+    let person = root.join(".spiegelbild/registry/devices/mara");
+    fs::create_dir_all(&person).unwrap();
+    let theirs = format!("key {}\n", hex(&OTHER_KEY));
+    fs::write(person.join("Pixel"), &theirs).unwrap();
+
+    assert_eq!(
+        pair(&layout, &SECRET, &KEY, at(T + 1)).unwrap(),
+        Pairing::NoSuchOffer
+    );
+    assert_eq!(fs::read_to_string(person.join("Pixel")).unwrap(), theirs);
+    assert_eq!(who_is(&layout, &KEY).unwrap(), None);
+}
+
+#[test]
+fn a_device_file_with_a_line_typed_otherwise_is_an_error_naming_it() {
+    for (case, line) in [
+        ("capital", "Revoked"),
+        ("space", "revoked "),
+        ("other", "paused"),
+    ] {
+        let (root, layout) = paired_anna(&format!("registry-hand-edited-{case}"));
+        let file = root.join(".spiegelbild/registry/devices/anna/Pixel");
+        fs::write(&file, format!("key {}\n{line}\n", hex(&KEY))).unwrap();
+
+        for answer in [who_is(&layout, &KEY).map(|_| ()), list(&layout).map(|_| ())] {
+            match answer {
+                Err(error @ RegistryError::Io { .. }) => {
+                    assert!(error.to_string().contains("anna/Pixel"), "{case}: {error}");
+                }
+                other => panic!("{case}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn looking_up_devices_makes_nothing() {
+    let (root, layout) = archive("registry-look-up-makes-nothing");
+
+    assert_eq!(who_is(&layout, &KEY).unwrap(), None);
+    assert!(list(&layout).unwrap().is_empty());
+
+    assert!(
+        !root.join(".spiegelbild/registry").exists(),
+        "a read made the registry"
+    );
+}
+
+#[test]
+fn a_long_unclean_name_is_told_its_length_first() {
+    let (_root, layout) = archive("registry-long-unclean");
+    let long = format!("a/{}", "b".repeat(300));
+
+    match enrol(&layout, "anna", &long, &SECRET, at(T)) {
+        Err(RegistryError::TooLong {
+            what: "device",
+            len: 302,
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+}

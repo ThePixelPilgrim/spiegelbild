@@ -53,7 +53,7 @@ const MOST_UPLOADS: usize = 512;
 const MOST_HANDSHAKES: usize = 64;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The most handshakes in progress from one IPv4 address or IPv6 /64, so
+/// The most handshakes in progress from one IPv4 address or IPv6 /48, so
 /// that one peer cannot take every place.
 const MOST_PER_PREFIX: usize = 4;
 
@@ -146,17 +146,22 @@ impl ServerEnd {
     ///
     /// **The accept loop.** The caller takes each `quinn::Incoming` from
     /// the endpoint's `accept()` and runs `admit` for it on a task of its
-    /// own, at once: a handshake that stalls holds its task until the
-    /// deadline (10 seconds; a peer that keeps acknowledging would
-    /// otherwise hold it for ever, since every packet renews the idle
-    /// timer), and must not hold up the next one. At most 64 handshakes
-    /// are in progress at once; one more is refused ([`NotAdmitted::Busy`])
-    /// until a place is free. The endpoint holds at most 256 attempts that
-    /// are not yet taken up, and refuses more on its own. Under load the loop may, before `admit`,
-    /// answer an attempt whose address is not yet proven with a retry
-    /// (`if !incoming.remote_address_validated() { incoming.retry() }`,
-    /// quinn's own calls), so that a peer must show it receives at its
-    /// address before the server does the handshake's cryptography.
+    /// own, at once, then goes on to the next `accept()`:
+    /// - `admit` itself answers every attempt from an address not yet
+    ///   proven with a Retry and returns [`NotAdmitted::Retried`]. That is
+    ///   no fault and nothing to log: the device follows the Retry by
+    ///   itself, and its next attempt comes as a new `Incoming` from
+    ///   `accept()`.
+    /// - At most 4 handshakes are in progress from one IPv4 address or one
+    ///   IPv6 /48, and at most 64 in all. One more is refused
+    ///   ([`NotAdmitted::Busy`]), and the device sees
+    ///   [`ConnectFailed::Busy`].
+    /// - A handshake that stalls holds its task until the deadline
+    ///   (10 seconds; a peer that keeps acknowledging would otherwise hold
+    ///   it for ever, since every packet renews the idle timer), so it must
+    ///   not hold up the next one: hence a task of its own.
+    /// - The endpoint holds at most 256 attempts not yet taken up, and
+    ///   refuses more on its own.
     pub async fn admit(&self, incoming: quinn::Incoming) -> Result<Admitted, NotAdmitted> {
         // An attempt from an address not yet proven is answered with a
         // Retry and takes no place: a peer that cannot receive at the
@@ -206,12 +211,13 @@ struct InProgress {
     per_prefix: HashMap<Prefix, usize>,
 }
 
-/// An IPv4 address, or the /64 an IPv6 address is in: what one peer can
-/// be taken to hold.
+/// An IPv4 address, or the /48 an IPv6 address is in: what one peer can
+/// be taken to hold. Not the /64: a routed /48 is had for free and holds
+/// 65536 /64s, while a household's devices share one /56 or /48 anyway.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Prefix {
     V4([u8; 4]),
-    V6([u8; 8]),
+    V6([u8; 6]),
 }
 
 impl Prefix {
@@ -221,8 +227,8 @@ impl Prefix {
             IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
                 Some(v4) => Prefix::V4(v4.octets()),
                 None => {
-                    let mut net = [0u8; 8];
-                    net.copy_from_slice(&v6.octets()[..8]);
+                    let mut net = [0u8; 6];
+                    net.copy_from_slice(&v6.octets()[..6]);
                     Prefix::V6(net)
                 }
             },
@@ -615,6 +621,33 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    fn key(text: &str) -> Prefix {
+        Prefix::of(text.parse().expect("an address"))
+    }
+
+    #[test]
+    fn two_mapped_ipv4_addresses_are_counted_apart() {
+        assert!(key("::ffff:192.0.2.1") != key("::ffff:198.51.100.7"));
+    }
+
+    #[test]
+    fn the_mapped_and_the_plain_form_of_one_ipv4_address_are_counted_together() {
+        assert!(key("::ffff:192.0.2.1") == key("192.0.2.1"));
+    }
+
+    #[test]
+    fn ipv6_addresses_in_one_48_are_counted_together() {
+        // One /48, different /64s and hosts.
+        assert!(key("2001:db8:1:0::1") == key("2001:db8:1:ffff::2"));
+        assert!(key("2001:db8:1:0::1") == key("2001:db8:1:0::2"));
+    }
+
+    #[test]
+    fn ipv6_addresses_in_different_48s_are_counted_apart() {
+        assert!(key("2001:db8:1::1") != key("2001:db8:2::1"));
+        assert!(key("2001:db8:1::1") != key("2001:db9:1::1"));
+    }
 
     #[test]
     fn the_server_lets_no_stream_be_opened_before_admission() {

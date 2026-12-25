@@ -88,8 +88,11 @@ const OFFER_SEEN_WITHIN: Duration = Duration::from_secs(1);
 /// their dashes are 71 characters, with the indent 73.
 const GROUPS_PER_LINE: usize = 12;
 
-/// Why the program ends with a status other than 0.
+/// Why the program ends early: with the usage text and status 0, or with
+/// a status other than 0.
 enum Exit {
+    /// `-h` or `--help` after a command: the usage text, status 0.
+    Help,
     /// Arguments it does not take: one sentence, or with none the usage
     /// text.
     Usage(Option<String>),
@@ -111,6 +114,10 @@ fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(Exit::Help) => {
+            let _ = io::stdout().write_all(USAGE.as_bytes());
+            ExitCode::SUCCESS
+        }
         Err(Exit::Usage(None)) => {
             let _ = io::stderr().write_all(USAGE.as_bytes());
             ExitCode::from(2)
@@ -177,6 +184,9 @@ fn parse(
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
+        if text == "-h" || text == "--help" {
+            return Err(Exit::Help);
+        }
         if text.starts_with("--") {
             let Some(&option) = options.iter().find(|option| **option == text) else {
                 return Err(Exit::Usage(Some(format!(
@@ -194,6 +204,11 @@ fn parse(
                 ))));
             };
             parsed.options.push((option, value.to_string()));
+        } else if text.starts_with('-') && text.len() > 1 {
+            return Err(Exit::Usage(Some(format!(
+                "The argument {text:?} begins with -, as an option does, and the command \
+                 {command} takes no such option: {form}."
+            ))));
         } else if parsed.places.len() < places.len() {
             parsed.places.push(arg.clone());
         } else {
@@ -221,10 +236,12 @@ impl Parsed {
     }
 
     fn name(&self, at: usize, what: &str) -> Result<String, Exit> {
-        self.places[at]
-            .to_str()
-            .map(str::to_string)
-            .ok_or_else(|| Exit::Usage(Some(format!("The name of the {what} is not text."))))
+        self.places[at].to_str().map(str::to_string).ok_or_else(|| {
+            Exit::Usage(Some(format!(
+                "The name of the {what} cannot be read as text (UTF-8): use plain \
+                     letters, digits and spaces."
+            )))
+        })
     }
 }
 
@@ -265,6 +282,27 @@ fn address(text: &str, zero: bool) -> Result<SocketAddr, Exit> {
         ))));
     }
     Ok(at)
+}
+
+/// `at`, if a phone can reach one server there: not every address of the
+/// server (`[::]`, `0.0.0.0`, as the start line shows them), not a group,
+/// not the broadcast address. Loopback is taken (tests, an emulator on the
+/// same machine).
+fn reachable(text: &str, at: SocketAddr) -> Result<SocketAddr, Exit> {
+    let ip = at.ip();
+    let why = if ip.is_unspecified() {
+        "means every address of this server"
+    } else if ip.is_multicast() {
+        "is a group (multicast) address, which names no one server"
+    } else if ip == IpAddr::V4(Ipv4Addr::BROADCAST) {
+        "is the broadcast address of the network, which names no one server"
+    } else {
+        return Ok(at);
+    };
+    Err(Exit::Usage(Some(format!(
+        "The address {text} {why}: give the one the phone reaches it at, such as \
+         --address 192.168.1.20."
+    ))))
 }
 
 // ---- the commands ---------------------------------------------------------
@@ -469,7 +507,7 @@ fn enrol(args: &[OsString]) -> Result<(), Exit> {
     }
     let addresses = typed
         .iter()
-        .map(|text| address(text, false))
+        .map(|text| address(text, false).and_then(|at| reachable(text, at)))
         .collect::<Result<Vec<_>, _>>()?;
     let layout = Layout::open(&root).map_err(failed)?;
     // The key `serve` makes at its first start, made here if this runs

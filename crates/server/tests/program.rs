@@ -364,6 +364,62 @@ fn stops_on(mut server: Child, signal: &str) -> Vec<String> {
 // ---- the tests of the brief ----------------------------------------------
 
 #[test]
+fn enrol_refuses_addresses_no_phone_can_reach_and_says_what_to_give() {
+    let dir = fresh_dir("unreachable-addresses");
+    let root = dir.join("archive");
+    Layout::open(&root).unwrap();
+    let root = path(&root);
+    for (address, word) in [
+        ("[::]", "every address"),
+        ("[::]:47474", "every address"),
+        ("::", "every address"),
+        ("0.0.0.0", "every address"),
+        ("0.0.0.0:47474", "every address"),
+        ("224.0.0.1", "multicast"),
+        ("[ff02::1]:47474", "multicast"),
+        ("255.255.255.255", "broadcast"),
+    ] {
+        let args = ["enrol", root, "anna", "phone", "--address", address];
+        let ran = run(&args);
+        let sentence = one_sentence(&ran, &args);
+        assert!(sentence.contains(word), "{address}: {sentence}");
+        assert!(sentence.contains("--address 192.168.1.20"), "{sentence}");
+    }
+    // Loopback is taken, without a word: tests and an emulator use it.
+    let ran = run(&["enrol", root, "anna", "phone", "--address", "127.0.0.1"]);
+    assert!(ran.status.success(), "{:?}", ran.err);
+    assert_eq!(ran.err, "");
+}
+
+#[test]
+fn help_after_a_command_shows_the_usage_and_a_name_that_is_no_text_is_refused() {
+    let help = run(&["--help"]);
+    for args in [["serve", "-h"], ["enrol", "--help"]] {
+        let ran = run(&args);
+        assert!(ran.status.success(), "{args:?}: {:?}", ran.err);
+        assert_eq!(ran.out, help.out, "{args:?}");
+    }
+    let dir = fresh_dir("name-no-text");
+    let root = dir.join("archive");
+    Layout::open(&root).unwrap();
+    use std::os::unix::ffi::OsStrExt;
+    let output = Command::new(PROGRAM)
+        .arg("revoke")
+        .arg(&root)
+        .arg(std::ffi::OsStr::from_bytes(b"ann\xff"))
+        .arg("phone")
+        .output()
+        .unwrap();
+    let ran = Ran {
+        status: output.status,
+        out: String::from_utf8(output.stdout).unwrap(),
+        err: String::from_utf8(output.stderr).unwrap(),
+    };
+    let sentence = one_sentence(&ran, &["revoke", "<not text>"]);
+    assert!(sentence.contains("plain letters"), "{sentence}");
+}
+
+#[test]
 fn no_arguments_help_and_a_wrong_command_show_the_usage_text() {
     let help = run(&["--help"]);
     assert!(help.status.success(), "{:?}", help.status);
@@ -449,6 +505,8 @@ fn enrol_prints_the_code_and_then_devices_shows_no_device_and_the_same_name_is_r
 fn wrong_arguments_to_each_command_are_one_sentence_and_a_failure() {
     let dir = fresh_dir("wrong-arguments");
     let root = dir.join("archive");
+    // An archive is there, so that each case meets its own refusal.
+    Layout::open(&root).unwrap();
     let root = path(&root);
     let nine: Vec<String> = (1..=9).map(|i| format!("192.0.2.{i}")).collect();
     let mut too_many = vec!["enrol", root, "anna", "phone"];
@@ -496,6 +554,9 @@ fn wrong_arguments_to_each_command_are_one_sentence_and_a_failure() {
         (vec!["devices", root, "extra"], "extra"),
         (vec!["revoke", root, "anna"], "device"),
         (vec!["revoke", root, "anna", "ghost"], "ghost"),
+        (vec!["serve", "-x"], "option"),
+        (vec!["devices", "-l"], "option"),
+        (vec!["enrol", root, "-anna", "phone"], "option"),
     ];
     for (args, word) in cases {
         let ran = run(&args);

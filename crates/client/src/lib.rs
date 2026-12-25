@@ -31,6 +31,6 @@ pub use connection::{
     Closed, Connection, Event, Events, Offering, Settings, Source, connect, connect_paired,
 };
 pub use identity::Identity;
-pub use pairing::{PairingFailed, Record, RecordError, forget, pair};
+pub use pairing::{Paired, PairingFailed, Record, RecordError, forget, pair};
 pub use spiegelbild_transport::{KeyError, PublicKey};
 pub use spiegelbild_wire::{Ending, Handle, Hash, Limits, Picture, ProtocolError};

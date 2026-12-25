@@ -33,7 +33,7 @@ use spiegelbild_wire::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::identity::Identity;
-use crate::pairing::{Record, Settled, connect_to, settle};
+use crate::pairing::{Record, Settled, connect_to, forget, has_key, settle};
 
 /// Where the contents of the pictures are read. Called on a thread that may
 /// block, for one picture at a time per upload. A read that fails or
@@ -140,6 +140,8 @@ pub enum Closed {
     Unworkable(String),
     /// The device has no pairing record: it is not paired with a server.
     NotPaired,
+    /// The device's pairing record is no pairing record.
+    BadRecord,
 }
 
 impl fmt::Display for Closed {
@@ -165,6 +167,10 @@ impl fmt::Display for Closed {
                 write!(f, "the server says this device broke the protocol: {why}")
             }
             Closed::Unworkable(why) => write!(f, "the connection cannot work: {why}"),
+            Closed::BadRecord => write!(
+                f,
+                "the pairing record of this device is no pairing record: remove the pairing and pair again"
+            ),
             Closed::NotPaired => {
                 write!(f, "this device is not paired with a server: pair it first")
             }
@@ -306,27 +312,40 @@ pub async fn connect(
 /// this very connection: admitted, the record becomes a full one (without
 /// names; a record that cannot be written stays pending and is settled
 /// again next time) and the connection is given; refused, the pending
-/// record is deleted and [`Closed::Refused`] given; anything else leaves
-/// it pending. No record is [`Closed::NotPaired`].
+/// record is deleted with its key, which went out in a request the server
+/// did not confirm, and [`Closed::Refused`] given; anything else leaves it
+/// pending. The settling connection counts on the server as the device's
+/// one connection: an older one of the same device is closed.
+///
+/// The record is read before the key: no record is [`Closed::NotPaired`],
+/// and no key is made then; a record whose key is gone (a crash inside
+/// [`forget`](crate::forget)) is removed, and is [`Closed::NotPaired`]
+/// too; a file that is no record is [`Closed::BadRecord`].
 pub async fn connect_paired(
     dir: &Path,
     source: Arc<dyn Source>,
     settings: Settings,
 ) -> Result<Connection, Closed> {
     settings.check()?;
-    let identity =
-        Identity::load_or_make(dir).map_err(|error| Closed::Unworkable(error.to_string()))?;
+    let unworkable = |error: io::Error| Closed::Unworkable(error.to_string());
     let record = match Record::load(dir) {
         Ok(Some(record)) => record,
         Ok(None) => return Err(Closed::NotPaired),
+        Err(error) if error.is_not_a_record() => return Err(Closed::BadRecord),
         Err(error) => return Err(Closed::Unworkable(error.to_string())),
     };
+    if !has_key(dir).map_err(unworkable)? {
+        forget(dir).map_err(unworkable)?;
+        return Err(Closed::NotPaired);
+    }
+    let identity =
+        Identity::load_or_make(dir).map_err(|error| Closed::Unworkable(error.to_string()))?;
     if !record.is_pending() {
         return connect_to(&identity, &record, source, settings).await;
     }
     match settle(&identity, &record, dir, source, settings).await {
         Settled::Paired(connection, _) => Ok(connection),
-        Settled::NotPaired => Err(Closed::Refused),
+        Settled::NotPaired(_) => Err(Closed::Refused),
         Settled::Unsettled(why) => Err(why),
     }
 }

@@ -26,13 +26,29 @@
 //!   before anything was sent) deletes it; success replaces it with the
 //!   full record; any other end (timed out, lost, a fault, a crash) leaves
 //!   it.
+//! - **A key that went out in a pairing request and was not confirmed is
+//!   never used for another pairing.** Whenever a pending record is
+//!   deleted after the request may have been sent (a settling connection
+//!   refused, or the server's "no such offer" after the request), the key
+//!   is deleted with it, the key first, then the record, each flushed, so
+//!   that the next pairing makes a new key. The server may then keep a
+//!   device the phone does not know of (a look-up that finished after all),
+//!   which its operator can revoke; the phone is never locked out. A key is
+//!   used again only if it never went out: no pending record was written
+//!   for it, or the pending record was removed before anything was sent (a
+//!   pairing refused, busy or failing before the request; no address
+//!   reached). A record whose key is gone (a crash between the two) is
+//!   removed too when it is next read.
 //! - [`pair`] and [`connect_paired`](crate::connect_paired), finding a
 //!   pending record, first try one sync connection with its key at its
 //!   addresses. Admitted: the server did pair this key, and the record
 //!   becomes a full one without names (the server's operator knows them).
-//!   Refused as not paired: the pending record is deleted, and `pair` goes
-//!   on with the code it was given. Anything else leaves it pending
-//!   ([`PairingFailed::Unsettled`]).
+//!   Refused as not paired: the pending record and its key are deleted,
+//!   and `pair` goes on with the code it was given, under a new key.
+//!   Anything else leaves it pending ([`PairingFailed::Unsettled`]). The
+//!   settling connection is a sync connection like any other: on the
+//!   server it counts as the device's one connection, and an older one of
+//!   the same device is closed.
 //!
 //! **The pairing record** is the file `pairing` beside the key, plain text
 //! a person can read:
@@ -64,6 +80,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use spiegelbild_transport::quinn::{self, ConnectionError, ReadError, VarInt};
@@ -76,8 +93,13 @@ use crate::identity::{self, Identity};
 /// The name of the pairing record in the device's directory.
 const RECORD_FILE: &str = "pairing";
 
-/// The name the record is written under before it is renamed into place.
-const RECORD_PART: &str = ".pairing.part";
+/// The start and end of the names the record is written under before it is
+/// renamed into place: `.pairing.<process>.<number>.part`, one name for
+/// each writer, so that two writes at once each stay whole.
+const RECORD_PART: (&str, &str) = (".pairing.", ".part");
+
+/// The number of the next part file of the record in this process.
+static PART_NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// The most bytes of the server's answer read at once.
 const CHUNK: usize = 4 * 1024;
@@ -224,12 +246,12 @@ impl Record {
         })
     }
 
-    /// Writes the record into `dir` whole or not at all. A file left at the
-    /// place it is written beside is removed first, so that the record has
-    /// mode `0600` whatever was there.
+    /// Writes the record into `dir` whole or not at all, beside it under a
+    /// name of this write's own, made anew with mode `0600`.
     fn write(&self, dir: &Path) -> io::Result<()> {
-        let part = dir.join(RECORD_PART);
-        remove_if_there(&part)?;
+        let number = PART_NUMBER.fetch_add(1, Ordering::Relaxed);
+        let (start, end) = RECORD_PART;
+        let part = dir.join(format!("{start}{}.{number}{end}", std::process::id()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -269,18 +291,33 @@ fn remove_record(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// Whether the device's key is in `dir`.
+pub(crate) fn has_key(dir: &Path) -> io::Result<bool> {
+    dir.join(identity::KEY_FILE).try_exists()
+}
+
 /// Forgets the pairing kept in `dir`: the key first, then the record,
-/// pending or full, each flushed. The phone then pairs anew with a new key,
-/// with another archive or with the same one (where the operator may
-/// revoke the old device). Run again after a crash between the two, it
-/// finishes.
+/// pending or full, each flushed, and the part files their writers left.
+/// The phone then pairs anew with a new key, with another archive or with
+/// the same one (where the operator may revoke the old device). Run again
+/// after a crash between the two, it finishes; a record left without its
+/// key is removed when it is next read.
 pub fn forget(dir: &Path) -> io::Result<()> {
-    remove_if_there(&dir.join(identity::KEY_FILE))?;
-    remove_if_there(&dir.join(RECORD_PART))?;
-    match remove_record(dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
+    if !dir.try_exists()? {
+        return Ok(());
     }
+    remove_if_there(&dir.join(identity::KEY_FILE))?;
+    File::open(dir)?.sync_all()?;
+    let key_part = (format!("{}.", identity::KEY_FILE), ".part");
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let part_of = |(start, end): (&str, &str)| name.starts_with(start) && name.ends_with(end);
+        if part_of((key_part.0.as_str(), key_part.1)) || part_of(RECORD_PART) {
+            remove_if_there(&dir.join(name))?;
+        }
+    }
+    remove_record(dir)
 }
 
 /// Why a device was not paired, for the person to act on. Its `Display` is
@@ -317,8 +354,8 @@ pub enum PairingFailed {
     Unworkable(String),
     /// A pending record of an earlier pairing could not be settled: its
     /// server could not be reached, was busy or failed. Nothing was sent
-    /// with the code.
-    Unsettled,
+    /// with the code. Why the settling connection failed.
+    Unsettled(Closed),
     /// The record on the phone is no pairing record.
     BadRecord,
 }
@@ -372,10 +409,19 @@ impl fmt::Display for PairingFailed {
             PairingFailed::Unworkable(why) => {
                 write!(f, "This app cannot pair on this phone: {why}.")
             }
-            PairingFailed::Unsettled => f.write_str(
-                "An earlier pairing is not settled yet: the archive could not be reached to \
-                 settle it. Try again when the phone can reach the server.",
-            ),
+            PairingFailed::Unsettled(why) => {
+                let cause = match why {
+                    Closed::Busy => "the archive was busy",
+                    Closed::ServerFault(_) => "the archive had a fault",
+                    _ => "the archive could not be reached",
+                };
+                write!(
+                    f,
+                    "An earlier pairing is not settled yet: {cause} when the app asked it. \
+                     Try again later. If that archive is gone for good, remove the pairing in \
+                     the app and pair again with a new code."
+                )
+            }
             PairingFailed::BadRecord => f.write_str(
                 "The pairing kept on this phone cannot be read. Remove the pairing in the \
                  app, then pair again with a new code.",
@@ -386,19 +432,43 @@ impl fmt::Display for PairingFailed {
 
 impl std::error::Error for PairingFailed {}
 
+/// What a pairing came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Paired {
+    /// Paired with the code given.
+    New(Record),
+    /// An earlier pairing, whose outcome the phone had not learned, was
+    /// completed; the code given was not used, and its offer stays open on
+    /// the server until it is used or too old. The app should tell the
+    /// person so: the phone is paired with the archive of that earlier
+    /// code, and the record has no names.
+    Earlier(Record),
+}
+
+impl Paired {
+    /// The record written.
+    pub fn record(&self) -> &Record {
+        match self {
+            Paired::New(record) | Paired::Earlier(record) => record,
+        }
+    }
+}
+
 /// How a pending record was settled.
 pub(crate) enum Settled {
     /// The server took the key: the connection, and whether the full
     /// record was written.
     Paired(Connection, io::Result<Record>),
-    /// The server refused the key: the pending record is deleted.
-    NotPaired,
+    /// The server refused the key: the key and the pending record are
+    /// deleted, or the error that kept them.
+    NotPaired(io::Result<()>),
     /// Not settled; why the connection failed.
     Unsettled(Closed),
 }
 
 /// Settles the pending record `record` of `dir` with one sync connection
-/// with its key at its addresses.
+/// with its key at its addresses. Refused, the key went out in a request
+/// the server did not confirm: it is deleted with the record.
 pub(crate) async fn settle(
     identity: &Identity,
     record: &Record,
@@ -412,10 +482,7 @@ pub(crate) async fn settle(
             let written = settled.write(dir).map(|()| settled);
             Settled::Paired(connection, written)
         }
-        Err(Closed::Refused) => {
-            let _ = remove_record(dir);
-            Settled::NotPaired
-        }
+        Err(Closed::Refused) => Settled::NotPaired(forget(dir)),
         Err(other) => Settled::Unsettled(other),
     }
 }
@@ -466,31 +533,35 @@ async fn close_quietly(mut connection: Connection) {
 }
 
 /// Pairs the device whose identity is kept in `dir` with the code `code`
-/// as typed: see the module's doc. Called on a tokio runtime. Gives the
-/// record written: its names are those the operator gave the device, or
-/// none when an earlier pairing whose answer was lost was settled instead
-/// (the code is not used then).
-pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Record, PairingFailed> {
+/// as typed: see the module's doc. Called on a tokio runtime. The code is
+/// read first: a mistyped code is told as such whatever is pending. Gives
+/// the record written: [`Paired::New`] with the names the operator gave
+/// the device, or [`Paired::Earlier`], without names, when an earlier
+/// pairing whose outcome the phone had not learned was completed instead;
+/// the code is not used then, and the app should tell the person.
+pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Paired, PairingFailed> {
+    let code: PairingCode = code.parse().map_err(PairingFailed::BadCode)?;
     let storage = |error: io::Error| PairingFailed::Storage(error.to_string());
     match Record::load(dir) {
         Ok(None) => {}
+        // A record whose key is gone: a crash inside `forget`.
+        Ok(Some(_)) if !has_key(dir).map_err(storage)? => forget(dir).map_err(storage)?,
         Ok(Some(record)) if record.is_pending() => {
             let identity = Identity::load_or_make(dir)
                 .map_err(|error| PairingFailed::Storage(error.to_string()))?;
             match settle(&identity, &record, dir, Arc::new(Nothing), settings).await {
                 Settled::Paired(connection, written) => {
                     close_quietly(connection).await;
-                    return written.map_err(storage);
+                    return written.map(Paired::Earlier).map_err(storage);
                 }
-                Settled::NotPaired => {}
-                Settled::Unsettled(_) => return Err(PairingFailed::Unsettled),
+                Settled::NotPaired(forgotten) => forgotten.map_err(storage)?,
+                Settled::Unsettled(why) => return Err(PairingFailed::Unsettled(why)),
             }
         }
         Ok(Some(_)) => return Err(PairingFailed::AlreadyPaired),
         Err(error) if error.is_not_a_record() => return Err(PairingFailed::BadRecord),
         Err(error) => return Err(PairingFailed::Storage(error.to_string())),
     }
-    let code: PairingCode = code.parse().map_err(PairingFailed::BadCode)?;
     let identity =
         Identity::load_or_make(dir).map_err(|error| PairingFailed::Storage(error.to_string()))?;
     let server = PublicKey::from_bytes(*code.server_key());
@@ -519,13 +590,19 @@ pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Record, 
                             ..pending
                         };
                         record.write(dir).map_err(storage)?;
-                        Ok(record)
+                        Ok(Paired::New(record))
                     }
-                    // A definite "not paired", or nothing sent: the
-                    // pending record goes.
-                    Err(failed) if !sent || failed == PairingFailed::NoSuchOffer => {
+                    // Nothing sent: the pending record goes, and the key,
+                    // which never went out, stays.
+                    Err(failed) if !sent => {
                         remove_record(dir).map_err(storage)?;
                         Err(failed)
+                    }
+                    // A definite "not paired" after the request went out:
+                    // the key goes with the record, never to be sent again.
+                    Err(PairingFailed::NoSuchOffer) => {
+                        forget(dir).map_err(storage)?;
+                        Err(PairingFailed::NoSuchOffer)
                     }
                     // The server may have paired the key: it stays pending.
                     Err(failed) => Err(failed),
@@ -533,7 +610,7 @@ pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Record, 
             }
         }
     }
-    // Nothing was sent.
+    // Nothing was sent: the key stays.
     remove_record(dir).map_err(storage)?;
     Err(if somebody_else {
         PairingFailed::SomebodyElse
@@ -671,5 +748,55 @@ fn lost(error: ConnectionError) -> PairingFailed {
         Ok(close::REFUSED) => PairingFailed::NoSuchOffer,
         Ok(close::PROTOCOL) => PairingFailed::ServerError,
         _ => PairingFailed::Lost,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty directory below the build directory, never under /tmp.
+    fn fresh_dir(name: &str) -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().join("unit-tmp").join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn record(port: u16) -> Record {
+        Record {
+            server: PublicKey::from_bytes([port as u8; 32]),
+            addresses: vec![SocketAddr::from(([127, 0, 0, 1], port))],
+            names: Some(("anna".into(), "phone".into())),
+            pending: false,
+        }
+    }
+
+    #[test]
+    fn two_writers_at_once_each_write_a_whole_record() {
+        let dir = fresh_dir("pairing-two-writers");
+        let writers: Vec<_> = [1000u16, 2000]
+            .into_iter()
+            .map(|port| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        record(port).write(&dir).expect("written whole");
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().expect("no writer failed");
+        }
+        let kept = Record::load(&dir).unwrap().unwrap();
+        assert!(kept == record(1000) || kept == record(2000), "{kept:?}");
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != RECORD_FILE)
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

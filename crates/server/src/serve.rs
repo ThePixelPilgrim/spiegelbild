@@ -125,7 +125,8 @@ pub struct Settings {
     /// The most pairings under way at once from one IPv4 address or IPv6
     /// /48, of the four in all. One by default: a household pairs one
     /// phone at a time, and a second one behind the same address is told
-    /// the server is busy and tries again in a moment.
+    /// the server is busy and tries again in a moment. Held between 1 and
+    /// the four places in all.
     pub pairings_per_address: usize,
     /// For tests of a registry no longer read: the registry is read for
     /// this long, then no more, as by a refresh thread that died. `None`
@@ -262,7 +263,12 @@ pub fn serve(
         layout: layout.clone(),
         clock,
         sink: sink.clone(),
-        settings,
+        settings: Settings {
+            pairings_per_address: settings
+                .pairings_per_address
+                .clamp(1, pairing::MOST_PAIRINGS),
+            ..settings
+        },
         under_way: Arc::default(),
         handed: handed.clone(),
     });

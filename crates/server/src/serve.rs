@@ -43,13 +43,14 @@
 
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use socket2::{Domain, Protocol as SocketProtocol, Socket, Type};
 use spiegelbild_archive::{DeviceId, Layout, LayoutError};
 use spiegelbild_transport::{
     ConfigFailed, KeyError, KeyPair, Protocol, PublicKey, ServerEnd, quinn,
@@ -196,6 +197,7 @@ impl std::error::Error for ServeError {}
 /// the endpoint and its connections without waiting for them.
 pub struct Server {
     addr: SocketAddr,
+    takes_ipv4: bool,
     gate: Arc<Gate>,
     handed: Arc<AtomicUsize>,
     key: PublicKey,
@@ -230,8 +232,10 @@ pub fn serve(
     }
     let end =
         ServerEnd::new(&keys, gate.clone(), &settings.limits).map_err(ServeError::Transport)?;
+    let (socket, takes_ipv4) =
+        listening_socket(at).map_err(|source| ServeError::Bind { at, source })?;
     let endpoint = end
-        .bind(at)
+        .bind_socket(socket)
         .map_err(|source| ServeError::Bind { at, source })?;
     let addr = endpoint
         .local_addr()
@@ -298,6 +302,7 @@ pub fn serve(
     }));
     Ok(Server {
         addr,
+        takes_ipv4,
         gate: gate_kept,
         handed,
         key: keys.public(),
@@ -317,6 +322,12 @@ impl Server {
     /// The address the server listens on.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Whether the server takes IPv4: on an IPv4 address, or on every IPv6
+    /// address with the one socket taking IPv4 too.
+    pub fn takes_ipv4(&self) -> bool {
+        self.takes_ipv4
     }
 
     /// The server's public key, which a device pins.
@@ -382,6 +393,42 @@ impl Drop for Server {
         // The registry's thread ends at once when its sender is dropped;
         // the sessions' threads end with their connections.
     }
+}
+
+/// The socket to listen on at `at`, and whether it takes IPv4. On every
+/// IPv6 address (`[::]`) the one socket is set to take IPv4 too, whatever
+/// the system's default (std cannot set `IPV6_V6ONLY`, hence `socket2`);
+/// where the system has no IPv6, it is on every IPv4 address instead. A
+/// system that does not let it take IPv4 leaves it on IPv6 alone.
+fn listening_socket(at: SocketAddr) -> io::Result<(std::net::UdpSocket, bool)> {
+    let IpAddr::V6(ip) = at.ip() else {
+        return Ok((std::net::UdpSocket::bind(at)?, true));
+    };
+    if !ip.is_unspecified() {
+        return Ok((std::net::UdpSocket::bind(at)?, false));
+    }
+    let no_ipv6 = |error: &io::Error| {
+        // EAFNOSUPPORT: the system has no IPv6.
+        error.raw_os_error() == Some(97) || error.kind() == io::ErrorKind::AddrNotAvailable
+    };
+    let socket = match Socket::new(Domain::IPV6, Type::DGRAM, Some(SocketProtocol::UDP)) {
+        Ok(socket) => socket,
+        Err(error) if no_ipv6(&error) => {
+            let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), at.port());
+            return Ok((std::net::UdpSocket::bind(v4)?, true));
+        }
+        Err(error) => return Err(error),
+    };
+    let takes_ipv4 = socket.set_only_v6(false).is_ok();
+    match socket.bind(&at.into()) {
+        Ok(()) => {}
+        Err(error) if no_ipv6(&error) => {
+            let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), at.port());
+            return Ok((std::net::UdpSocket::bind(v4)?, true));
+        }
+        Err(error) => return Err(error),
+    }
+    Ok((socket.into(), takes_ipv4))
 }
 
 /// Gives `note` to the sink; a sink that panics loses it.
@@ -488,5 +535,41 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
         let mut threads = lock(&accepting.threads);
         threads.retain(|thread| !thread.is_finished());
         threads.push(thread);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_ipv6_address_is_one_socket_that_takes_ipv4_too() {
+        let (socket, takes_ipv4) = listening_socket("[::]:0".parse().unwrap()).unwrap();
+        let at = socket.local_addr().unwrap();
+        assert!(at.is_ipv6() && at.ip().is_unspecified(), "{at}");
+        assert!(takes_ipv4);
+        assert!(!socket2::SockRef::from(&socket).only_v6().unwrap());
+        // An IPv4 packet reaches it.
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender
+            .send_to(
+                b"hello",
+                SocketAddr::new("127.0.0.1".parse().unwrap(), at.port()),
+            )
+            .unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut got = [0u8; 8];
+        let (n, _) = socket.recv_from(&mut got).unwrap();
+        assert_eq!(&got[..n], b"hello");
+    }
+
+    #[test]
+    fn an_ipv4_address_takes_ipv4_and_one_ipv6_address_does_not() {
+        let (_, takes_ipv4) = listening_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(takes_ipv4);
+        let (_, takes_ipv4) = listening_socket("[::1]:0".parse().unwrap()).unwrap();
+        assert!(!takes_ipv4);
     }
 }

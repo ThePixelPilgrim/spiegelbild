@@ -14,6 +14,7 @@ path = "src/main.rs"
 spiegelbild-archive = { path = "../archive" }
 spiegelbild-wire = { path = "../wire" }
 spiegelbild-transport = { path = "../transport" }
+socket2 = "0.6"
 tokio = { version = "1.55.0", default-features = false, features = ["rt", "signal", "sync", "time"] }
 
 [dev-dependencies]

@@ -152,6 +152,20 @@ impl ServerEnd {
         quinn::Endpoint::server(self.config.clone(), at)
     }
 
+    /// An endpoint on `socket`, bound by the caller (with options `bind`
+    /// does not set, such as one socket for IPv6 and IPv4), that takes
+    /// connections to this end. Called on a tokio runtime.
+    pub fn bind_socket(&self, socket: std::net::UdpSocket) -> io::Result<quinn::Endpoint> {
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| io::Error::other("no async runtime is running"))?;
+        quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(self.config.clone()),
+            socket,
+            runtime,
+        )
+    }
+
     /// Carries the handshake of `incoming` through and admits the
     /// connection if the judge accepts the key proven under the protocol
     /// agreed. Only then may the device open the streams of its protocol.

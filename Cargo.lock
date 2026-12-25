@@ -419,6 +419,7 @@ dependencies = [
 name = "spiegelbild-server"
 version = "0.1.0"
 dependencies = [
+ "socket2",
  "spiegelbild-archive",
  "spiegelbild-client",
  "spiegelbild-transport",

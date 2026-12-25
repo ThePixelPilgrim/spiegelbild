@@ -37,7 +37,7 @@ use std::fmt::Display;
 use std::fs;
 use std::future::poll_fn;
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -450,7 +450,7 @@ async fn serving(
         Arc::new(tell),
     )
     .map_err(|error| serve_failed(error, by_default))?;
-    say(&start_line(root, &server));
+    say(&start_line(root, &server, by_default));
     // What the server told while it started comes after the start line.
     for line in lock(&HELD).take().unwrap_or_default() {
         say(&line);
@@ -492,8 +492,8 @@ fn serve_failed(error: ServeError, by_default: bool) -> Exit {
             ))
         }
         ServeError::Bind { at, source } if by_default => failed(format!(
-            "the server cannot listen on {at}, all IPv6 and IPv4 addresses ({source}); if this \
-             system has no IPv6, start it with --listen 0.0.0.0:{PORT}"
+            "the server cannot listen on {at}, all IPv6 and IPv4 addresses ({source}); give \
+             --listen one address of this machine to listen on"
         )),
         ServeError::Bind { at, source } => {
             failed(format!("the server cannot listen on {at}: {source}"))
@@ -503,20 +503,14 @@ fn serve_failed(error: ServeError, by_default: bool) -> Exit {
 }
 
 /// Where the server listens and how many devices are paired.
-fn start_line(root: &Path, server: &Server) -> String {
+fn start_line(root: &Path, server: &Server, by_default: bool) -> String {
     let at = server.addr();
     let family = match at.ip() {
+        IpAddr::V4(_) if by_default => "UDP, IPv4 only, as this system has no IPv6",
         IpAddr::V4(_) => "UDP, IPv4",
+        IpAddr::V6(ip) if ip.is_unspecified() && server.takes_ipv4() => "UDP, IPv6 and IPv4",
         IpAddr::V6(ip) if ip.is_unspecified() => {
-            // A socket on all IPv6 addresses takes IPv4 too unless the
-            // system keeps them apart; then the IPv4 port is free.
-            match UdpSocket::bind(SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                at.port(),
-            )) {
-                Err(error) if error.kind() == io::ErrorKind::AddrInUse => "UDP, IPv6 and IPv4",
-                _ => "UDP, IPv6 only, as this system keeps IPv6 sockets apart from IPv4",
-            }
+            "UDP, IPv6 only, as this system does not let one socket take IPv4 too"
         }
         IpAddr::V6(_) => "UDP, IPv6",
     };

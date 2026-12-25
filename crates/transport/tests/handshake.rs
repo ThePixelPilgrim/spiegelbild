@@ -526,6 +526,46 @@ fn a_paired_device_connects_under_sync_and_a_stream_carries_bytes_both_ways() {
 }
 
 #[test]
+fn an_endpoint_on_a_socket_the_caller_bound_takes_a_paired_device() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let keys = KeyPair::generate().expect("the server's key");
+        let end = ServerEnd::new(
+            &keys,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+        )
+        .expect("the server's end");
+        let socket = std::net::UdpSocket::bind(at).expect("a socket");
+        let bound = socket.local_addr().expect("its address");
+        let endpoint = end.bind_socket(socket).expect("an endpoint on the socket");
+        assert_eq!(
+            endpoint.local_addr().expect("the endpoint's address"),
+            bound
+        );
+        let server = Server {
+            end,
+            endpoint,
+            key: keys.public(),
+        };
+        let admission = server.admit_next();
+        let device_end =
+            DeviceEnd::new(&device, server.key, Protocol::Sync).expect("the device's end");
+        within(
+            "the device's connect",
+            device_end.connect(&device_endpoint(at), bound),
+        )
+        .await
+        .expect("the device connects");
+        let admitted = within("the admission", admission)
+            .await
+            .expect("the admission ran")
+            .expect("the device is admitted");
+        assert_eq!(admitted.key, device.public());
+    });
+}
+
+#[test]
 fn a_device_whose_key_the_judge_refuses_gets_no_connection() {
     on_each_loopback(|at| async move {
         let device = KeyPair::generate().expect("the device's key");

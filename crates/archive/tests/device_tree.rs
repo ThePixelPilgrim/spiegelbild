@@ -528,6 +528,60 @@ fn a_torn_line_equal_to_the_wanted_line_is_ended_and_noted_once() {
 }
 
 #[test]
+fn a_place_noted_twice_is_found_once() {
+    let root = common::fresh_dir("device-note-twice-torn");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+    let album = root.join("devices/christoph/pixel-9/Camera");
+    fs::create_dir_all(&album).unwrap();
+    fs::hard_link(layout.content_path(&hash), album.join("IMG")).unwrap();
+    // A call for `Camera/IMG_1.jpg` died after writing exactly the bytes of
+    // the whole line before it.
+    fs::write(
+        layout.device_note_path(&hash),
+        b"christoph/pixel-9/Camera/IMG\nchristoph/pixel-9/Camera/IMG",
+    )
+    .unwrap();
+
+    link_device_entry(
+        &layout,
+        &DeviceId::new("christoph", "pixel-9"),
+        "Camera",
+        "IMG",
+        &hash,
+    )
+    .unwrap();
+
+    assert_eq!(
+        device_entries(&layout, &hash).unwrap(),
+        [PathBuf::from("christoph/pixel-9/Camera/IMG")]
+    );
+}
+
+#[test]
+fn a_whole_line_with_a_character_cut_in_its_middle_is_an_error() {
+    let root = common::fresh_dir("device-note-cut-middle");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+    let note = layout.device_note_path(&hash);
+    fs::write(&note, b"anna/\xC3/x\n").unwrap();
+    let named = |error: io::Error| error.to_string().contains(&note.display().to_string());
+
+    let linked = link_device_entry(
+        &layout,
+        &DeviceId::new("christoph", "pixel-9"),
+        "Camera",
+        "IMG_1.jpg",
+        &hash,
+    );
+    assert!(linked.is_err_and(named), "link_device_entry");
+    assert!(
+        device_entries(&layout, &hash).is_err_and(named),
+        "device_entries"
+    );
+}
+
+#[test]
 fn a_noted_place_outside_the_device_trees_or_below_a_file_is_not_found() {
     let root = common::fresh_dir("device-note-outside");
     let layout = Layout::open(&root).unwrap();

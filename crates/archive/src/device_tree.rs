@@ -92,7 +92,9 @@ const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
 /// The places, relative to `devices/`, that the note of a content names and
 /// that hold this content now. The trees are the truth: a noted place that
 /// is gone or holds another file, or a line that names no place, is left
-/// out. No note: no places.
+/// out. A place noted twice (a torn tail that held the bytes of a whole line
+/// before it, ended by a later call) is returned once, at its first line; the
+/// places come in the order of the note. No note: no places.
 pub fn device_entries(layout: &Layout, hash: &ContentHash) -> io::Result<Vec<PathBuf>> {
     let Some(noted) = read_device_note(&layout.device_note_path(hash))? else {
         return Ok(Vec::new());
@@ -104,7 +106,7 @@ pub fn device_entries(layout: &Layout, hash: &ContentHash) -> io::Result<Vec<Pat
             && relative
                 .components()
                 .all(|part| matches!(part, Component::Normal(_)));
-        if !plain {
+        if !plain || found.iter().any(|place| place == relative) {
             continue;
         }
         match fs::symlink_metadata(layout.devices().join(relative)) {

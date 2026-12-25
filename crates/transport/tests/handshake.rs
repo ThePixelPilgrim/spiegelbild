@@ -1,0 +1,867 @@
+//! The keys, and the handshake of both ends over the loopback.
+
+use std::fs;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use spiegelbild_transport::{
+    Admitted, ConnectFailed, DeviceEnd, Judge, KeyError, KeyPair, NotAdmitted, Protocol, PublicKey,
+    ServerEnd, Verdict, fill_random,
+};
+use spiegelbild_wire::Limits;
+
+/// A fresh, empty directory below the target's directory for tests.
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("transport-handshake")
+        .join(name);
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("cannot clear {}: {e}", dir.display()),
+    }
+    fs::create_dir_all(&dir).expect("the test directory");
+    dir
+}
+
+fn mode_of(path: &std::path::Path) -> u32 {
+    fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Standard base64 with padding, for looking for key bytes in a text.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+// ---- keys ----------------------------------------------------------------
+
+#[test]
+fn a_key_pair_goes_through_its_file_and_back() {
+    let dir = fresh_dir("round-trip");
+    let path = dir.join("keys").join("server.key");
+    let made = KeyPair::generate().expect("a key pair");
+    made.write_new(&path).expect("the key is written");
+    let loaded = KeyPair::load(&path).expect("the key is loaded");
+    assert_eq!(loaded.public(), made.public());
+    assert_ne!(made.public().as_bytes(), &[0u8; 32], "a real key");
+}
+
+#[test]
+fn the_key_file_is_0600_in_a_directory_made_0700() {
+    let dir = fresh_dir("modes");
+    let keys = dir.join("a").join("keys");
+    let path = keys.join("server.key");
+    KeyPair::generate()
+        .expect("a key pair")
+        .write_new(&path)
+        .expect("the key is written");
+    assert_eq!(mode_of(&path), 0o600, "the key file");
+    assert_eq!(mode_of(&keys), 0o700, "the key's directory");
+    assert_eq!(mode_of(&dir.join("a")), 0o700, "a directory made above it");
+    let names: Vec<_> = fs::read_dir(&keys)
+        .expect("the directory")
+        .map(|e| e.expect("an entry").file_name())
+        .collect();
+    assert_eq!(names, ["server.key"], "nothing else is left beside the key");
+}
+
+#[test]
+fn the_mode_of_an_existing_directory_is_kept() {
+    let dir = fresh_dir("existing-dir");
+    let keys = dir.join("keys");
+    fs::create_dir(&keys).expect("the directory");
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o711)).expect("its mode");
+    KeyPair::generate()
+        .expect("a key pair")
+        .write_new(&keys.join("server.key"))
+        .expect("the key is written");
+    assert_eq!(mode_of(&keys), 0o711);
+}
+
+#[test]
+fn a_key_that_is_there_is_not_overwritten() {
+    let dir = fresh_dir("no-overwrite");
+    let path = dir.join("server.key");
+    let first = KeyPair::generate().expect("a key pair");
+    first.write_new(&path).expect("the first key is written");
+    let second = KeyPair::generate().expect("a key pair");
+    let error = second
+        .write_new(&path)
+        .expect_err("a second key is refused");
+    assert!(
+        matches!(error, KeyError::Exists { .. }),
+        "the refusal says the key is there: {error:?}"
+    );
+    assert_eq!(
+        KeyPair::load(&path).expect("loaded").public(),
+        first.public()
+    );
+}
+
+#[test]
+fn a_key_file_others_can_read_is_refused_with_the_repair() {
+    let dir = fresh_dir("readable");
+    let path = dir.join("server.key");
+    KeyPair::generate()
+        .expect("a key pair")
+        .write_new(&path)
+        .expect("the key is written");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("widened");
+    let error = KeyPair::load(&path).expect_err("a readable key is refused");
+    assert!(
+        matches!(error, KeyError::OthersCanRead { .. }),
+        "the refusal names the cause: {error:?}"
+    );
+    let sentence = error.to_string();
+    let repair = format!("chmod 600 {}", path.display());
+    assert!(
+        sentence.contains(&repair),
+        "the sentence says how to repair it ({repair}): {sentence}"
+    );
+}
+
+#[test]
+fn a_cut_short_key_file_is_refused() {
+    let dir = fresh_dir("cut-short");
+    let path = dir.join("server.key");
+    KeyPair::generate()
+        .expect("a key pair")
+        .write_new(&path)
+        .expect("the key is written");
+    let whole = fs::read(&path).expect("the key's bytes");
+    for len in [0, 1, whole.len() / 2, whole.len() - 1] {
+        fs::write(&path, &whole[..len]).expect("cut short");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("mode");
+        let error = KeyPair::load(&path).expect_err("a cut-short key is refused");
+        assert!(
+            matches!(error, KeyError::NotAKey { .. }),
+            "{len} bytes: {error:?}"
+        );
+        assert!(
+            error.to_string().contains(&path.display().to_string()),
+            "the sentence names the file: {error}"
+        );
+    }
+}
+
+#[test]
+fn two_made_keys_differ() {
+    let a = KeyPair::generate().expect("a key pair");
+    let b = KeyPair::generate().expect("a key pair");
+    assert_ne!(a.public(), b.public());
+}
+
+#[test]
+fn the_debug_and_display_of_a_key_pair_hide_the_private_key() {
+    let dir = fresh_dir("debug");
+    let path = dir.join("server.key");
+    let keys = KeyPair::generate().expect("a key pair");
+    keys.write_new(&path).expect("the key is written");
+    // The file holds the private key as PKCS#8; its 32-byte seed sits after
+    // a 16-byte head.
+    let pkcs8 = fs::read(&path).expect("the key's bytes");
+    let seed = &pkcs8[16..48];
+    for shown in [format!("{keys:?}"), format!("{keys:#?}"), format!("{keys}")] {
+        for secret in [&pkcs8[..], seed] {
+            for form in [hex(secret), hex(secret).to_uppercase(), base64(secret)] {
+                assert!(!shown.contains(&form), "{shown:?} shows {form}");
+            }
+            for offset in 1..3 {
+                let inner = base64(&secret[offset..]);
+                assert!(!shown.contains(&inner[..inner.len() - 4]), "{shown:?}");
+            }
+            let decimal = format!("{}, {}, {}, {}", seed[0], seed[1], seed[2], seed[3]);
+            assert!(!shown.contains(&decimal), "{shown:?} shows the bytes");
+        }
+        assert!(
+            shown.contains(&keys.public().to_string()),
+            "the public key is shown: {shown:?}"
+        );
+    }
+}
+
+#[test]
+fn a_public_key_has_a_hex_form() {
+    let key = PublicKey::from_bytes(*b"0123456789abcdef0123456789ABCDEF");
+    let text = key.to_string();
+    assert_eq!(text, hex(key.as_bytes()));
+    assert_eq!(format!("{key:?}"), format!("PublicKey({text})"));
+    assert_eq!(PublicKey::from_hex(&text), Some(key));
+    assert_eq!(PublicKey::from_hex(&text.to_uppercase()), Some(key));
+    assert_eq!(PublicKey::from_hex(&text[1..]), None, "too short");
+    assert_eq!(PublicKey::from_hex(&format!("{text}00")), None, "too long");
+    assert_eq!(
+        PublicKey::from_hex(&format!("x{}", &text[1..])),
+        None,
+        "no hex"
+    );
+    assert_eq!(
+        PublicKey::from_hex(&format!("+{}", &text[1..])),
+        None,
+        "a sign"
+    );
+}
+
+#[test]
+fn random_bytes_come_from_the_system() {
+    let mut a = [0u8; 16];
+    let mut b = [0u8; 16];
+    fill_random(&mut a).expect("random bytes");
+    fill_random(&mut b).expect("random bytes");
+    assert_ne!(a, [0u8; 16]);
+    assert_ne!(a, b);
+}
+
+// ---- the handshake over the loopback -------------------------------------
+
+const LOOPBACKS: [&str; 2] = ["127.0.0.1:0", "[::1]:0"];
+
+/// How long a test waits for anything before it fails.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// Runs `test` once on each loopback address, each time on a runtime of its
+/// own.
+fn on_each_loopback<F: Future<Output = ()>>(test: impl Fn(SocketAddr) -> F) {
+    for at in LOOPBACKS {
+        let at: SocketAddr = at.parse().expect("an address");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(test(at));
+    }
+}
+
+async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(WAIT, future).await {
+        Ok(output) => output,
+        Err(_) => panic!("waited {WAIT:?} for {what}"),
+    }
+}
+
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// The judge of the tests: the paired keys for a sync session, any key
+/// while pairing is open.
+struct Devices {
+    paired: Vec<PublicKey>,
+    pairing_open: AtomicBool,
+}
+
+impl Devices {
+    fn new(paired: Vec<PublicKey>, pairing_open: bool) -> Arc<Devices> {
+        Arc::new(Devices {
+            paired,
+            pairing_open: AtomicBool::new(pairing_open),
+        })
+    }
+}
+
+impl Judge for Devices {
+    fn judge(&self, key: &PublicKey, protocol: Protocol) -> Verdict {
+        let accept = match protocol {
+            Protocol::Sync => self.paired.contains(key),
+            Protocol::Pairing => self.pairing_open.load(Ordering::SeqCst),
+        };
+        if accept {
+            Verdict::Accept
+        } else {
+            Verdict::Refuse
+        }
+    }
+}
+
+struct Server {
+    end: ServerEnd,
+    endpoint: quinn::Endpoint,
+    key: PublicKey,
+}
+
+impl Server {
+    fn new(at: SocketAddr, judge: Arc<dyn Judge>, limits: &Limits) -> Server {
+        let keys = KeyPair::generate().expect("the server's key");
+        let end = ServerEnd::new(&keys, judge, limits).expect("the server's end");
+        let endpoint = end.bind(at).expect("the server's endpoint");
+        Server {
+            end,
+            endpoint,
+            key: keys.public(),
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.endpoint.local_addr().expect("the server's address")
+    }
+
+    /// The admission of the next connection, run beside the test.
+    fn admit_next(&self) -> tokio::task::JoinHandle<Result<Admitted, NotAdmitted>> {
+        let end = self.end.clone();
+        let endpoint = self.endpoint.clone();
+        tokio::spawn(async move {
+            let incoming = endpoint.accept().await.expect("the endpoint is open");
+            end.admit(incoming).await
+        })
+    }
+}
+
+fn device_endpoint(at: SocketAddr) -> quinn::Endpoint {
+    quinn::Endpoint::client(SocketAddr::new(at.ip(), 0)).expect("the device's endpoint")
+}
+
+/// Waits for the admission and says whether it handed a connection to the
+/// server's application.
+async fn handed_over(admission: tokio::task::JoinHandle<Result<Admitted, NotAdmitted>>) -> usize {
+    let admitted = within("the server's admission", admission)
+        .await
+        .expect("the admission ran");
+    usize::from(admitted.is_ok())
+}
+
+/// Waits for the admission, which must hand no connection to the server's
+/// application, and gives its refusal.
+async fn refusal(admission: tokio::task::JoinHandle<Result<Admitted, NotAdmitted>>) -> NotAdmitted {
+    match within("the server's admission", admission)
+        .await
+        .expect("the admission ran")
+    {
+        Ok(_) => panic!("connections handed to the application: 1, not 0"),
+        Err(refused) => refused,
+    }
+}
+
+#[test]
+fn a_paired_device_connects_under_sync_and_a_stream_carries_bytes_both_ways() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::new(
+            at,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+        );
+        let admission = server.admit_next();
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("the device's end");
+        let endpoint = device_endpoint(at);
+        let mut link = within(
+            "the device's connect",
+            end.connect(&endpoint, server.addr()),
+        )
+        .await
+        .expect("the device connects");
+        let admitted = within("the admission", admission)
+            .await
+            .expect("the admission ran")
+            .expect("the device is admitted");
+        assert_eq!(admitted.key, device.public(), "the key proven");
+        assert_eq!(admitted.protocol, Protocol::Sync, "the protocol agreed");
+
+        link.send
+            .write_all(b"hello")
+            .await
+            .expect("the device writes");
+        link.send.finish().expect("the device finishes");
+        let (mut send, mut recv) =
+            within("the stream at the server", admitted.connection.accept_bi())
+                .await
+                .expect("the server sees the stream");
+        let got = within("the device's bytes", recv.read_to_end(64)).await;
+        assert_eq!(got.expect("the server reads"), b"hello");
+        send.write_all(b"welcome").await.expect("the server writes");
+        send.finish().expect("the server finishes");
+        let got = within("the server's bytes", link.recv.read_to_end(64)).await;
+        assert_eq!(got.expect("the device reads"), b"welcome");
+    });
+}
+
+#[test]
+fn a_device_whose_key_the_judge_refuses_gets_no_connection() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::new(at, Devices::new(vec![], false), &Limits::default());
+        let admission = server.admit_next();
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("the device's end");
+        let endpoint = device_endpoint(at);
+        let connect = within(
+            "the device's connect",
+            end.connect(&endpoint, server.addr()),
+        )
+        .await;
+        assert!(
+            matches!(connect, Err(ConnectFailed::Refused)),
+            "the device is refused: {:?}",
+            connect.err()
+        );
+        let refused = refusal(admission).await;
+        assert!(
+            matches!(refused, NotAdmitted::Handshake),
+            "the key is refused in the handshake: {refused:?}"
+        );
+    });
+}
+
+#[test]
+fn a_device_that_pins_another_server_key_does_not_connect() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::new(
+            at,
+            Devices::new(vec![device.public()], true),
+            &Limits::default(),
+        );
+        let admission = server.admit_next();
+        let other = KeyPair::generate().expect("another key").public();
+        let end = DeviceEnd::new(&device, other, Protocol::Sync).expect("the device's end");
+        let endpoint = device_endpoint(at);
+        let connect = within(
+            "the device's connect",
+            end.connect(&endpoint, server.addr()),
+        )
+        .await;
+        assert!(
+            matches!(connect, Err(ConnectFailed::NotTheServer)),
+            "the device does not take the server: {:?}",
+            connect.err()
+        );
+        assert_eq!(
+            handed_over(admission).await,
+            0,
+            "connections handed to the application"
+        );
+    });
+}
+
+#[test]
+fn under_pairing_an_unknown_key_is_accepted_only_while_pairing_is_open() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let judge = Devices::new(vec![], true);
+        let server = Server::new(at, judge.clone(), &Limits::default());
+        let end = DeviceEnd::new(&device, server.key, Protocol::Pairing).expect("the device's end");
+        let endpoint = device_endpoint(at);
+
+        let admission = server.admit_next();
+        let link = within(
+            "the device's connect",
+            end.connect(&endpoint, server.addr()),
+        )
+        .await
+        .expect("the device connects while pairing is open");
+        let admitted = within("the admission", admission)
+            .await
+            .expect("the admission ran")
+            .expect("the device is admitted");
+        assert_eq!(admitted.key, device.public());
+        assert_eq!(admitted.protocol, Protocol::Pairing);
+        drop((link, admitted));
+
+        judge.pairing_open.store(false, Ordering::SeqCst);
+        let admission = server.admit_next();
+        let connect = within(
+            "the device's connect",
+            end.connect(&endpoint, server.addr()),
+        )
+        .await;
+        assert!(
+            matches!(connect, Err(ConnectFailed::Refused)),
+            "refused while pairing is closed: {:?}",
+            connect.err()
+        );
+        let refused = refusal(admission).await;
+        assert!(
+            matches!(refused, NotAdmitted::Handshake),
+            "a key no protocol takes is refused in the handshake: {refused:?}"
+        );
+    });
+}
+
+#[test]
+fn a_key_is_refused_under_the_protocol_it_does_not_fit() {
+    on_each_loopback(|at| async move {
+        // An unknown key while pairing is open fits the pairing only.
+        let stranger = KeyPair::generate().expect("a key");
+        let server = Server::new(at, Devices::new(vec![], true), &Limits::default());
+        let admission = server.admit_next();
+        let end = DeviceEnd::new(&stranger, server.key, Protocol::Sync).expect("an end");
+        let endpoint = device_endpoint(at);
+        let connect = within(
+            "the stranger's connect",
+            end.connect(&endpoint, server.addr()),
+        )
+        .await;
+        assert!(
+            matches!(connect, Err(ConnectFailed::Refused)),
+            "an unknown key gets no sync session: {:?}",
+            connect.err()
+        );
+        let refused = refusal(admission).await;
+        assert!(
+            matches!(refused, NotAdmitted::Refused),
+            "refused after the handshake, for the protocol: {refused:?}"
+        );
+
+        // A paired key while pairing is closed fits the sync session only.
+        let paired = KeyPair::generate().expect("a key");
+        let server = Server::new(
+            at,
+            Devices::new(vec![paired.public()], false),
+            &Limits::default(),
+        );
+        let admission = server.admit_next();
+        let end = DeviceEnd::new(&paired, server.key, Protocol::Pairing).expect("an end");
+        let connect = within(
+            "the paired device's connect",
+            end.connect(&endpoint, server.addr()),
+        )
+        .await;
+        assert!(
+            matches!(connect, Err(ConnectFailed::Refused)),
+            "a paired key gets no pairing while it is closed: {:?}",
+            connect.err()
+        );
+        let refused = refusal(admission).await;
+        assert!(
+            matches!(refused, NotAdmitted::Refused),
+            "refused after the handshake, for the protocol: {refused:?}"
+        );
+    });
+}
+
+#[test]
+fn a_device_that_asks_for_neither_protocol_is_refused() {
+    on_each_loopback(|at| async move {
+        let device = foreign::Key::generate();
+        let server = Server::new(
+            at,
+            Devices::new(vec![device.public()], true),
+            &Limits::default(),
+        );
+        let endpoint = device_endpoint(at);
+        for alpn in [vec![b"other/1".to_vec()], vec![]] {
+            let admission = server.admit_next();
+            let config = foreign::client(&device.spki(), &device, alpn.clone());
+            let opened = within("the foreign device", async {
+                let connection = endpoint
+                    .connect_with(config, server.addr(), "spiegelbild")?
+                    .await?;
+                connection.open_bi().await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+            .await;
+            assert!(opened.is_err(), "no stream under {alpn:?}");
+            assert_eq!(handed_over(admission).await, 0, "under {alpn:?}");
+        }
+    });
+}
+
+#[test]
+fn a_device_that_shows_a_paired_key_without_holding_it_is_refused() {
+    on_each_loopback(|at| async move {
+        let paired = foreign::Key::generate();
+        let impostor = foreign::Key::generate();
+        let server = Server::new(
+            at,
+            Devices::new(vec![paired.public()], false),
+            &Limits::default(),
+        );
+        let endpoint = device_endpoint(at);
+        let admission = server.admit_next();
+        let config = foreign::client(&paired.spki(), &impostor, vec![b"spiegelbild/1".to_vec()]);
+        let opened = within("the impostor", async {
+            let connection = endpoint
+                .connect_with(config, server.addr(), "spiegelbild")?
+                .await?;
+            connection.open_bi().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })
+        .await;
+        assert!(opened.is_err(), "the impostor opens no stream");
+        assert_eq!(handed_over(admission).await, 0);
+    });
+}
+
+#[test]
+fn a_server_that_shows_the_pinned_key_without_holding_it_is_not_taken() {
+    on_each_loopback(|at| async move {
+        let real = foreign::Key::generate();
+        let impostor = foreign::Key::generate();
+        let config = foreign::server(&real.spki(), &impostor);
+        let server = quinn::Endpoint::server(config, at).expect("the impostor's endpoint");
+        let addr = server.local_addr().expect("its address");
+        let accepting = tokio::spawn(async move {
+            let incoming = server.accept().await.expect("an incoming connection");
+            incoming.await.is_ok()
+        });
+        let device = KeyPair::generate().expect("the device's key");
+        let end = DeviceEnd::new(&device, real.public(), Protocol::Sync).expect("the device's end");
+        let endpoint = device_endpoint(at);
+        let connect = within("the device's connect", end.connect(&endpoint, addr)).await;
+        assert!(
+            matches!(connect, Err(ConnectFailed::NotTheServer)),
+            "the device does not take the impostor: {:?}",
+            connect.err()
+        );
+        let accepted = within("the impostor's handshake", accepting).await;
+        assert!(
+            !accepted.expect("the impostor ran"),
+            "the impostor's handshake fails"
+        );
+    });
+}
+
+#[test]
+fn a_device_opens_no_more_upload_streams_than_the_server_allows() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        // Twice `uploads`: two streams at once.
+        let limits = Limits {
+            uploads: 1,
+            ..Limits::default()
+        };
+        let server = Server::new(at, Devices::new(vec![device.public()], false), &limits);
+        let admission = server.admit_next();
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("the device's end");
+        let endpoint = device_endpoint(at);
+        let link = within(
+            "the device's connect",
+            end.connect(&endpoint, server.addr()),
+        )
+        .await
+        .expect("the device connects");
+        let admitted = within("the admission", admission)
+            .await
+            .expect("the admission ran")
+            .expect("the device is admitted");
+        let device_side = &link.connection;
+        let server_side = &admitted.connection;
+
+        let mut first = within("the first open", device_side.open_uni())
+            .await
+            .expect("opened");
+        let mut second = within("the second open", device_side.open_uni())
+            .await
+            .expect("opened");
+        first.write_all(b"first").await.expect("written");
+        first.finish().expect("finished");
+        second.write_all(b"second").await.expect("written");
+        let mut first_in = within("the first at the server", server_side.accept_uni())
+            .await
+            .expect("accepted");
+        let _second_in = within("the second at the server", server_side.accept_uni())
+            .await
+            .expect("accepted");
+
+        let mut third = std::pin::pin!(device_side.open_uni());
+        assert!(
+            poll_once(third.as_mut()).is_pending(),
+            "a third stream waits while two are open"
+        );
+        let got = within("the first stream's end", first_in.read_to_end(64)).await;
+        assert_eq!(got.expect("read to its end"), b"first");
+        within("the third open once the first was read to its end", third)
+            .await
+            .expect("opened");
+    });
+}
+
+/// A device and a server that are not built by this crate: they offer other
+/// protocols, or show a key they do not hold.
+mod foreign {
+    use std::sync::Arc;
+
+    use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+    use ring::signature::KeyPair as _;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::CryptoProvider;
+    use rustls::pki_types::{
+        CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
+    };
+    use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+    use rustls::sign::CertifiedKey;
+    use rustls::{DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
+    use spiegelbild_transport::PublicKey;
+
+    const SPKI_HEAD: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+
+    pub struct Key {
+        pkcs8: Vec<u8>,
+        public: [u8; 32],
+    }
+
+    impl Key {
+        pub fn generate() -> Key {
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).expect("a key");
+            let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("a key");
+            Key {
+                pkcs8: pkcs8.as_ref().to_vec(),
+                public: pair.public_key().as_ref().try_into().expect("32 bytes"),
+            }
+        }
+
+        pub fn public(&self) -> PublicKey {
+            PublicKey::from_bytes(self.public)
+        }
+
+        pub fn spki(&self) -> Vec<u8> {
+            [&SPKI_HEAD[..], &self.public[..]].concat()
+        }
+    }
+
+    #[allow(deprecated)] // the ring provider: see ARCH_P8
+    fn provider() -> Arc<CryptoProvider> {
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
+
+    /// Shows `spki` and signs with `signer`.
+    fn certified(spki: &[u8], signer: &Key, provider: &CryptoProvider) -> Arc<CertifiedKey> {
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signer.pkcs8.clone()));
+        let signer = provider
+            .key_provider
+            .load_private_key(key)
+            .expect("a signer");
+        Arc::new(CertifiedKey::new(
+            vec![CertificateDer::from(spki.to_vec())],
+            signer,
+        ))
+    }
+
+    /// Takes any raw key and checks no signature.
+    #[derive(Debug)]
+    struct Anything;
+
+    impl ServerCertVerifier for Anything {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ED25519]
+        }
+        fn requires_raw_public_keys(&self) -> bool {
+            true
+        }
+    }
+
+    impl ClientCertVerifier for Anything {
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            &[]
+        }
+        fn verify_client_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: UnixTime,
+        ) -> Result<ClientCertVerified, Error> {
+            Ok(ClientCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::ED25519]
+        }
+        fn requires_raw_public_keys(&self) -> bool {
+            true
+        }
+    }
+
+    /// A device that shows `spki`, signs with `signer`, and asks for `alpn`.
+    pub fn client(spki: &[u8], signer: &Key, alpn: Vec<Vec<u8>>) -> quinn::ClientConfig {
+        let provider = provider();
+        let me = certified(spki, signer, &provider);
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Anything))
+            .with_client_cert_resolver(Arc::new(
+                rustls::client::AlwaysResolvesClientRawPublicKeys::new(me),
+            ));
+        tls.alpn_protocols = alpn;
+        let quic = QuicClientConfig::try_from(tls).expect("a QUIC configuration");
+        quinn::ClientConfig::new(Arc::new(quic))
+    }
+
+    /// A server that shows `spki`, signs with `signer`, takes any device,
+    /// and speaks `spiegelbild/1`.
+    pub fn server(spki: &[u8], signer: &Key) -> quinn::ServerConfig {
+        let provider = provider();
+        let me = certified(spki, signer, &provider);
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_client_cert_verifier(Arc::new(Anything))
+            .with_cert_resolver(Arc::new(
+                rustls::server::AlwaysResolvesServerRawPublicKeys::new(me),
+            ));
+        tls.alpn_protocols = vec![b"spiegelbild/1".to_vec()];
+        let quic = QuicServerConfig::try_from(tls).expect("a QUIC configuration");
+        quinn::ServerConfig::with_crypto(Arc::new(quic))
+    }
+}

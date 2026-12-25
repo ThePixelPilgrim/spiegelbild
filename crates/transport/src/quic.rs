@@ -1,0 +1,459 @@
+//! The QUIC configuration of both ends, and the handshake seen from each.
+//!
+//! **Which key may connect under which protocol.** rustls hands the
+//! device's key to the server's verifier without the protocol the device
+//! asked for. So the verifier takes a key the judge accepts under either
+//! protocol and refuses every other key in the handshake; right after the
+//! handshake, [`ServerEnd::admit`] asks the judge again with the key and
+//! the protocol agreed, and closes the connection when they do not fit.
+//! Until then the device may open no stream at all: the server's transport
+//! gives it no stream credit before admission, and the credit of its
+//! protocol after it. An unknown key costs the server a handshake; a key
+//! that fits only the other protocol costs a handshake and a close, and
+//! neither can make it hold a byte of a stream.
+
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
+use quinn::{ConnectionError, VarInt};
+use rustls::pki_types::CertificateDer;
+use spiegelbild_wire::Limits;
+
+use crate::keys::{KeyPair, PublicKey};
+use crate::tls::{self, Judge, Protocol, Verdict};
+
+/// The name the device gives the server in the handshake. Nothing checks
+/// it, and it is not sent: the server is known by its key.
+const SERVER_NAME: &str = "spiegelbild";
+
+/// The code the server closes a connection with whose key and protocol do
+/// not fit.
+const REFUSED: VarInt = VarInt::from_u32(1);
+
+/// The receive window of one stream.
+const STREAM_WINDOW: u64 = 1 << 20;
+
+/// The most streams QUIC lets a peer count (RFC 9000, 4.6).
+const MOST_STREAMS: u64 = 1 << 60;
+
+/// A connection ends after this long without a packet from the peer.
+const IDLE: Duration = Duration::from_secs(30);
+
+/// The server's end: shows the server's key, and admits a device whose key
+/// the judge accepts under the protocol it asked for.
+#[derive(Clone)]
+pub struct ServerEnd {
+    config: quinn::ServerConfig,
+    judge: Arc<dyn Judge>,
+    limits: Limits,
+}
+
+impl ServerEnd {
+    /// The server's end with `keys`, asking `judge` about each device's
+    /// key, and with the transport `limits` ask for.
+    pub fn new(
+        keys: &KeyPair,
+        judge: Arc<dyn Judge>,
+        limits: &Limits,
+    ) -> Result<ServerEnd, ConfigFailed> {
+        let tls = tls::server_config(keys, judge.clone())?;
+        let quic = QuicServerConfig::try_from(tls).map_err(|e| ConfigFailed(e.to_string()))?;
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
+        config.transport_config(Arc::new(server_settings(limits).transport()));
+        Ok(ServerEnd {
+            config,
+            judge,
+            limits: *limits,
+        })
+    }
+
+    /// An endpoint at `at` that takes connections to this end.
+    pub fn bind(&self, at: SocketAddr) -> io::Result<quinn::Endpoint> {
+        quinn::Endpoint::server(self.config.clone(), at)
+    }
+
+    /// Carries the handshake of `incoming` through and admits the
+    /// connection if the judge accepts the key proven under the protocol
+    /// agreed. Only then may the device open the streams of its protocol.
+    pub async fn admit(&self, incoming: quinn::Incoming) -> Result<Admitted, NotAdmitted> {
+        let connection = incoming.await.map_err(|_| NotAdmitted::Handshake)?;
+        let fitting = peer_key(&connection)
+            .zip(agreed_protocol(&connection))
+            .filter(|(key, protocol)| self.judge.judge(key, *protocol) == Verdict::Accept);
+        let Some((key, protocol)) = fitting else {
+            connection.close(REFUSED, b"");
+            return Err(NotAdmitted::Refused);
+        };
+        let granted = grant(protocol, &self.limits);
+        connection.set_max_concurrent_uni_streams(var_int(granted.uni_streams));
+        connection.set_max_concurrent_bi_streams(var_int(granted.bidi_streams));
+        Ok(Admitted {
+            connection,
+            key,
+            protocol,
+        })
+    }
+}
+
+/// The key the peer proved in the handshake.
+fn peer_key(connection: &quinn::Connection) -> Option<PublicKey> {
+    let shown = connection
+        .peer_identity()?
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .ok()?;
+    tls::key_of_spki(shown.first()?.as_ref())
+}
+
+/// The protocol agreed in the handshake.
+fn agreed_protocol(connection: &quinn::Connection) -> Option<Protocol> {
+    let data = connection
+        .handshake_data()?
+        .downcast::<HandshakeData>()
+        .ok()?;
+    Protocol::from_alpn(data.protocol.as_deref()?)
+}
+
+/// A connection the server admitted: the key the device proved and the
+/// protocol agreed.
+pub struct Admitted {
+    pub connection: quinn::Connection,
+    pub key: PublicKey,
+    pub protocol: Protocol,
+}
+
+/// Why a connection was not admitted.
+#[derive(Debug)]
+pub enum NotAdmitted {
+    /// The handshake failed: an unknown key, a protocol the server does
+    /// not speak, a peer that went away.
+    Handshake,
+    /// The key does not fit the protocol agreed; the connection is closed.
+    Refused,
+}
+
+impl fmt::Display for NotAdmitted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotAdmitted::Handshake => write!(f, "the handshake failed"),
+            NotAdmitted::Refused => write!(f, "the key does not fit the protocol asked for"),
+        }
+    }
+}
+
+impl std::error::Error for NotAdmitted {}
+
+/// The device's end: shows the device's key, asks for one protocol, and
+/// takes exactly one server key.
+pub struct DeviceEnd {
+    config: quinn::ClientConfig,
+}
+
+impl DeviceEnd {
+    pub fn new(
+        keys: &KeyPair,
+        server: PublicKey,
+        protocol: Protocol,
+    ) -> Result<DeviceEnd, ConfigFailed> {
+        let tls = tls::device_config(keys, server, protocol)?;
+        let quic = QuicClientConfig::try_from(tls).map_err(|e| ConfigFailed(e.to_string()))?;
+        let mut config = quinn::ClientConfig::new(Arc::new(quic));
+        config.transport_config(Arc::new(device_settings().transport()));
+        Ok(DeviceEnd { config })
+    }
+
+    /// Connects to the server at `server` from `endpoint` and opens the
+    /// one bidirectional stream of either protocol. It returns once the
+    /// server has admitted the device: before that the server gives no
+    /// credit for a stream.
+    pub async fn connect(
+        &self,
+        endpoint: &quinn::Endpoint,
+        server: SocketAddr,
+    ) -> Result<Connected, ConnectFailed> {
+        let connection = endpoint
+            .connect_with(self.config.clone(), server, SERVER_NAME)
+            .map_err(|e| ConnectFailed::Lost(e.to_string()))?
+            .await
+            .map_err(ConnectFailed::from)?;
+        let (send, recv) = connection.open_bi().await.map_err(ConnectFailed::from)?;
+        Ok(Connected {
+            connection,
+            send,
+            recv,
+        })
+    }
+}
+
+/// A connection the server admitted, seen from the device, with its one
+/// bidirectional stream opened.
+pub struct Connected {
+    pub connection: quinn::Connection,
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+}
+
+/// Why a device did not get a connection.
+#[derive(Debug)]
+pub enum ConnectFailed {
+    /// The server refused this device's key, or the key under the protocol
+    /// asked for.
+    Refused,
+    /// The peer did not prove the server key this device knows.
+    NotTheServer,
+    /// The connection could not be made or was lost, for another reason.
+    Lost(String),
+}
+
+/// Whether `code` carries a TLS alert (RFC 9001, 4.8).
+fn is_tls_alert(code: quinn::TransportErrorCode) -> bool {
+    (0x100..0x200).contains(&u64::from(code))
+}
+
+impl From<ConnectionError> for ConnectFailed {
+    fn from(error: ConnectionError) -> ConnectFailed {
+        match error {
+            // The device's own TLS check failed: the peer did not prove the
+            // pinned key.
+            ConnectionError::TransportError(ref e) if is_tls_alert(e.code) => {
+                ConnectFailed::NotTheServer
+            }
+            // The server's TLS check failed, or it closed the connection
+            // after the handshake because key and protocol do not fit.
+            ConnectionError::ConnectionClosed(ref close) if is_tls_alert(close.error_code) => {
+                ConnectFailed::Refused
+            }
+            ConnectionError::ApplicationClosed(ref close) if close.error_code == REFUSED => {
+                ConnectFailed::Refused
+            }
+            other => ConnectFailed::Lost(other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for ConnectFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectFailed::Refused => write!(f, "the server refused this device"),
+            ConnectFailed::NotTheServer => write!(
+                f,
+                "the peer did not prove the server's key; it is not the server this device was paired with"
+            ),
+            ConnectFailed::Lost(reason) => write!(f, "no connection to the server: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectFailed {}
+
+/// The TLS configuration could not be built.
+#[derive(Debug)]
+pub struct ConfigFailed(String);
+
+impl From<rustls::Error> for ConfigFailed {
+    fn from(error: rustls::Error) -> ConfigFailed {
+        ConfigFailed(error.to_string())
+    }
+}
+
+impl fmt::Display for ConfigFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the TLS configuration could not be built: {}", self.0)
+    }
+}
+
+impl std::error::Error for ConfigFailed {}
+
+/// The values of the transport both ends set, apart from quinn's types so
+/// that they can be checked.
+#[derive(Debug, PartialEq, Eq)]
+struct Settings {
+    /// Streams the peer may open each way: on the server until the
+    /// connection is admitted, on the device ever.
+    uni_streams: u64,
+    bidi_streams: u64,
+    stream_window: u64,
+    connection_window: u64,
+    idle: Duration,
+    keep_alive: Option<Duration>,
+}
+
+/// The streams the server lets an admitted device open.
+#[derive(Debug, PartialEq, Eq)]
+struct Grant {
+    uni_streams: u64,
+    bidi_streams: u64,
+}
+
+/// Twice `uploads`, bounded.
+fn twice_uploads(limits: &Limits) -> u64 {
+    u64::try_from(limits.uploads)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(2)
+}
+
+fn server_settings(limits: &Limits) -> Settings {
+    Settings {
+        // No stream before the connection is admitted (`ServerEnd::admit`
+        // grants them): what an unpaired peer can make the server do is a
+        // handshake and nothing else.
+        uni_streams: 0,
+        bidi_streams: 0,
+        stream_window: STREAM_WINDOW,
+        // "The connection's receive window must leave room for twice
+        // `uploads` streams whose bytes are not yet read and, besides them,
+        // for the control stream's window" (`ServerSession`).
+        connection_window: twice_uploads(limits)
+            .saturating_add(1)
+            .saturating_mul(STREAM_WINDOW)
+            .min(VarInt::MAX.into_inner()),
+        // A silent connection ends after 30 seconds; the device keeps a
+        // quiet one alive.
+        idle: IDLE,
+        keep_alive: None,
+    }
+}
+
+fn grant(protocol: Protocol, limits: &Limits) -> Grant {
+    match protocol {
+        // "Never allow more than twice `Limits::uploads` streams at once"
+        // (`ServerSession`); and the one control stream, which the device
+        // opens.
+        Protocol::Sync => Grant {
+            uni_streams: twice_uploads(limits).min(MOST_STREAMS),
+            bidi_streams: 1,
+        },
+        // The pairing exchange is one bidirectional stream opened by the
+        // device, and all such a connection may do.
+        Protocol::Pairing => Grant {
+            uni_streams: 0,
+            bidi_streams: 1,
+        },
+    }
+}
+
+fn device_settings() -> Settings {
+    Settings {
+        // The server opens no stream: the device opens the control stream
+        // and the uploads.
+        uni_streams: 0,
+        bidi_streams: 0,
+        // The device receives the server's control stream alone; it hands
+        // in every byte of it ("the machine takes all of it",
+        // `DeviceSession`), so one stream's window is room enough.
+        stream_window: STREAM_WINDOW,
+        connection_window: STREAM_WINDOW,
+        idle: IDLE,
+        // Keep-alives at a third of the idle time, so that a quiet but
+        // working connection is not ended by the server's idle timer.
+        keep_alive: Some(IDLE / 3),
+    }
+}
+
+fn var_int(value: u64) -> VarInt {
+    VarInt::from_u64(value).unwrap_or(VarInt::MAX)
+}
+
+impl Settings {
+    fn transport(&self) -> quinn::TransportConfig {
+        let idle_ms = u64::try_from(self.idle.as_millis()).unwrap_or(u64::MAX);
+        let mut config = quinn::TransportConfig::default();
+        config
+            .max_concurrent_uni_streams(var_int(self.uni_streams))
+            .max_concurrent_bidi_streams(var_int(self.bidi_streams))
+            .stream_receive_window(var_int(self.stream_window))
+            .receive_window(var_int(self.connection_window))
+            .max_idle_timeout(Some(quinn::IdleTimeout::from(var_int(idle_ms))))
+            .keep_alive_interval(self.keep_alive)
+            // Datagrams are not used by either protocol.
+            .datagram_receive_buffer_size(None)
+            .datagram_send_buffer_size(0);
+        config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn the_server_lets_no_stream_be_opened_before_admission() {
+        let settings = server_settings(&Limits::default());
+        assert_eq!((settings.uni_streams, settings.bidi_streams), (0, 0));
+    }
+
+    #[test]
+    fn a_sync_session_gets_twice_uploads_upload_streams_and_one_control_stream() {
+        let limits = Limits {
+            uploads: 3,
+            ..Limits::default()
+        };
+        let granted = grant(Protocol::Sync, &limits);
+        assert_eq!(
+            granted,
+            Grant {
+                uni_streams: 6,
+                bidi_streams: 1
+            }
+        );
+    }
+
+    #[test]
+    fn a_pairing_gets_its_one_stream_and_no_upload_stream() {
+        let granted = grant(Protocol::Pairing, &Limits::default());
+        assert_eq!(
+            granted,
+            Grant {
+                uni_streams: 0,
+                bidi_streams: 1
+            }
+        );
+    }
+
+    #[test]
+    fn the_server_window_holds_twice_uploads_unread_streams_and_the_control_stream() {
+        let limits = Limits {
+            uploads: 3,
+            ..Limits::default()
+        };
+        let settings = server_settings(&limits);
+        assert_eq!(settings.stream_window, MIB);
+        assert_eq!(settings.connection_window, (2 * 3 + 1) * MIB);
+    }
+
+    #[test]
+    fn huge_limits_are_bounded_not_overflowed() {
+        let limits = Limits {
+            uploads: usize::MAX,
+            ..Limits::default()
+        };
+        assert_eq!(grant(Protocol::Sync, &limits).uni_streams, 1 << 60);
+        assert_eq!(
+            server_settings(&limits).connection_window,
+            quinn::VarInt::MAX.into_inner()
+        );
+    }
+
+    #[test]
+    fn a_silent_connection_ends_after_30_seconds_and_the_device_keeps_it_alive() {
+        let server = server_settings(&Limits::default());
+        let device = device_settings();
+        assert_eq!(server.idle, Duration::from_secs(30));
+        assert_eq!(device.idle, Duration::from_secs(30));
+        assert_eq!(server.keep_alive, None);
+        assert_eq!(device.keep_alive, Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn the_device_lets_the_server_open_no_stream() {
+        let device = device_settings();
+        assert_eq!((device.uni_streams, device.bidi_streams), (0, 0));
+        assert_eq!(device.stream_window, MIB);
+        assert_eq!(device.connection_window, MIB);
+    }
+}

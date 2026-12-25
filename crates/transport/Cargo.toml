@@ -1,0 +1,16 @@
+[package]
+name = "spiegelbild-transport"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Keys of Spiegelbild and the TLS and QUIC configuration of both ends of a connection, each end showing a raw public key"
+
+[dependencies]
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+spiegelbild-wire = { version = "0.1.0", path = "../wire" }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "time"] }

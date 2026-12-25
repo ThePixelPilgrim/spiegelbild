@@ -284,6 +284,12 @@ impl DeviceSession {
     /// [`workable`](Limits::workable) ends the session with
     /// [`ProtocolError::UnworkableLimits`].
     ///
+    /// Its own limits should be [`workable`](Limits::workable): the
+    /// smaller of each of two workable sets is workable, but with
+    /// unworkable ones of its own the rule of refills cannot keep its word.
+    /// They are not checked, so that tests can hold the machine to its
+    /// bounds under any limits.
+    ///
     /// `waiting` is the device's own affair, but it should be at least a
     /// full batch (the smaller of [`Limits::offer`] and
     /// [`Limits::unsettled`]): with fewer waiting, the rule of refills

@@ -182,13 +182,17 @@ impl fmt::Display for Closed {
                 "The connection to the server was lost: {why}. Try again when this phone \
                  has a network."
             ),
+            Closed::Ended(why) if why.is_empty() => {
+                f.write_str("The server ended the connection. Try again later.")
+            }
             Closed::Ended(why) => write!(
                 f,
                 "The server ended the connection: {why}. Try again later."
             ),
             Closed::Replaced => f.write_str(
                 "Another connection of this phone took this one's place: the server keeps \
-                 one per phone. Go on with the newer one.",
+                 one per phone. Nothing needs to be done; if this keeps happening, two parts \
+                 of the app are connecting at once.",
             ),
             Closed::ServerFault(why) => {
                 // A reason that gives the advice itself does not get it twice.

@@ -506,11 +506,15 @@ impl fmt::Display for PairingFailed {
                 "The connection to the server broke off during the pairing. Try again: the \
                  app first finds out whether the pairing went through.",
             ),
-            PairingFailed::Ended(why) => write!(
-                f,
-                "The server ended the connection during the pairing: {why}. Try again: the \
-                 app first finds out whether the pairing went through."
-            ),
+            PairingFailed::Ended(why) => {
+                f.write_str("The server ended the connection during the pairing")?;
+                if !why.is_empty() {
+                    write!(f, ": {why}")?;
+                }
+                f.write_str(
+                    ". Try again: the app first finds out whether the pairing went through.",
+                )
+            }
             PairingFailed::Storage(why) => write!(
                 f,
                 "This phone cannot keep its pairing: {why}. Free some space and try again."
@@ -519,6 +523,11 @@ impl fmt::Display for PairingFailed {
                 f,
                 "This app cannot pair on this phone: {why}. Check that the app may use the \
                  network, then try again."
+            ),
+            PairingFailed::Unsettled(Closed::BadRecord) => f.write_str(
+                "An earlier pairing is not settled yet: the pairing kept on this phone names \
+                 no address. Remove the pairing in the app, then pair again with a new pairing \
+                 code.",
             ),
             PairingFailed::Unsettled(Closed::NotTheServer) => f.write_str(
                 "An earlier pairing is not settled yet: another server answers at the paired \
@@ -535,7 +544,6 @@ impl fmt::Display for PairingFailed {
                     Closed::Lost(_) => "the connection to the server broke off",
                     Closed::Ended(_) => "the server ended the connection",
                     Closed::Replaced => "another connection of this phone took its place",
-                    Closed::BadRecord => "the pairing kept on this phone names no address",
                     Closed::Unworkable(_) => "the app could not set up the connection",
                     _ => "the server could not be reached",
                 };
@@ -1086,6 +1094,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_bad_record_an_empty_reason_and_a_replaced_connection_say_what_fits_them() {
+        // A record that names no address is not helped by waiting.
+        let bad = PairingFailed::Unsettled(Closed::BadRecord).to_string();
+        assert!(!bad.to_lowercase().contains("try again"), "{bad}");
+        assert!(bad.contains("Remove the pairing in the app"), "{bad}");
+        // No reason, no colon part.
+        for sentence in [
+            Closed::Ended(String::new()).to_string(),
+            PairingFailed::Ended(String::new()).to_string(),
+        ] {
+            assert!(!sentence.contains(": ."), "{sentence}");
+            assert!(!sentence.contains(":  "), "{sentence}");
+            assert!(
+                sentence.starts_with("The server ended the connection"),
+                "{sentence}"
+            );
+        }
+        assert_eq!(
+            Closed::Ended(String::new()).to_string(),
+            "The server ended the connection. Try again later."
+        );
+        let replaced = Closed::Replaced.to_string();
+        assert!(
+            replaced.ends_with(
+                "Nothing needs to be done; if this keeps happening, two parts of the app are \
+                 connecting at once."
+            ),
+            "{replaced}"
+        );
     }
 
     #[test]

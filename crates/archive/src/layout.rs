@@ -13,6 +13,7 @@ pub struct Layout {
     partial: PathBuf,
     devices: PathBuf,
     shared: PathBuf,
+    registry: PathBuf,
 }
 
 #[derive(Debug)]
@@ -38,6 +39,7 @@ impl Layout {
             partial: root.join(".spiegelbild").join("partial"),
             devices: root.join("devices"),
             shared: root.join("shared"),
+            registry: root.join(".spiegelbild").join("registry"),
         };
         for dir in [
             &layout.contents,
@@ -106,6 +108,12 @@ impl Layout {
 
     pub fn shared(&self) -> &Path {
         &self.shared
+    }
+
+    /// The directory of the device registry. Not made by `open`: the
+    /// registry makes it, with its own mode, when it first writes.
+    pub fn registry(&self) -> &Path {
+        &self.registry
     }
 
     pub fn content_path(&self, hash: &ContentHash) -> PathBuf {

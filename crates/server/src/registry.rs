@@ -1,0 +1,614 @@
+//! The device registry on the disk: which phones belong to the archive,
+//! under which person and name, and the pairing offers that admit them.
+//!
+//! Everything lies below [`Layout::registry`] as plain text files a person
+//! can read with `cat`:
+//!
+//! ```text
+//! registry/devices/<person>/<device>   "key <64 hex digits>", then "revoked" when it is
+//! registry/offers/<id>                 "secret <hash>", "person …", "device …", "ends <seconds>"
+//! registry/wrong                       the count of wrong secrets since the last pairing
+//! registry/lock                        locked by every change, never by a read
+//! ```
+//!
+//! Every change is made under an exclusive lock on `registry/lock`, so the
+//! operator's command and the running server cannot lose each other's
+//! update or pair one offer twice; every file is written beside, flushed and
+//! renamed into place, and its directory flushed, so that after a crash it
+//! is whole or absent. The reads ([`who_is`], [`is_pairing_open`], [`list`])
+//! take no lock and make, change or remove nothing.
+//!
+//! Times are kept in whole seconds since 1970; a time before 1970 counts as
+//! 1970.
+
+use std::fmt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use spiegelbild_archive::{ContentHash, DeviceId, Layout};
+
+/// A public key of a device: Ed25519, 32 bytes.
+pub type PublicKey = [u8; 32];
+
+/// The secret of a pairing offer.
+pub type Secret = [u8; 16];
+
+/// How long an offer is open.
+const OFFER_VALID: u64 = 10 * 60;
+
+/// After this many wrong secrets since the last pairing, every open offer
+/// is void.
+const WRONG_SECRETS: u64 = 5;
+
+/// The longest name, in bytes, a file may have.
+const NAME_MAX: usize = 255;
+
+/// A device of the registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    pub id: DeviceId,
+    pub key: PublicKey,
+    pub revoked: bool,
+}
+
+/// What a pairing came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pairing {
+    Paired(DeviceId),
+    /// Wrong, used or expired: the three are not told apart.
+    NoSuchOffer,
+}
+
+/// Why the registry refused or failed, in a sentence for the operator.
+#[derive(Debug)]
+pub enum RegistryError {
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    /// A person or a device was given no name.
+    EmptyName {
+        what: &'static str,
+    },
+    /// The name would be stored otherwise than typed; `cleaned` is the form
+    /// it would take.
+    NotClean {
+        what: &'static str,
+        typed: String,
+        cleaned: String,
+    },
+    /// The name is longer than a file name may be.
+    TooLong {
+        what: &'static str,
+        len: usize,
+    },
+    /// A device of this person has this name, paired or revoked.
+    NameTaken {
+        person: String,
+        device: String,
+    },
+    /// An open offer is for this person and name.
+    OfferOpen {
+        person: String,
+        device: String,
+    },
+    /// No device of this person has this name.
+    UnknownDevice {
+        person: String,
+        device: String,
+    },
+}
+
+/// An open or ended offer as its file says.
+struct Offer {
+    path: PathBuf,
+    secret: [u8; 32],
+    person: String,
+    device: String,
+    ends: u64,
+}
+
+/// Makes an offer that pairs one device as `person`'s `device` with
+/// `secret`, open until ten minutes after `now`; returns when it ends.
+/// Offers that have ended are cleared away on the way.
+pub fn enrol(
+    layout: &Layout,
+    person: &str,
+    device: &str,
+    secret: &Secret,
+    now: SystemTime,
+) -> Result<SystemTime, RegistryError> {
+    check_name("person", person)?;
+    check_name("device", device)?;
+    let now = seconds(now);
+    let registry = Registry::new(layout);
+    let _lock = registry.lock()?;
+
+    let offers = registry.clear_ended(now)?;
+    if offers
+        .iter()
+        .any(|offer| offer.person == person && offer.device == device)
+    {
+        return Err(RegistryError::OfferOpen {
+            person: person.to_string(),
+            device: device.to_string(),
+        });
+    }
+    let file = registry.device_path(person, device);
+    if exists(&file)? {
+        return Err(RegistryError::NameTaken {
+            person: person.to_string(),
+            device: device.to_string(),
+        });
+    }
+
+    let ends = now.saturating_add(OFFER_VALID);
+    let text = format!(
+        "secret {}\nperson {person}\ndevice {device}\nends {ends}\n",
+        hash_of(secret).to_hex()
+    );
+    let dir = registry.dir("offers")?;
+    let id = ContentHash::of_reader(format!("{person}\n{device}").as_bytes())
+        .expect("hashing bytes in memory cannot fail")
+        .0
+        .to_hex();
+    write_whole(&dir.join(id), text.as_bytes())?;
+    Ok(UNIX_EPOCH + Duration::from_secs(ends))
+}
+
+/// Pairs the device that proved `key` with the open offer whose secret is
+/// `secret`: the device's file is written, then the offer removed, then the
+/// count of wrong secrets set to 0, each flushed. Where a crash came between
+/// the first two, the offer pairs the same key again, to the same answer,
+/// and no other key.
+///
+/// Every other case is [`Pairing::NoSuchOffer`] and is handled alike, so
+/// that its answer and what it leaves behind do not tell a wrong secret from
+/// a used or ended offer or a key paired as another device.
+pub fn pair(
+    layout: &Layout,
+    secret: &Secret,
+    key: &PublicKey,
+    now: SystemTime,
+) -> Result<Pairing, RegistryError> {
+    let now = seconds(now);
+    let registry = Registry::new(layout);
+    let _lock = registry.lock()?;
+
+    let offers = registry.clear_ended(now)?;
+    let Some(offer) = matching(&offers, &hash_of(secret)) else {
+        return registry.no_such_offer(&offers);
+    };
+    let id = DeviceId::new(&offer.person, &offer.device);
+    let devices = registry.devices()?;
+    if devices
+        .iter()
+        .any(|device| device.key == *key && device.id != id)
+    {
+        return registry.no_such_offer(&offers);
+    }
+    match devices.iter().find(|device| device.id == id) {
+        // The crash between writing the device and removing the offer.
+        Some(device) if device.key == *key && !device.revoked => {}
+        Some(_) => return registry.no_such_offer(&offers),
+        None => {
+            registry.dir("devices")?;
+            let person = registry.root.join("devices").join(id.person());
+            make_dir(&person)?;
+            write_whole(
+                &person.join(id.device()),
+                format!("key {}\n", ContentHash::from_bytes(*key).to_hex()).as_bytes(),
+            )?;
+        }
+    }
+    remove_all(std::slice::from_ref(offer))?;
+    write_whole(&registry.root.join("wrong"), b"0\n")?;
+    Ok(Pairing::Paired(id))
+}
+
+/// Marks `person`'s `device` revoked: it stays listed under its name, and
+/// its key is no longer accepted. Revoking it again changes nothing.
+pub fn revoke(layout: &Layout, person: &str, device: &str) -> Result<(), RegistryError> {
+    let unknown = || RegistryError::UnknownDevice {
+        person: person.to_string(),
+        device: device.to_string(),
+    };
+    // A name that is not kept as typed names no device, and no path.
+    if check_name("person", person).is_err() || check_name("device", device).is_err() {
+        return Err(unknown());
+    }
+    let registry = Registry::new(layout);
+    let path = registry.device_path(person, device);
+    if !exists(&path)? {
+        return Err(unknown());
+    }
+    let _lock = registry.lock()?;
+    let known = match read_device(&path) {
+        Ok(known) => known,
+        Err(RegistryError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Err(unknown());
+        }
+        Err(error) => return Err(error),
+    };
+    if !known.revoked {
+        let text = format!(
+            "key {}\nrevoked\n",
+            ContentHash::from_bytes(known.key).to_hex()
+        );
+        write_whole(&path, text.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// The device whose key is `key`, revoked or not. Reads the file of every
+/// device and nothing else.
+pub fn who_is(layout: &Layout, key: &PublicKey) -> Result<Option<Device>, RegistryError> {
+    Ok(Registry::new(layout)
+        .devices()?
+        .into_iter()
+        .find(|device| device.key == *key))
+}
+
+/// Every device, by person and then by name.
+pub fn list(layout: &Layout) -> Result<Vec<Device>, RegistryError> {
+    Registry::new(layout).devices()
+}
+
+/// Whether any offer has not ended at `now`.
+pub fn is_pairing_open(layout: &Layout, now: SystemTime) -> Result<bool, RegistryError> {
+    let now = seconds(now);
+    Ok(Registry::new(layout)
+        .offers()?
+        .iter()
+        .any(|offer| now < offer.ends))
+}
+
+/// The registry's paths, and what reads and writes them.
+struct Registry {
+    root: PathBuf,
+}
+
+impl Registry {
+    fn new(layout: &Layout) -> Self {
+        Self {
+            root: layout.registry().to_path_buf(),
+        }
+    }
+
+    fn device_path(&self, person: &str, device: &str) -> PathBuf {
+        self.root.join("devices").join(person).join(device)
+    }
+
+    /// Takes the registry's lock, waiting for whoever holds it; it is let go
+    /// when the file is dropped. Makes the registry's directory if it is
+    /// missing.
+    fn lock(&self) -> Result<File, RegistryError> {
+        make_dir(&self.root)?;
+        let path = self.root.join("lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|source| io_error(&path, source))?;
+        file.lock().map_err(|source| io_error(&path, source))?;
+        Ok(file)
+    }
+
+    /// The directory `name` of the registry, made if it is missing.
+    fn dir(&self, name: &str) -> Result<PathBuf, RegistryError> {
+        let dir = self.root.join(name);
+        make_dir(&dir)?;
+        Ok(dir)
+    }
+
+    /// Every offer on the disk, in the order of their files' names. An offer
+    /// removed by a writer between the listing and its reading is gone.
+    fn offers(&self) -> Result<Vec<Offer>, RegistryError> {
+        let dir = self.root.join("offers");
+        let mut offers = Vec::new();
+        for path in entries(&dir)? {
+            if let Some(offer) = read_offer(&path)? {
+                offers.push(offer);
+            }
+        }
+        Ok(offers)
+    }
+
+    /// Every device on the disk, by person and then by name.
+    fn devices(&self) -> Result<Vec<Device>, RegistryError> {
+        let mut devices = Vec::new();
+        for person in entries(&self.root.join("devices"))? {
+            for path in entries(&person)? {
+                devices.push(read_device(&path)?);
+            }
+        }
+        Ok(devices)
+    }
+
+    /// Counts a try that paired nothing as a wrong secret; at the fifth
+    /// since the last pairing, removes every open offer.
+    fn no_such_offer(&self, open: &[Offer]) -> Result<Pairing, RegistryError> {
+        let path = self.root.join("wrong");
+        let count = match fs::read_to_string(&path) {
+            Ok(text) => text
+                .trim_end()
+                .parse::<u64>()
+                .map_err(|_| invalid(&path, "this is no count of wrong secrets"))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(source) => return Err(io_error(&path, source)),
+        }
+        .saturating_add(1);
+        write_whole(&path, format!("{count}\n").as_bytes())?;
+        if count >= WRONG_SECRETS {
+            remove_all(open)?;
+        }
+        Ok(Pairing::NoSuchOffer)
+    }
+
+    /// Removes the offers that have ended at `now`; returns the others.
+    fn clear_ended(&self, now: u64) -> Result<Vec<Offer>, RegistryError> {
+        let (open, ended): (Vec<Offer>, Vec<Offer>) = self
+            .offers()?
+            .into_iter()
+            .partition(|offer| now < offer.ends);
+        remove_all(&ended)?;
+        Ok(open)
+    }
+}
+
+fn check_name(what: &'static str, typed: &str) -> Result<(), RegistryError> {
+    if typed.trim().is_empty() {
+        return Err(RegistryError::EmptyName { what });
+    }
+    let id = DeviceId::new(typed, typed);
+    let cleaned = id.person();
+    if cleaned != typed {
+        return Err(RegistryError::NotClean {
+            what,
+            typed: typed.to_string(),
+            cleaned: cleaned.to_string(),
+        });
+    }
+    if typed.len() > NAME_MAX {
+        return Err(RegistryError::TooLong {
+            what,
+            len: typed.len(),
+        });
+    }
+    Ok(())
+}
+
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn hash_of(secret: &Secret) -> ContentHash {
+    ContentHash::of_reader(&secret[..])
+        .expect("hashing bytes in memory cannot fail")
+        .0
+}
+
+fn io_error(path: &Path, source: io::Error) -> RegistryError {
+    RegistryError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn invalid(path: &Path, what: &str) -> RegistryError {
+    io_error(
+        path,
+        io::Error::new(io::ErrorKind::InvalidData, what.to_string()),
+    )
+}
+
+fn exists(path: &Path) -> Result<bool, RegistryError> {
+    path.try_exists().map_err(|source| io_error(path, source))
+}
+
+/// The files and directories in `dir` whose names do not begin with a dot,
+/// in the order of their names; none where `dir` is missing.
+fn entries(dir: &Path) -> Result<Vec<PathBuf>, RegistryError> {
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => return Err(io_error(dir, source)),
+    };
+    let mut paths = Vec::new();
+    for entry in read {
+        let entry = entry.map_err(|source| io_error(dir, source))?;
+        if !entry.file_name().as_encoded_bytes().starts_with(b".") {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// The open offer whose secret has the hash `hash`. Every offer's hash is
+/// compared, each over all its bytes, whatever the earlier ones gave.
+fn matching<'a>(offers: &'a [Offer], hash: &ContentHash) -> Option<&'a Offer> {
+    let mut found = None;
+    for offer in offers {
+        let same = same_in_constant_time(&offer.secret, hash.as_bytes());
+        if same && found.is_none() {
+            found = Some(offer);
+        }
+    }
+    found
+}
+
+fn same_in_constant_time(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let difference = a
+        .iter()
+        .zip(b)
+        .fold(0u8, |difference, (a, b)| difference | (a ^ b));
+    std::hint::black_box(difference) == 0
+}
+
+fn read_device(path: &Path) -> Result<Device, RegistryError> {
+    let text = fs::read_to_string(path).map_err(|source| io_error(path, source))?;
+    let (mut key, mut revoked) = (None, false);
+    for line in text.lines() {
+        if let Some(hex) = line.strip_prefix("key ") {
+            key = ContentHash::from_hex(hex).map(|hash| *hash.as_bytes());
+        } else if line == "revoked" {
+            revoked = true;
+        }
+    }
+    let name = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+    };
+    let person = path.parent().and_then(name);
+    match (key, person, name(path)) {
+        (Some(key), Some(person), Some(device)) => Ok(Device {
+            id: DeviceId::new(&person, &device),
+            key,
+            revoked,
+        }),
+        _ => Err(invalid(path, "this is no device of the registry")),
+    }
+}
+
+fn read_offer(path: &Path) -> Result<Option<Offer>, RegistryError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error(path, source)),
+    };
+    let (mut secret, mut person, mut device, mut ends) = (None, None, None, None);
+    for line in text.lines() {
+        if let Some(hex) = line.strip_prefix("secret ") {
+            secret = ContentHash::from_hex(hex).map(|hash| *hash.as_bytes());
+        } else if let Some(name) = line.strip_prefix("person ") {
+            person = Some(name.to_string());
+        } else if let Some(name) = line.strip_prefix("device ") {
+            device = Some(name.to_string());
+        } else if let Some(time) = line.strip_prefix("ends ") {
+            ends = time.parse().ok();
+        }
+    }
+    match (secret, person, device, ends) {
+        (Some(secret), Some(person), Some(device), Some(ends)) => Ok(Some(Offer {
+            path: path.to_path_buf(),
+            secret,
+            person,
+            device,
+            ends,
+        })),
+        _ => Err(invalid(path, "this is no pairing offer")),
+    }
+}
+
+/// Removes the files of `offers` and flushes their directory.
+fn remove_all(offers: &[Offer]) -> Result<(), RegistryError> {
+    for offer in offers {
+        match fs::remove_file(&offer.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(io_error(&offer.path, source)),
+        }
+    }
+    if let Some(offer) = offers.first() {
+        sync_dir(offer.path.parent().expect("an offer lies in a directory"))?;
+    }
+    Ok(())
+}
+
+/// Makes `dir` with mode `0700` where it is missing, and flushes it into its
+/// parent either way: an earlier try may have made it and failed on the
+/// flush. Its parent must be there.
+fn make_dir(dir: &Path) -> Result<(), RegistryError> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(source) => return Err(io_error(dir, source)),
+    }
+    sync_dir(
+        dir.parent()
+            .expect("a directory of the registry has a parent"),
+    )
+}
+
+fn sync_dir(dir: &Path) -> Result<(), RegistryError> {
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|source| io_error(dir, source))
+}
+
+/// Writes `bytes` to `path` whole or not at all: beside it, flushed, renamed
+/// into place, its directory flushed. The file has mode `0600`.
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
+    let dir = path
+        .parent()
+        .expect("a file of the registry has a directory");
+    let name = path.file_name().expect("a file of the registry has a name");
+    let mut beside = std::ffi::OsString::from(".");
+    beside.push(name);
+    beside.push(".new");
+    let beside = dir.join(beside);
+    (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&beside)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&beside, path)
+    })()
+    .map_err(|source| io_error(path, source))?;
+    sync_dir(dir)
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(
+                f,
+                "the device registry cannot use {}: {source}. \
+                 The server needs to read and write its archive directory.",
+                path.display()
+            ),
+            Self::EmptyName { what } => write!(f, "the {what} needs a name."),
+            Self::NotClean {
+                what,
+                typed,
+                cleaned,
+            } => write!(
+                f,
+                "the {what} {typed:?} cannot be kept as typed; use \"{cleaned}\" instead."
+            ),
+            Self::TooLong { what, len } => write!(
+                f,
+                "the name of the {what} is {len} bytes long; use a name of at most {NAME_MAX} bytes."
+            ),
+            Self::NameTaken { person, device } => write!(
+                f,
+                "{person} already has a device named \"{device}\" (paired or revoked); \
+                 names are not given twice, so choose another name."
+            ),
+            Self::OfferOpen { person, device } => write!(
+                f,
+                "a pairing for {person}'s \"{device}\" is already open; \
+                 use its code, or wait until it ends."
+            ),
+            Self::UnknownDevice { person, device } => write!(
+                f,
+                "{person} has no device named \"{device}\"; the list of devices shows the names."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}

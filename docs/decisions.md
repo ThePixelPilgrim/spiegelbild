@@ -151,6 +151,25 @@ port, announces itself, opens the way through the router where it may,
 and says in plain words what it could not do and what the operator can do
 about it. The phone needs the app and one code.
 
+## ARCH_D13
+
+**The places of a content's entries are noted beside the stored content
+from the start.** Each stored content has, next to its hash-named file,
+a note of every entry made for it in the device trees (the place of its
+shared entry is noted already). A later use that needs all names of a
+content, such as removing a picture for good or saying who sent it, then
+reads the note and never a whole tree.
+
+Source: user, 2026-12-25: "Having a sidecar next to the hash file with
+the other file locations would be another 80 20 I guess." and, to the
+proposal to add it only with the first use that needs it: "Having it
+early makes that use case not require anfull scan once though."
+
+Reading of the session: the note is a helper under ARCH_P3. The trees
+stay the truth; a noted place counts only where the tree holds this
+content there, and lost notes are built from the trees again. No use
+reads the notes yet; the archive still only grows (ARCH_D2).
+
 ## ARCH_P1
 
 **Proposal: one QUIC connection with a binary framing of our own, both ends

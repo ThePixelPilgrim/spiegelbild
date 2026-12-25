@@ -139,6 +139,10 @@ component DeviceTree
   promises "an entry is a hard link to the stored content; the tree holds no bytes of its own"
   promises "a name that is taken by another content gets a second entry beside it; no entry is replaced"
     see ARCH_D3
+  promises "every entry made for a content is noted beside the stored content before the picture counts as archived, so that all entries of a content are found from its hash without reading a tree"
+    see ARCH_D13
+  promises "the note is a helper and not the truth: a noted place counts only where the tree holds this content there, and the notes are built from the trees again when they are lost"
+    see ARCH_D13, ARCH_P3
   unsaid   the path below the device (album, name), how a second entry is named, which characters of a name are kept
 
 component SharedTree

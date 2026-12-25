@@ -40,6 +40,9 @@ decision ARCH_D11 @origin("user") "pairing, finding the server and the transfer 
 decision ARCH_D12 @origin("user") "it works out of the box: installing and starting the server and joining a phone need no step that a default or the program itself could take"
   see "docs/decisions.md#ARCH_D12"
 
+decision ARCH_D13 @origin("user") "the places of a content's entries are noted beside the stored content from the start, so that a later use that needs them all reads no whole tree"
+  see "docs/decisions.md#ARCH_D13"
+
 decision ARCH_P1 @origin("proposal") @agreed("2026-12-24") "one QUIC connection with a binary framing of our own, both ends proven by keys fixed at pairing, ended by the server itself"
   see "docs/decisions.md#ARCH_P1"
 

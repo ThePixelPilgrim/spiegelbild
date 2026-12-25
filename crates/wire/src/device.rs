@@ -99,6 +99,29 @@ pub struct Transmit<'a> {
 /// [`read`] gives as a part of the slice handed in, so that no content byte
 /// is copied.
 ///
+/// **When pictures are offered.** An Offer is made when the driver takes
+/// the control bytes ([`take_bytes`]), not when a picture is handed in, so
+/// that the pictures handed in between two takes go out together; and only
+/// once the Welcome came and every control byte taken before is written.
+/// It takes the pictures that wait in the order handed in, as many as the
+/// limit of an Offer, the free places among the unsettled and the limit of
+/// a frame allow. Which takes make one is the rule of refills: let a full
+/// batch be the smaller of [`Limits::offer`] and [`Limits::unsettled`].
+/// - While at least a full batch waits, an Offer is made only once a full
+///   batch of places is free: Receipts that come one by one do not each
+///   make an Offer of one picture.
+/// - While fewer wait, they are offered once there are places for all of
+///   them and no Offer awaits its Want. Pictures that trickle in gather
+///   while an Offer is out, and the last pictures of a backlog wait at
+///   most until the server has answered every Offer. No picture waits for
+///   ever: every unsettled picture ends, and every Offer gets its Want.
+///
+/// **Which upload goes first.** Of the upload places, one goes to the
+/// oldest wanted picture (the lowest number), whatever its size; the others
+/// go to the wanted with the fewest bytes left to send. With one place
+/// only, the oldest goes first. Photos thus keep all places but one, and a
+/// large video waits at most behind the pictures offered before it.
+///
 /// **A driver MUST:**
 /// - take every output after every input: [`take_bytes`], and
 ///   [`next_action`] until it gives `None`; and write the [`Transmit`] that
@@ -194,8 +217,12 @@ pub struct DeviceSession {
     /// Pictures offered and not ended.
     pictures: BTreeMap<u64, Open>,
     /// Pictures wanted that wait for an upload place: the bytes left to
-    /// send and the number, smallest first.
+    /// send and the number, smallest first; and their numbers, oldest
+    /// first.
     wanted: BTreeSet<(u64, u64)>,
+    by_age: BTreeSet<u64>,
+    /// The picture that holds the place kept for the oldest wanted.
+    aged: Option<u64>,
     /// Upload streams the machine still writes on, and their pictures.
     streams: BTreeMap<u64, u64>,
     next_stream: u64,
@@ -257,6 +284,8 @@ impl DeviceSession {
             offers: VecDeque::new(),
             pictures: BTreeMap::new(),
             wanted: BTreeSet::new(),
+            by_age: BTreeSet::new(),
+            aged: None,
             streams: BTreeMap::new(),
             next_stream: 0,
             unsettled: 0,
@@ -286,7 +315,6 @@ impl DeviceSession {
         }
         if self.fits(&picture) {
             self.waiting.push_back(picture);
-            self.offer_waiting();
         } else {
             self.actions.push_back(Action::Ended {
                 handle: picture.handle,
@@ -309,15 +337,12 @@ impl DeviceSession {
             }
         }
         self.start_uploads();
-        self.offer_waiting();
         self.check();
     }
 
     /// All control bytes taken so far are written to the transport.
     pub fn control_written(&mut self) {
         self.unwritten = false;
-        self.offer_waiting();
-        self.check();
     }
 
     /// The header, or the bytes of the last [`Transmit`], of upload stream
@@ -419,7 +444,11 @@ impl DeviceSession {
     }
 
     /// The bytes to send on the control stream; empty when there are none.
+    /// The Offer of the pictures that wait is made here, so that pictures
+    /// handed in between two takes go out together.
     pub fn take_bytes(&mut self) -> Vec<u8> {
+        self.offer_waiting();
+        self.check();
         if !self.out.is_empty() {
             self.unwritten = true;
         }
@@ -524,25 +553,40 @@ impl DeviceSession {
                 Answer::Send { from } => {
                     open.phase = Phase::Waiting { from };
                     self.wanted.insert((open.size - from, number));
+                    self.by_age.insert(number);
                 }
                 Answer::Busy => self.end(number, Ending::OfferAgainLater),
             }
         }
     }
 
-    /// Opens uploads for the wanted pictures, smallest first, while fewer
-    /// than [`Limits::uploads`] are open.
+    /// Opens uploads for the wanted pictures while fewer than
+    /// [`Limits::uploads`] are open: one place goes to the oldest wanted,
+    /// whatever its size, the others to the smallest.
     fn start_uploads(&mut self) {
         while !self.closed && self.uploads < self.limits.uploads {
-            let Some((_, number)) = self.wanted.pop_first() else {
-                return;
+            let number = if self.aged.is_none() {
+                let Some(number) = self.by_age.pop_first() else {
+                    return;
+                };
+                self.aged = Some(number);
+                number
+            } else {
+                let Some((_, number)) = self.wanted.pop_first() else {
+                    return;
+                };
+                self.by_age.remove(&number);
+                number
             };
             let Some(open) = self.pictures.get_mut(&number) else {
+                self.aged = self.aged.filter(|&n| n != number);
                 continue;
             };
             let Phase::Waiting { from } = open.phase else {
+                self.aged = self.aged.filter(|&n| n != number);
                 continue;
             };
+            self.wanted.remove(&(open.size - from, number));
             let stream = self.next_stream;
             self.next_stream += 1;
             self.streams.insert(stream, number);
@@ -568,10 +612,23 @@ impl DeviceSession {
     }
 
     /// Offers the pictures that wait, as many as the limits allow, in one
-    /// Offer: only once the Welcome came and every control byte made before
-    /// is taken and written.
+    /// Offer: only once the Welcome came and every control byte taken
+    /// before is written, and then by the rule of refills of the type's doc.
     fn offer_waiting(&mut self) {
-        if self.closed || !self.welcomed || self.unwritten || !self.out.is_empty() {
+        if self.closed || !self.welcomed || self.unwritten || self.waiting.is_empty() {
+            return;
+        }
+        // A full batch waits for places for all of it; fewer than a batch go
+        // once they fit and no Offer awaits its Want.
+        let full = self.limits.offer.min(self.limits.unsettled);
+        let free = self.limits.unsettled.saturating_sub(self.unsettled);
+        let waiting = self.waiting.len();
+        let go = if waiting >= full {
+            free >= full
+        } else {
+            free >= waiting && self.offers.is_empty()
+        };
+        if !go {
             return;
         }
         let first = self.next_picture;
@@ -638,6 +695,7 @@ impl DeviceSession {
         match open.phase {
             Phase::Waiting { from } => {
                 self.wanted.remove(&(open.size - from, number));
+                self.by_age.remove(&number);
             }
             Phase::Uploading { stream, .. } => {
                 self.streams.remove(&stream);
@@ -646,6 +704,9 @@ impl DeviceSession {
             }
             Phase::Held => self.uploads -= 1,
             Phase::Offered | Phase::Stored => {}
+        }
+        if self.aged == Some(number) {
+            self.aged = None;
         }
         self.actions.push_back(Action::Ended {
             handle: open.handle,
@@ -682,6 +743,8 @@ impl DeviceSession {
         }
         self.offers.clear();
         self.wanted.clear();
+        self.by_age.clear();
+        self.aged = None;
         self.streams.clear();
         self.unsettled = 0;
         self.uploads = 0;
@@ -705,6 +768,14 @@ impl DeviceSession {
                 "uploads over the limit"
             );
             debug_assert!(self.waiting.len() <= self.bound, "waiting over the bound");
+            debug_assert_eq!(self.wanted.len(), self.by_age.len(), "wanted sets");
+            debug_assert!(
+                self.aged.is_none_or(|n| self
+                    .pictures
+                    .get(&n)
+                    .is_some_and(|p| matches!(p.phase, Phase::Uploading { .. } | Phase::Held))),
+                "the oldest's place"
+            );
         }
     }
 }

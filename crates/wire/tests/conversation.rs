@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use common::{Archive, Carriage, Event, Link, Logged, Photo, Stopped, converse, encode, replay};
 use spiegelbild_wire::{
-    Action, Answer, Command, Decoder, DeviceSession, Ending, Handle, Hash, Limits, Message, Offer,
-    Picture, Receipt, VERSION, Want, Welcome,
+    Action, Answer, Began, Command, Decoder, DeviceSession, Ending, Handle, Hash, Limits, Message,
+    Offer, Outcome, Picture, Receipt, VERSION, Want, Welcome,
 };
 
 fn hash_of(n: u64) -> Hash {
@@ -126,7 +126,7 @@ fn a_connection_cut_at_any_byte_loses_nothing_and_sends_no_received_byte_again()
     // One larger than several pieces.
     let photos = vec![photo(1, 5), photo(2, 12), photo(3, 150), photo(4, 0)];
     let mut cuts = 0;
-    for (seed, piece) in [(7, 16), (8, 5)] {
+    for (seed, piece) in [(7, 16), (8, 5), (9, 3), (10, 11), (11, 7)] {
         let carriage = Carriage::seeded(seed, piece);
         // The whole exchange, uncut.
         let whole = converse(limits(), expecting(&photos), &photos, carriage, &[], 1);
@@ -144,6 +144,14 @@ fn a_connection_cut_at_any_byte_loses_nothing_and_sends_no_received_byte_again()
                     assert_eq!(
                         talk.archive.stored(photo.picture.hash),
                         Some(&photo.content[..])
+                    );
+                    assert!(
+                        talk.archive.entries.iter().any(|(hash, album, name, _)| {
+                            *hash == photo.picture.hash
+                                && *album == photo.picture.album
+                                && *name == photo.picture.name
+                        }),
+                        "{handle:?} has no entry"
                     );
                 }
                 // What the archive held when the second connection began is
@@ -266,6 +274,14 @@ fn two_devices_offering_one_new_content_at_once_end_in_one_stored_content_and_tw
             .any(|l| matches!(l, Logged::Command(Command::Begin { .. }))),
         "B's server began the content"
     );
+    assert!(
+        b.server
+            .answers
+            .iter()
+            .any(|(_, o)| *o == Outcome::Began(Began::Busy)),
+        "B's begin was answered busy: {:?}",
+        b.server.answers
+    );
     // Now A and B side by side until both are quiet.
     let mut quiet = (false, false);
     while !(quiet.0 && quiet.1) {
@@ -360,13 +376,13 @@ fn mixed() -> (Vec<Photo>, Archive) {
 
 /// What a conversation leaves: the endings, and per photo what the archive
 /// stores and has received of it, and its entries.
-type Outcome = (
+type Leaves = (
     BTreeMap<Handle, Ending>,
     Vec<(Option<Vec<u8>>, Vec<u8>)>,
     Vec<(Hash, String, String, i64)>,
 );
 
-fn outcome_of(photos: &[Photo], carriage: Carriage) -> Outcome {
+fn outcome_of(photos: &[Photo], carriage: Carriage) -> Leaves {
     let (_, archive) = mixed();
     let talk = converse(limits(), archive, photos, carriage, &[], 1);
     let contents = photos
@@ -417,6 +433,63 @@ fn delivery_in_pieces_of_one_byte_and_in_any_order_ends_as_delivery_whole() {
         });
     }
     timed("pieces and orders", start);
+}
+
+#[test]
+fn a_large_video_offered_first_is_not_starved_by_photos_offered_after_it() {
+    let start = Instant::now();
+    // An offer larger than the uploads, so that photos keep being wanted
+    // while the video waits; a small bound, so that more photos are handed
+    // in meanwhile.
+    let limits = Limits {
+        offer: 4,
+        unsettled: 8,
+        uploads: 2,
+        ..limits()
+    };
+    let mut photos = vec![photo(0, 64 << 10)];
+    photos.extend((1..=40).map(|n| photo(n, 60 + n as usize)));
+    for seed in 0..3 {
+        let carriage = Carriage {
+            window: 4096,
+            read: 1024,
+            waiting: 4,
+            ..Carriage::seeded(seed, 512)
+        };
+        replay(format!("{carriage:?}"), || {
+            let talk = converse(limits, expecting(&photos), &photos, carriage, &[], 1);
+            let events = &talk.rounds[0].events;
+            let first_of_video = events
+                .iter()
+                .position(|e| {
+                    matches!(
+                        e,
+                        Event::Sent {
+                            handle: Handle(0),
+                            ..
+                        }
+                    )
+                })
+                .expect("the video sent");
+            let archived: Vec<usize> = events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e, Event::Ended { ending: Ending::Archived, handle } if handle.0 > 0))
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(archived.len(), 40);
+            assert!(
+                first_of_video < archived[39],
+                "the video began after the last photo's Receipt"
+            );
+            assert!(
+                first_of_video < archived[9],
+                "the video began after ten photos were archived"
+            );
+            assert_eq!(talk.rounds[0].endings[&Handle(0)], Ending::Archived);
+        });
+    }
+    timed("video not starved", start);
 }
 
 #[test]

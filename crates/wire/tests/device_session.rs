@@ -3,9 +3,10 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use common::{Counter, encode, messages};
+use spiegelbild_wire::Decoder;
 use spiegelbild_wire::{
     Action, Answer, DeviceSession, Ending, GivenUp, Handle, Hash, Hello, Limits, Message, Offer,
     Offered, Picture, ProtocolError, Reason, Receipt, Refusal, UploadHeader, VERSION, Want,
@@ -217,13 +218,91 @@ fn pictures_are_offered_in_batches_up_to_the_limits_of_an_offer_and_of_the_unset
             .map(|o| (o.first, o.pictures.len()))
             .collect()
     };
-    // Three per Offer, five unsettled at most.
-    assert_eq!(counts(&dev), vec![(0, 3), (3, 2)]);
-    // Two of the first three are settled (busy): two places come free.
+    // Three per Offer, five unsettled at most: two free places are not a
+    // full batch.
+    assert_eq!(counts(&dev), vec![(0, 3)]);
+    // Two of the first three are settled (busy): four places are free.
     dev.control(&want(0, vec![Answer::Busy, Answer::Busy, Answer::Stored]));
-    assert_eq!(counts(&dev), vec![(0, 3), (3, 2), (5, 2)]);
-    dev.control(&want(3, vec![Answer::Busy, Answer::Busy]));
-    assert_eq!(counts(&dev), vec![(0, 3), (3, 2), (5, 2), (7, 1)]);
+    assert_eq!(counts(&dev), vec![(0, 3), (3, 3)]);
+    // Two wait, fewer than a batch: they go once every Offer has its Want.
+    dev.control(&want(3, vec![Answer::Busy; 3]));
+    assert_eq!(counts(&dev), vec![(0, 3), (3, 3), (6, 2)]);
+}
+
+/// The counts of the Offers sent so far.
+fn counts(dev: &Dev) -> Vec<usize> {
+    dev.offers().iter().map(|o| o.pictures.len()).collect()
+}
+
+#[test]
+fn pictures_handed_in_one_at_a_time_go_out_in_offers_of_the_limits_size() {
+    let mut dev = Dev::welcomed(Limits {
+        offer: 3,
+        unsettled: 9,
+        ..limits()
+    });
+    for n in 0..8 {
+        dev.offer(picture(n, 10));
+    }
+    // The first goes at once, no Offer being out; the rest in full
+    // batches; the eighth waits while an Offer awaits its Want.
+    assert_eq!(counts(&dev), vec![1, 3, 3]);
+    // The last of them still goes, once every Offer has its Want.
+    dev.control(&want(0, vec![Answer::Busy]));
+    dev.control(&want(1, vec![Answer::Busy; 3]));
+    assert_eq!(counts(&dev), vec![1, 3, 3]);
+    dev.control(&want(4, vec![Answer::Busy; 3]));
+    assert_eq!(counts(&dev), vec![1, 3, 3, 1]);
+    assert_eq!(dev.offers()[3].first, 7);
+}
+
+#[test]
+fn with_a_backlog_receipts_one_by_one_lead_to_refills_of_full_size_and_the_last_still_go() {
+    let mut dev = Dev::with(
+        Limits {
+            offer: 3,
+            unsettled: 6,
+            ..limits()
+        },
+        16,
+        4,
+    );
+    for n in 0..14 {
+        dev.offer(picture(n, 10));
+    }
+    dev.control(&welcome());
+    assert_eq!(counts(&dev), vec![3, 3]);
+    dev.control(&want(0, vec![Answer::Stored; 3]));
+    dev.control(&want(3, vec![Answer::Stored; 3]));
+    let mut first = 6;
+    for number in 0..14 {
+        dev.control(&receipt(vec![number]));
+        // Every refill is of full size, but for the last, which goes once
+        // nothing is unsettled.
+        let offers = dev.offers();
+        let last = offers.last().unwrap();
+        if last.first == first {
+            let mut bytes = Vec::new();
+            bytes.extend(want(first, vec![Answer::Stored; last.pictures.len()]));
+            dev.control(&bytes);
+            first += last.pictures.len() as u64;
+        }
+    }
+    assert_eq!(counts(&dev), vec![3, 3, 3, 3, 2]);
+    let archived = dev
+        .actions
+        .iter()
+        .filter(|a| {
+            matches!(
+                a,
+                Action::Ended {
+                    ending: Ending::Archived,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(archived, 14);
 }
 
 #[test]
@@ -489,6 +568,51 @@ fn among_the_wanted_the_smaller_contents_go_first_and_an_upload_counts_until_its
     assert_eq!(opens(&actions), vec![Handle(102)]);
 }
 
+/// The pictures opened, in order, among `actions`.
+fn opened(actions: &[Action]) -> Vec<Handle> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Open { handle, .. } => Some(*handle),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn one_upload_place_goes_to_the_oldest_wanted_whatever_its_size_the_others_to_the_smallest() {
+    let sizes = [100, 30, 10, 20, 5];
+    let run = |uploads: usize| -> Vec<Handle> {
+        let mut dev = Dev::new(Limits {
+            offer: 5,
+            unsettled: 5,
+            uploads,
+            ..limits()
+        });
+        for (n, size) in sizes.iter().enumerate() {
+            dev.offer(picture(n as u64, *size));
+        }
+        dev.control(&welcome());
+        dev.control(&want(0, vec![Answer::Send { from: 0 }; 5]));
+        let mut order = opened(&dev.take_actions());
+        // The pictures end in the order they were opened.
+        let mut at = 0;
+        while at < order.len() {
+            dev.control(&refusal(order[at].0 - 100, Reason::Busy));
+            order.extend(opened(&dev.take_actions()));
+            at += 1;
+        }
+        order
+    };
+    let handles = |ns: &[u64]| -> Vec<Handle> { ns.iter().map(|n| Handle(100 + n)).collect() };
+    // Two places: the oldest (0, the largest) and the smallest (4). When 0
+    // ends, its place goes to the oldest left (1); when 4 ends, its place
+    // to the smallest (2); when 1 ends, to the oldest (3).
+    assert_eq!(run(2), handles(&[0, 4, 1, 2, 3]));
+    // One place: oldest first.
+    assert_eq!(run(1), handles(&[0, 1, 2, 3, 4]));
+}
+
 #[test]
 fn a_failed_read_resets_the_upload_gives_the_picture_up_and_frees_its_place_before_the_next_offer()
 {
@@ -542,14 +666,36 @@ fn a_stored_picture_waits_for_its_receipt_and_opens_nothing() {
 }
 
 #[test]
+fn a_receipt_and_then_a_want_that_says_send_for_the_same_picture_open_nothing() {
+    let mut dev = Dev::new(limits());
+    dev.offer(picture(0, 10));
+    dev.offer(picture(1, 10));
+    dev.control(&welcome());
+    dev.control(&receipt(vec![0]));
+    assert_eq!(
+        dev.take_actions(),
+        vec![ended(Handle(100), Ending::Archived)]
+    );
+    let send = Answer::Send { from: 0 };
+    dev.control(&want(0, vec![send, send]));
+    assert_eq!(
+        opened(&dev.take_actions()),
+        vec![Handle(101)],
+        "an upload for the picture receipted"
+    );
+    assert_eq!(dev.end(), None);
+}
+
+#[test]
 fn refusals_end_a_picture_as_their_reason_says() {
-    let mut dev = Dev::welcomed(Limits {
+    let mut dev = Dev::new(Limits {
         offer: 4,
         ..limits()
     });
     for n in 0..4 {
         dev.offer(picture(n, 10));
     }
+    dev.control(&welcome());
     let count = dev.offers().iter().map(|o| o.pictures.len()).sum::<usize>();
     assert_eq!(count, 4);
     let mut bytes = Vec::new();
@@ -581,13 +727,12 @@ fn refusals_end_a_picture_as_their_reason_says() {
 
 #[test]
 fn a_receipt_or_refusal_during_an_upload_resets_its_stream() {
-    let mut dev = Dev::welcomed(limits());
+    let mut dev = Dev::new(limits());
     dev.offer(picture(0, 10));
     dev.offer(picture(1, 10));
-    let first = dev.offers()[0].pictures.len();
-    assert_eq!(first, 1);
-    dev.control(&want(0, vec![Answer::Send { from: 0 }]));
-    dev.control(&want(1, vec![Answer::Send { from: 0 }]));
+    dev.control(&welcome());
+    let send = Answer::Send { from: 0 };
+    dev.control(&want(0, vec![send, send]));
     dev.take_actions();
     dev.control(&receipt(vec![0]));
     dev.control(&refusal(1, Reason::Busy));
@@ -607,14 +752,15 @@ fn a_receipt_or_refusal_during_an_upload_resets_its_stream() {
 
 #[test]
 fn a_stream_the_server_stopped_holds_its_place_until_the_server_says_how_the_picture_ended() {
-    let mut dev = Dev::welcomed(Limits {
+    let mut dev = Dev::new(Limits {
         uploads: 1,
         ..limits()
     });
     dev.offer(picture(0, 10));
     dev.offer(picture(1, 10));
-    dev.control(&want(0, vec![Answer::Send { from: 0 }]));
-    dev.control(&want(1, vec![Answer::Send { from: 0 }]));
+    dev.control(&welcome());
+    let send = Answer::Send { from: 0 };
+    dev.control(&want(0, vec![send, send]));
     dev.take_actions();
     dev.session.upload_stopped(0);
     dev.drain();
@@ -752,12 +898,142 @@ fn a_word_before_welcome_is_a_protocol_error() {
     assert_eq!(dev.end(), Some(ProtocolError::UnexpectedMessage));
 }
 
+/// What a hostile server's test knows of the device: what it offered (read
+/// from its bytes), what was wanted and receipted (as handed in), and its
+/// upload streams. It checks the machine's safety promises after every
+/// step.
+#[derive(Default)]
+struct Model {
+    seed: u64,
+    decoder: Option<Decoder>,
+    read: usize,
+    seen: usize,
+    /// Offers without a Want handed in, in order.
+    offers: VecDeque<(u64, usize)>,
+    pictures: BTreeMap<u64, (Handle, u64)>,
+    numbers: BTreeMap<Handle, u64>,
+    wants: BTreeMap<u64, Answer>,
+    receipted: BTreeSet<u64>,
+    /// Per stream: its picture, the next byte, its size, the read out.
+    streams: BTreeMap<u64, (u64, u64, u64, Option<usize>)>,
+    open: BTreeSet<Handle>,
+    uploads: usize,
+}
+
+impl Model {
+    fn want(&mut self, first: u64, answers: &[Answer]) {
+        if self.offers.front() == Some(&(first, answers.len())) {
+            self.offers.pop_front();
+        }
+        for (number, answer) in (first..).zip(answers) {
+            self.wants.entry(number).or_insert(*answer);
+        }
+    }
+
+    fn transmitted(&mut self, stream: u64, len: usize) {
+        let seed = self.seed;
+        let entry = self.streams.get_mut(&stream);
+        let Some((_, next, _, out)) = entry else {
+            panic!("seed {seed}: a transmit on stream {stream}, not opened");
+        };
+        let asked = out.take();
+        assert!(
+            asked.is_some_and(|asked| len <= asked),
+            "seed {seed}: a transmit of {len}, asked {asked:?}"
+        );
+        *next += len as u64;
+    }
+
+    fn check(&mut self, dev: &Dev) {
+        let seed = self.seed;
+        let decoder = self
+            .decoder
+            .get_or_insert_with(|| Decoder::new(Limits::default()));
+        let mut input = &dev.sent[self.read..];
+        while let Some(message) = decoder.next_message(&mut input).unwrap() {
+            if let Message::Offer(offer) = message {
+                self.offers.push_back((offer.first, offer.pictures.len()));
+                for (number, offered) in (offer.first..).zip(offer.pictures) {
+                    let n: u64 = offered.name[4..offered.name.len() - 4].parse().unwrap();
+                    self.pictures
+                        .insert(number, (Handle(100 + n), offered.size));
+                    self.numbers.insert(Handle(100 + n), number);
+                }
+            }
+        }
+        self.read = dev.sent.len();
+        for action in &dev.actions[self.seen..] {
+            match action {
+                Action::Open {
+                    stream,
+                    handle,
+                    header,
+                } => {
+                    let mut reader = spiegelbild_wire::UploadHeaderReader::new();
+                    let (head, _) = reader.feed(header).unwrap().unwrap();
+                    assert_eq!(
+                        self.wants.get(&head.picture),
+                        Some(&Answer::Send { from: head.from }),
+                        "seed {seed}: an upload of {} from {}",
+                        head.picture,
+                        head.from
+                    );
+                    let (owner, size) = self.pictures[&head.picture];
+                    assert_eq!(owner, *handle, "seed {seed}: the handle of an upload");
+                    self.streams
+                        .insert(*stream, (head.picture, head.from, size, None));
+                    self.open.insert(*handle);
+                    assert!(
+                        self.open.len() <= self.uploads,
+                        "seed {seed}: too many open"
+                    );
+                }
+                Action::Read {
+                    stream, from, len, ..
+                } => {
+                    let (_, next, size, out) = self
+                        .streams
+                        .get_mut(stream)
+                        .unwrap_or_else(|| panic!("seed {seed}: a read of a stream not open"));
+                    assert!(out.is_none(), "seed {seed}: a second read out");
+                    assert_eq!(*from, *next, "seed {seed}: a read not in sequence");
+                    assert!(
+                        *len >= 1 && *from + *len as u64 <= *size,
+                        "seed {seed}: a read of {len} from {from} of {size}"
+                    );
+                    *out = Some(*len);
+                }
+                Action::Finish { stream } => {
+                    let (_, next, size, out) = self.streams[stream];
+                    assert!(
+                        next == size && out.is_none(),
+                        "seed {seed}: a finish at {next} of {size}"
+                    );
+                }
+                Action::Ended { handle, ending } => {
+                    if *ending == Ending::Archived {
+                        let number = self.numbers.get(handle);
+                        assert!(
+                            number.is_some_and(|n| self.receipted.contains(n)),
+                            "seed {seed}: {handle:?} archived without a Receipt"
+                        );
+                    }
+                    self.open.remove(handle);
+                }
+                Action::Reset { .. } | Action::End(_) => {}
+            }
+        }
+        self.seen = dev.actions.len();
+    }
+}
+
 /// Garbage and well-formed nonsense of a server, in pieces of any size,
-/// mixed with every input a driver gives: the machine never panics, every
-/// picture ends at most once, no more than the limit of uploads is open,
-/// and after an end nothing more is sent.
+/// mixed with every input a driver gives, and words that fit what was
+/// offered: the machine never panics, and keeps its promises of safety
+/// (see `Model`); every picture ends exactly once, and after an end
+/// nothing more is sent.
 #[test]
-fn no_bytes_of_a_server_make_the_machine_panic() {
+fn no_bytes_of_a_server_make_the_machine_panic_or_break_a_promise() {
     let limits = Limits {
         frame_body: 200,
         string: 16,
@@ -765,15 +1041,37 @@ fn no_bytes_of_a_server_make_the_machine_panic() {
         unsettled: 4,
         uploads: 2,
     };
+    let mut opens = 0;
+    let mut archived = 0;
     for seed in 0..300u64 {
         let mut counter = Counter(seed);
         let mut dev = Dev::with(limits, 4, 3);
         dev.write_at_once = seed % 2 == 0;
+        let mut model = Model {
+            seed,
+            uploads: limits.uploads,
+            ..Model::default()
+        };
         let mut next = 0u64;
-        for _ in 0..80 {
-            let numbers = |c: &mut Counter| c.next() % 8;
-            match counter.next() % 9 {
-                0 => {
+        for _ in 0..3 {
+            dev.offer(picture(next, counter.next() % 9));
+            next += 1;
+        }
+        if seed % 5 != 0 {
+            dev.control(&welcome());
+        }
+        for _ in 0..200 {
+            // Words for numbers mostly once something is offered.
+            let step = counter.next() % 10;
+            if model.pictures.is_empty() && (2..=4).contains(&step) && counter.next() % 30 != 0 {
+                continue;
+            }
+            let numbers = |c: &mut Counter, model: &Model| match model.pictures.keys().last() {
+                Some(&last) if c.next() % 16 != 0 => c.next() % (last + 1),
+                _ => c.next() % 8,
+            };
+            match step {
+                0 | 8 => {
                     if dev.session.room() > 0 {
                         let size = counter.next() % 9;
                         dev.offer(picture(next, size));
@@ -783,29 +1081,48 @@ fn no_bytes_of_a_server_make_the_machine_panic() {
                 1 => {
                     let garbage: Vec<u8> =
                         (0..counter.next() % 12).map(|_| counter.byte()).collect();
-                    dev.control(&garbage);
+                    if counter.next() % 8 == 0 {
+                        dev.control(&garbage);
+                    }
                 }
-                2 => {
-                    let first = numbers(&mut counter);
-                    let answers = (0..counter.next() % 4)
-                        .map(|_| match counter.next() % 3 {
+                2 | 9 if !model.pictures.is_empty() || counter.next() % 30 == 0 => {
+                    // Mostly a Want that fits the oldest Offer without one.
+                    let (first, count) = match model.offers.front() {
+                        Some(&(first, count)) if counter.next() % 40 != 0 => (first, count),
+                        _ if counter.next() % 40 == 0 => {
+                            (counter.next() % 8, (counter.next() % 4) as usize)
+                        }
+                        _ => continue,
+                    };
+                    let answers: Vec<Answer> = (first..first + count as u64)
+                        .map(|number| match counter.next() % 3 {
                             0 => Answer::Stored,
-                            1 => Answer::Send {
-                                from: counter.next() % 10,
-                            },
+                            1 => {
+                                let size = model.pictures.get(&number).map_or(9, |p| p.1);
+                                let beyond = u64::from(counter.next() % 40 == 0);
+                                Answer::Send {
+                                    from: counter.next() % (size + 1) + beyond * (size + 1),
+                                }
+                            }
                             _ => Answer::Busy,
                         })
                         .collect();
-                    let bytes = if counter.next() % 3 == 0 {
+                    let bytes = if counter.next() % 40 == 0 {
                         welcome()
                     } else {
+                        model.want(first, &answers);
                         want(first, answers)
                     };
                     let cut = (counter.next() as usize) % (bytes.len() + 1);
                     dev.control(&bytes[..cut]);
+                    model.check(&dev);
                     dev.control(&bytes[cut..]);
                 }
-                3 => dev.control(&receipt(vec![numbers(&mut counter)])),
+                3 => {
+                    let number = numbers(&mut counter, &model);
+                    model.receipted.insert(number);
+                    dev.control(&receipt(vec![number]));
+                }
                 4 => {
                     let reason = [
                         Reason::Mismatch,
@@ -813,13 +1130,15 @@ fn no_bytes_of_a_server_make_the_machine_panic() {
                         Reason::Busy,
                         Reason::NotNow,
                     ][(counter.next() % 4) as usize];
-                    dev.control(&refusal(numbers(&mut counter), reason));
+                    dev.control(&refusal(numbers(&mut counter, &model), reason));
                 }
                 5 => dev.written(counter.next() % 4),
                 6 => {
                     let stream = counter.next() % 4;
                     let bytes: Vec<u8> = (0..counter.next() % 5).map(|_| 1).collect();
-                    let _ = dev.session.read(stream, &bytes);
+                    if let Some(transmit) = dev.session.read(stream, &bytes) {
+                        model.transmitted(stream, transmit.bytes.len());
+                    }
                     dev.drain();
                 }
                 7 => {
@@ -832,15 +1151,35 @@ fn no_bytes_of_a_server_make_the_machine_panic() {
                     dev.drain();
                 }
                 _ => {
-                    if counter.next() % 20 == 0 {
+                    if counter.next() % 40 == 0 {
                         dev.session.gone();
                         dev.drain();
                     }
                 }
             }
+            model.check(&dev);
         }
         dev.session.gone();
         dev.drain();
+        model.check(&dev);
+        opens += dev
+            .actions
+            .iter()
+            .filter(|a| matches!(a, Action::Open { .. }))
+            .count();
+        archived += dev
+            .actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    Action::Ended {
+                        ending: Ending::Archived,
+                        ..
+                    }
+                )
+            })
+            .count();
         // Every picture handed in ended exactly once.
         let mut ends: Vec<Handle> = dev
             .actions
@@ -855,20 +1194,6 @@ fn no_bytes_of_a_server_make_the_machine_panic() {
         ends.dedup();
         assert_eq!(ends.len(), count, "seed {seed}: a picture ended twice");
         assert_eq!(count as u64, next, "seed {seed}: a picture did not end");
-        // Never more uploads open than the limit.
-        let mut open: BTreeSet<Handle> = BTreeSet::new();
-        for action in &dev.actions {
-            match action {
-                Action::Open { handle, .. } => {
-                    open.insert(*handle);
-                    assert!(open.len() <= limits.uploads, "seed {seed}: too many open");
-                }
-                Action::Ended { handle, .. } => {
-                    open.remove(handle);
-                }
-                _ => {}
-            }
-        }
         // After an End nothing but endings.
         if let Some(at) = dev.actions.iter().position(|a| matches!(a, Action::End(_))) {
             assert!(
@@ -879,4 +1204,10 @@ fn no_bytes_of_a_server_make_the_machine_panic() {
             );
         }
     }
+    // The words that fit reach far enough to be worth something.
+    assert!(opens > 300, "{opens} uploads opened over all seeds");
+    assert!(
+        archived > 300,
+        "{archived} pictures archived over all seeds"
+    );
 }

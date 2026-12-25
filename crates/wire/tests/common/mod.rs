@@ -105,7 +105,9 @@ impl Archive {
 
     /// Another connection holds the content open for writing.
     pub fn lock_elsewhere(&mut self, hash: Hash) {
-        self.contents.entry(hash).or_default().writer = Some(Writer::Elsewhere);
+        let content = self.contents.entry(hash).or_default();
+        assert_eq!(content.writer, None, "a second writer of {hash:?}");
+        content.writer = Some(Writer::Elsewhere);
     }
 
     /// A picture under this album and name cannot be archived.
@@ -191,6 +193,7 @@ impl Archive {
         let content = self.contents.entry(hash).or_default();
         if let Some(outcome) = scripted {
             if let Outcome::Began(Began::Ready(_)) = outcome {
+                assert_eq!(content.writer, None, "a second writer of {hash:?}");
                 content.writer = Some(Writer::Picture(self.session, picture));
                 content.size = size;
                 self.writing.insert((self.session, picture), hash);
@@ -207,6 +210,7 @@ impl Archive {
         if content.received.len() as u64 > size {
             content.received.clear();
         }
+        assert_eq!(content.writer, None, "a second writer of {hash:?}");
         content.writer = Some(Writer::Picture(self.session, picture));
         content.size = size;
         self.writing.insert((self.session, picture), hash);
@@ -570,6 +574,9 @@ pub struct Server {
     pub session: ServerSession,
     pub archive: Archive,
     pub log: Vec<Logged>,
+    /// Every answer given to the machine, in order: the picture and the
+    /// outcome.
+    pub answers: Vec<(u64, Outcome)>,
     /// Every byte the machine sent on the control stream.
     pub sent: Vec<u8>,
     pub hold: BTreeSet<Kind>,
@@ -591,6 +598,7 @@ impl Server {
             session: ServerSession::new(limits),
             archive,
             log: Vec::new(),
+            answers: Vec::new(),
             sent: Vec::new(),
             hold: BTreeSet::new(),
             held: VecDeque::new(),
@@ -817,6 +825,7 @@ impl Server {
             } => (picture, self.archive.write(picture, &bytes), Some(stream)),
         };
         self.monitor.answered(picture, outcome);
+        self.answers.push((picture, outcome));
         self.session.answer(picture, outcome);
         follow
     }

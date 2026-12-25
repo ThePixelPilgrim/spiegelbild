@@ -29,12 +29,14 @@
 | Type | Message | Direction | Body |
 |---|---|---|---|
 | `0x01` | Hello | device → server | `version` (integer, 1) |
-| `0x02` | Welcome | server → device | `version` |
+| `0x02` | Welcome | server → device | `version`, then the server's limits as five integers: the largest frame body, the longest string, the pictures in one Offer, the pictures unsettled, the uploads side by side |
 | `0x10` | Offer | device → server | `first` (integer: number of the first picture), `count`, then per picture: hash, `size` (integer), `reported` (integer, zigzag of the signed seconds since 1970), `album` (string), `name` (string) |
 | `0x11` | Want | server → device | `first`, `count`, then per picture one byte: `0` stored, send nothing; `1` send, followed by `from` (integer: the first byte the server lacks); `2` busy, offer again later |
 | `0x12` | Receipt | server → device | `count`, then per picture its number |
 | `0x13` | Refusal | server → device | the picture's number, one byte reason |
 | `0x14` | GivenUp | device → server | the picture's number |
+
+**Limits.** The server's limits bind the connection; the device learns them from Welcome and keeps to the smaller of each of them and its own from then on (it sends nothing but Hello before). A limit of zero in a Welcome, or limits that cannot work together (fewer unsettled than one Offer plus the uploads), is a protocol error for the device. Without this a device built with larger limits than its server would be refused on every connection for good.
 
 **Numbers of pictures.** The device numbers the pictures it offers on a connection 0, 1, 2, … in the order offered. `first` of each Offer must be the next free number. The server answers every Offer with exactly one Want with the same `first` and `count`.
 

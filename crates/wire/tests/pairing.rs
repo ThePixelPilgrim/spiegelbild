@@ -83,7 +83,7 @@ fn a_code_with_one_or_several_addresses_of_both_kinds_round_trips() {
         let code = PairingCode::new(secret.clone(), key, addresses.clone()).unwrap();
         let text = code.to_string();
         let back = parse(&text).unwrap_or_else(|error| panic!("{text}: {error}"));
-        assert_eq!(back.secret(), &secret, "{text}");
+        assert_eq!(back, code, "{text}");
         assert_eq!(back.server_key(), &key, "{text}");
         assert_eq!(back.addresses(), &addresses[..], "{text}");
         assert_eq!(back.to_string(), text);
@@ -141,7 +141,7 @@ fn the_secret_shows_in_no_debug_output_of_the_code() {
     for shown in [
         format!("{code:?}"),
         format!("{code:#?}"),
-        format!("{:?}", code.secret()),
+        format!("{:?}", secret()),
     ] {
         assert!(!shown.contains("0, 1, 2, 3"), "{shown}");
         assert!(!shown.contains("000G4"), "{shown}");
@@ -215,6 +215,57 @@ fn o_is_read_as_zero_and_i_and_l_as_one() {
     assert_eq!(parse(&ones).unwrap().to_string(), SMALLEST);
 }
 
+#[test]
+fn the_dashes_and_invisible_characters_of_a_phone_do_not_matter() {
+    for dash in [
+        '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2212}',
+        '\u{200b}', '\u{200c}', '\u{200d}',
+    ] {
+        let typed = EXAMPLE.replace('-', &dash.to_string());
+        assert_eq!(parse(&typed).unwrap(), example(), "{dash:?}");
+        let between: String = EXAMPLE.chars().flat_map(|c| [c, dash]).collect();
+        assert_eq!(parse(&between).unwrap(), example(), "{dash:?}");
+    }
+}
+
+#[test]
+fn a_character_that_cannot_be_seen_is_named_by_its_number() {
+    for (c, shown) in [
+        ('\u{2060}', "U+2060"),
+        ('\u{7}', "U+0007"),
+        ('\u{feff}', "U+FEFF"),
+    ] {
+        let changed = format!("{}{c}{}", &EXAMPLE[..30], &EXAMPLE[31..]);
+        assert_eq!(parse(&changed), Err(CodeError::BadCharacter(c)));
+        let sentence = CodeError::BadCharacter(c).to_string();
+        assert!(sentence.contains(shown), "{sentence:?}");
+        assert!(!sentence.contains(c), "{sentence:?}");
+    }
+    for c in ['U', 'ä', '*'] {
+        let sentence = CodeError::BadCharacter(c).to_string();
+        assert!(sentence.contains(&format!("'{c}'")), "{sentence:?}");
+    }
+}
+
+#[test]
+fn an_input_longer_than_any_code_is_too_long_however_long() {
+    let eight: Vec<SocketAddr> = (0..8)
+        .map(|n| v6([0xfd00, 0, 0, 0, 0, 0, 0, n], 47474))
+        .collect();
+    let largest = PairingCode::new(secret(), key(), eight).unwrap();
+    let text = largest.to_string();
+    assert_eq!(parse(&text).unwrap(), largest);
+    assert!(parse(&format!("{text}0")).is_err());
+    assert_eq!(parse(&format!("{text}00")), Err(CodeError::TooLong));
+    let huge = format!("SB1{}", "0".repeat(10 << 20));
+    assert_eq!(parse(&huge), Err(CodeError::TooLong));
+    let huge = format!("{}{}", EXAMPLE, "Z".repeat(10 << 20));
+    assert_eq!(parse(&huge), Err(CodeError::TooLong));
+    // What is not kept does not count.
+    let spaced = format!("SB1{}{}", " ".repeat(10 << 20), &EXAMPLE[3..]);
+    assert_eq!(parse(&spaced).unwrap(), example());
+}
+
 // 3. What is refused, and why.
 
 /// Codes whose check is right but whose bytes are not a code, computed apart
@@ -234,26 +285,75 @@ QK0C9-J6CT3-ADHQ7-0WKME-SW7MZ-3Y0G4-18000-08004-38PCJ-B";
 
 const SYMBOLS: &str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
+/// Whether the `k`th symbol after the prefix holds a bit of a byte that
+/// says how long the code is: its count, or the kind of an address.
+fn tells_the_length(code: &str, k: usize) -> bool {
+    let bytes: Vec<usize> = if code == EXAMPLE {
+        vec![48, 49, 56]
+    } else {
+        vec![48, 49]
+    };
+    bytes
+        .iter()
+        .any(|&byte| 5 * k < 8 * byte + 8 && 8 * byte < 5 * k + 5)
+}
+
 #[test]
 fn one_character_changed_anywhere_is_refused_as_mistyped() {
     let mut tried = 0;
     for code in [EXAMPLE, SMALLEST] {
         let at: Vec<usize> = code
             .char_indices()
-            .skip(4)
             .filter(|&(_, c)| c != '-')
             .map(|(i, _)| i)
             .collect();
-        for i in at {
+        for (k, i) in at.into_iter().enumerate() {
             let was = code.as_bytes()[i] as char;
             for other in SYMBOLS.chars().filter(|&c| c != was) {
                 let changed = format!("{}{other}{}", &code[..i], &code[i + 1..]);
-                assert_eq!(parse(&changed), Err(CodeError::Mistyped), "{changed}");
+                let refused = parse(&changed);
+                if k >= 3 && tells_the_length(code, k - 3) {
+                    // A count or kind made larger says characters are missing.
+                    assert!(
+                        refused == Err(CodeError::Mistyped) || refused == Err(CodeError::TooShort),
+                        "{changed}: {refused:?}"
+                    );
+                } else {
+                    // S, B, the version and every other symbol: the rest is
+                    // a code of version 1 whose check holds.
+                    assert_eq!(refused, Err(CodeError::Mistyped), "{changed}");
+                }
                 tried += 1;
             }
         }
     }
     assert!(tried > 6000, "{tried}");
+}
+
+#[test]
+fn a_mistyped_version_of_a_real_code_is_mistyped_and_another_is_newer() {
+    let seven = format!("SB7{}", &EXAMPLE[3..]);
+    assert_eq!(parse(&seven), Err(CodeError::Mistyped));
+    assert_eq!(
+        parse(&format!("sb7{}", &SMALLEST[3..])),
+        Err(CodeError::Mistyped)
+    );
+    // The rest is no version 1 code: the version is believed.
+    let changed = EXAMPLE.replacen("000G4", "000G5", 1);
+    assert_eq!(
+        parse(&format!("SB7{}", &changed[3..])),
+        Err(CodeError::NewerVersion)
+    );
+    assert_eq!(parse("SB2-ABCDE-FGHJK"), Err(CodeError::NewerVersion));
+    // A mistyped S or B in front of a real code, too.
+    assert_eq!(
+        parse(&format!("5B1{}", &EXAMPLE[3..])),
+        Err(CodeError::Mistyped)
+    );
+    assert_eq!(
+        parse(&format!("S81{}", &EXAMPLE[3..])),
+        Err(CodeError::Mistyped)
+    );
 }
 
 #[test]
@@ -280,6 +380,21 @@ fn a_code_cut_short_is_refused() {
     assert_eq!(parse("SB1"), Err(CodeError::TooShort));
     assert_eq!(parse("SB"), Err(CodeError::TooShort));
     assert_eq!(parse(COUNT_SHORT), Err(CodeError::TooShort));
+    // The last group, the last character, half: characters are missing.
+    let (without_last_group, _) = EXAMPLE.rsplit_once('-').unwrap();
+    assert_eq!(parse(without_last_group), Err(CodeError::TooShort));
+    assert_eq!(
+        parse(&EXAMPLE[..EXAMPLE.len() - 1]),
+        Err(CodeError::TooShort)
+    );
+    let (without_last_group, _) = SMALLEST.rsplit_once('-').unwrap();
+    assert_eq!(parse(without_last_group), Err(CodeError::TooShort));
+    assert_eq!(
+        parse(&SMALLEST[..SMALLEST.len() - 1]),
+        Err(CodeError::TooShort)
+    );
+    let mid_address = &EXAMPLE[..EXAMPLE.len() - 40];
+    assert_eq!(parse(mid_address), Err(CodeError::TooShort));
     // However much is missing, the code is refused.
     for code in [EXAMPLE, SMALLEST] {
         for end in 0..code.len() {
@@ -299,7 +414,13 @@ fn a_code_too_long_is_refused() {
         parse(&format!("{EXAMPLE}-{}", &EXAMPLE[4..])),
         Err(CodeError::TooLong)
     );
-    assert_eq!(parse(LEFT_OVER), Err(CodeError::TooLong));
+    // Bytes left over inside a code whose check holds: a newer encoder's.
+    assert_eq!(parse(LEFT_OVER), Err(CodeError::UnknownTrailer));
+    assert!(
+        CodeError::UnknownTrailer
+            .to_string()
+            .contains("newer version")
+    );
     // One or more symbols more than the code has.
     for extra in ["0", "00", "Z", "ZZZZZZZZ"] {
         assert!(parse(&format!("{EXAMPLE}{extra}")).is_err(), "{extra}");
@@ -316,7 +437,13 @@ fn an_address_of_an_unknown_kind_is_from_a_newer_version() {
 #[test]
 fn a_code_with_no_address_or_too_many_is_refused() {
     assert_eq!(parse(NO_ADDRESS), Err(CodeError::NoAddress));
-    assert_eq!(parse(NINE), Err(CodeError::TooManyAddresses(9)));
+    // More than eight in a code whose check holds: a newer encoder's.
+    assert_eq!(parse(NINE), Err(CodeError::UnknownCount(9)));
+    assert!(
+        CodeError::UnknownCount(9)
+            .to_string()
+            .contains("newer version")
+    );
 }
 
 #[test]
@@ -324,7 +451,8 @@ fn a_text_that_is_no_code_or_one_of_another_version_is_refused() {
     for text in ["", "S", "hello", "XB1-000G4", "https://example.org"] {
         assert_eq!(parse(text), Err(CodeError::NotACode), "{text}");
     }
-    let newer = format!("SB2{}", &EXAMPLE[3..]);
+    // The rest is no code of version 1 (see the test of a mistyped version).
+    let newer = format!("SB2{}", &LEFT_OVER[3..LEFT_OVER.len() - 2]);
     assert_eq!(parse(&newer), Err(CodeError::NewerVersion));
     assert!(
         CodeError::NewerVersion
@@ -349,6 +477,8 @@ fn every_refusal_has_its_own_sentence_for_a_person() {
         CodeError::UnknownKind(5),
         CodeError::NoAddress,
         CodeError::TooManyAddresses(9),
+        CodeError::UnknownCount(9),
+        CodeError::UnknownTrailer,
     ];
     let sentences: Vec<String> = all.iter().map(ToString::to_string).collect();
     for (error, sentence) in all.iter().zip(&sentences) {
@@ -359,8 +489,8 @@ fn every_refusal_has_its_own_sentence_for_a_person() {
     let mut distinct = sentences.clone();
     distinct.sort();
     distinct.dedup();
-    // Both reasons of a newer version say the same.
-    assert_eq!(distinct.len(), sentences.len() - 1, "{sentences:#?}");
+    // The four reasons of a newer version say the same.
+    assert_eq!(distinct.len(), sentences.len() - 3, "{sentences:#?}");
 }
 
 // 4. The pairing messages.
@@ -1039,4 +1169,114 @@ fn no_input_makes_either_machine_panic() {
         }
     }
     assert!(inputs >= 2000, "only {inputs} inputs");
+}
+
+// 9. Bounds that do not hang on the caller's frame_body.
+
+#[test]
+fn the_server_reads_a_request_whatever_frame_body_its_limits_say() {
+    for frame_body in [0, 8, 15, 16, 17, 1 << 20, usize::MAX] {
+        let limits = Limits {
+            frame_body,
+            ..Limits::default()
+        };
+        let mut machine = ServerPairing::new(limits);
+        machine.received(&request());
+        assert_eq!(
+            machine.next_command(),
+            Some(PairingCommand::LookUp(secret())),
+            "{frame_body}"
+        );
+        let mut machine = ServerPairing::new(limits);
+        let mut long = vec![0x20, 17];
+        long.extend([0; 17]);
+        machine.received(&long);
+        assert_eq!(
+            machine.next_command(),
+            Some(PairingCommand::End(ProtocolError::FrameTooLarge {
+                len: 17,
+                limit: 16
+            })),
+            "{frame_body}"
+        );
+    }
+}
+
+/// The head of a Paired frame that claims a body of `len` bytes.
+fn paired_head(len: u64) -> Vec<u8> {
+    let mut head = vec![0x21];
+    if len < 64 {
+        head.push(len as u8);
+    } else {
+        head.extend_from_slice(&(len as u16 | 0x4000).to_be_bytes());
+    }
+    head
+}
+
+#[test]
+fn the_device_reads_no_frame_longer_than_the_largest_answer() {
+    // Two names of 4096 bytes, each after a two-byte length: 8196.
+    for (limits, cap) in [
+        (Limits::default(), 8196u64),
+        (
+            Limits {
+                string: 2,
+                frame_body: 1 << 20,
+                ..Limits::default()
+            },
+            6,
+        ),
+        (
+            Limits {
+                string: 4096,
+                frame_body: 8,
+                ..Limits::default()
+            },
+            8196,
+        ),
+    ] {
+        let mut device = DevicePairing::new(&example(), limits);
+        device.take_bytes();
+        device.received(&paired_head(cap + 1));
+        assert_eq!(
+            device.outcome(),
+            Some(&PairingOutcome::Failed(ProtocolError::FrameTooLarge {
+                len: cap + 1,
+                limit: cap as usize,
+            })),
+            "{limits:?}"
+        );
+        let mut device = DevicePairing::new(&example(), limits);
+        device.take_bytes();
+        device.received(&paired_head(cap));
+        assert_eq!(device.outcome(), None, "{limits:?}");
+    }
+    // The largest answer itself is read.
+    let name = "n".repeat(4096);
+    let mut device = DevicePairing::new(&example(), Limits::default());
+    device.take_bytes();
+    device.received(&encode_pairing(&PairingMessage::Paired {
+        person: name.clone(),
+        device: name.clone(),
+    }));
+    assert_eq!(
+        device.outcome(),
+        Some(&PairingOutcome::Paired {
+            person: name.clone(),
+            device: name,
+        })
+    );
+}
+
+#[test]
+fn a_decoder_in_the_middle_of_a_frame_shows_no_byte_of_it() {
+    for cut in [3, 9, 10, 17] {
+        let mut decoder = Decoder::pairing(Limits::default());
+        let bytes = request();
+        let mut input = &bytes[..cut];
+        assert_eq!(decoder.next_message(&mut input), Ok(None));
+        let shown = format!("{decoder:?}");
+        assert!(!shown.contains("0, 1, 2"), "{shown}");
+        assert!(!shown.contains("[32, 16"), "{shown}");
+    }
 }

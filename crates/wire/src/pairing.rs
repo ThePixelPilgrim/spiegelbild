@@ -156,6 +156,8 @@ pub enum CodeError {
     UnknownKind(u8),
     NoAddress,
     TooManyAddresses(usize),
+    UnknownCount(u8),
+    UnknownTrailer,
 }
 
 impl fmt::Display for CodeError {
@@ -166,11 +168,20 @@ impl fmt::Display for CodeError {
             CodeError::NotACode => f.write_str(
                 "this is not a Spiegelbild pairing code: a pairing code begins with SB1",
             ),
-            CodeError::NewerVersion | CodeError::UnknownKind(_) => f.write_str(NEWER),
-            CodeError::BadCharacter(c) => write!(
-                f,
-                "the code was mistyped: it has the character '{c}', which no pairing code has"
-            ),
+            CodeError::NewerVersion
+            | CodeError::UnknownKind(_)
+            | CodeError::UnknownCount(_)
+            | CodeError::UnknownTrailer => f.write_str(NEWER),
+            CodeError::BadCharacter(c) => {
+                f.write_str("the code was mistyped: it has the character ")?;
+                // One that cannot be seen is named by its number.
+                if c.is_ascii_graphic() || (!c.is_ascii() && c.is_alphanumeric()) {
+                    write!(f, "'{c}'")?;
+                } else {
+                    write!(f, "U+{:04X}", u32::from(*c))?;
+                }
+                f.write_str(", which no pairing code has")
+            }
             CodeError::Mistyped => f.write_str(
                 "the code was mistyped: check each character against the code \
                  the server shows and type it again",
@@ -220,10 +231,6 @@ impl PairingCode {
             server_key,
             addresses,
         })
-    }
-
-    pub fn secret(&self) -> &Secret {
-        &self.secret
     }
 
     pub fn server_key(&self) -> &[u8; 32] {
@@ -282,14 +289,16 @@ impl PairingCode {
         if clean && checked(bytes) {
             return PairingCode::read(&bytes[..bytes.len() - 4]);
         }
-        // A whole code with more after it: characters were added.
-        if let Some(len) = whole_len(bytes)
-            && len < bytes.len()
-            && checked(&bytes[..len])
-        {
-            return Err(CodeError::TooLong);
+        match claimed_len(bytes) {
+            // The bytes there say the code goes on: characters are missing.
+            Claim::Longer => Err(CodeError::TooShort),
+            Claim::Whole(len) if len > bytes.len() => Err(CodeError::TooShort),
+            // A whole code with more after it: characters were added.
+            Claim::Whole(len) if len < bytes.len() && checked(&bytes[..len]) => {
+                Err(CodeError::TooLong)
+            }
+            _ => Err(CodeError::Mistyped),
         }
-        Err(CodeError::Mistyped)
     }
 
     /// The code of the bytes before a check that holds.
@@ -303,7 +312,7 @@ impl PairingCode {
             return Err(CodeError::NoAddress);
         }
         if count > Self::MAX_ADDRESSES {
-            return Err(CodeError::TooManyAddresses(count));
+            return Err(CodeError::UnknownCount(count as u8));
         }
         let mut addresses = Vec::with_capacity(count);
         for _ in 0..count {
@@ -316,7 +325,7 @@ impl PairingCode {
             addresses.push(SocketAddr::new(ip, port));
         }
         if !rest.is_empty() {
-            return Err(CodeError::TooLong);
+            return Err(CodeError::UnknownTrailer);
         }
         PairingCode::new(secret, server_key, addresses)
     }
@@ -330,22 +339,34 @@ fn checked(bytes: &[u8]) -> bool {
     }
 }
 
-/// The length, check included, of the code the front of `bytes` is, as its
-/// count and kinds say; `None` if they are no code's.
-fn whole_len(bytes: &[u8]) -> Option<usize> {
-    let count = *bytes.get(SMALLEST_BODY - 1)?;
+/// How long the code is that the front of some bytes begins, as its count
+/// and kinds say.
+enum Claim {
+    /// This long, check included.
+    Whole(usize),
+    /// Longer than the bytes: they end before a kind it needs.
+    Longer,
+    /// The count or a kind is none a code has.
+    Unknown,
+}
+
+fn claimed_len(bytes: &[u8]) -> Claim {
+    let Some(&count) = bytes.get(SMALLEST_BODY - 1) else {
+        return Claim::Longer;
+    };
     if count == 0 || usize::from(count) > PairingCode::MAX_ADDRESSES {
-        return None;
+        return Claim::Unknown;
     }
     let mut len = SMALLEST_BODY;
     for _ in 0..count {
-        len += match *bytes.get(len)? {
-            4 => 1 + 4 + 2,
-            6 => 1 + 16 + 2,
-            _ => return None,
+        len += match bytes.get(len) {
+            Some(4) => 1 + 4 + 2,
+            Some(6) => 1 + 16 + 2,
+            Some(_) => return Claim::Unknown,
+            None => return Claim::Longer,
         };
     }
-    Some(len + 4)
+    Claim::Whole(len + 4)
 }
 
 /// The next `N` bytes of `rest`; the bytes of a code end before them.
@@ -363,6 +384,9 @@ const PREFIX: &str = "SB1";
 
 /// The most bytes of a code: secret, key, count, eight IPv6 addresses, check.
 const LARGEST: usize = 16 + 32 + 1 + PairingCode::MAX_ADDRESSES * (1 + 16 + 2) + 4;
+
+/// The most characters of a code's text, `-` and white space not counted.
+const LONGEST_TEXT: usize = PREFIX.len() + (LARGEST * 8).div_ceil(5);
 
 /// The symbols of Crockford's base32, by value.
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -439,33 +463,67 @@ impl FromStr for PairingCode {
     type Err = CodeError;
 
     fn from_str(text: &str) -> Result<Self, CodeError> {
-        // `-` and white space anywhere are not read.
-        let text: String = text
-            .chars()
-            .filter(|&c| c != '-' && !c.is_whitespace())
-            .collect();
-        let mut chars = text.chars();
+        // What is skipped is not kept, and no more is kept than the
+        // longest code has.
+        let mut kept = String::new();
+        let mut too_long = false;
+        for (count, c) in text.chars().filter(|&c| !skipped(c)).enumerate() {
+            if count == LONGEST_TEXT {
+                too_long = true;
+                break;
+            }
+            kept.push(c);
+        }
+        let mut chars = kept.chars();
         let (Some(s), Some(b)) = (chars.next(), chars.next()) else {
             return Err(CodeError::NotACode);
         };
-        if !s.eq_ignore_ascii_case(&'S') || !b.eq_ignore_ascii_case(&'B') {
-            return Err(CodeError::NotACode);
-        }
+        let ours = s.eq_ignore_ascii_case(&'S') && b.eq_ignore_ascii_case(&'B');
         let Some(version) = chars.next() else {
-            return Err(CodeError::TooShort);
+            return Err(if ours {
+                CodeError::TooShort
+            } else {
+                CodeError::NotACode
+            });
         };
+        let rest = chars.as_str();
+        if !ours {
+            // A mistyped S or B in front of a real code is a typo.
+            return Err(if is_whole_code(rest) {
+                CodeError::Mistyped
+            } else {
+                CodeError::NotACode
+            });
+        }
+        if too_long {
+            return Err(CodeError::TooLong);
+        }
         match symbol(version) {
             Some(1) => {}
+            // Another version in front of a real code of version 1 is a typo.
+            Some(_) if is_whole_code(rest) => return Err(CodeError::Mistyped),
             Some(_) => return Err(CodeError::NewerVersion),
             None => return Err(CodeError::BadCharacter(version)),
         }
-        // Whatever bits are set, a text this long is no code.
-        if chars.as_str().len() > LARGEST.div_ceil(5) * 8 {
-            return Err(CodeError::TooLong);
-        }
-        let (bytes, clean) = unbase32(chars.as_str())?;
+        let (bytes, clean) = unbase32(rest)?;
         PairingCode::from_bytes(&bytes, clean)
     }
+}
+
+/// Whether `c` is not read: `-`, the dashes and minus a phone's keyboard
+/// makes of it, white space, and the characters of zero width.
+fn skipped(c: char) -> bool {
+    c == '-'
+        || c.is_whitespace()
+        || matches!(c, '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{200b}'..='\u{200d}')
+}
+
+/// Whether `text` is the base32 of a version 1 code whose check holds.
+fn is_whole_code(text: &str) -> bool {
+    matches!(
+        unbase32(text),
+        Ok((bytes, true)) if (SMALLEST_BODY + 4..=LARGEST).contains(&bytes.len()) && checked(&bytes)
+    )
 }
 
 /// How a pairing ended, for the device.
@@ -512,9 +570,18 @@ pub struct DevicePairing {
 }
 
 impl DevicePairing {
-    /// The pairing with the offer of `code`; the server's message is read
-    /// within `limits` (its frame's body, its names).
+    /// The pairing with the offer of `code`. The server's names are read
+    /// within `limits.string`, and its frame's body within what the largest
+    /// answer needs, two such names and their lengths, whatever
+    /// `limits.frame_body` says: a server cannot make the device hold more.
     pub fn new(code: &PairingCode, limits: Limits) -> Self {
+        let name = limits.string.min(varint::MAX as usize);
+        let limits = Limits {
+            frame_body: name
+                .saturating_add(varint::shortest_len(name as u64))
+                .saturating_mul(2),
+            ..limits
+        };
         let mut request = Vec::with_capacity(2 + 16);
         // Sixteen bytes and a one-byte length: no integer to refuse.
         let _ = PairingMessage::PairRequest(code.secret.clone()).encode(&mut request);
@@ -660,12 +727,12 @@ pub struct ServerPairing {
 const REQUEST_BODY: usize = 16;
 
 impl ServerPairing {
-    /// A pairing machine whose device's frames are bound by
-    /// `limits.frame_body` and by the body of a PairRequest, whichever is
-    /// smaller.
+    /// A pairing machine. Whatever `limits.frame_body` says, it reads a
+    /// frame of the device of at most the 16 bytes of a PairRequest's body:
+    /// no more can be a request, and no less may be, or it could never pair.
     pub fn new(limits: Limits) -> Self {
         let limits = Limits {
-            frame_body: limits.frame_body.min(REQUEST_BODY),
+            frame_body: REQUEST_BODY,
             ..limits
         };
         ServerPairing {

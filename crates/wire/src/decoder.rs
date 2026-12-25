@@ -1,5 +1,6 @@
 //! Bytes in pieces of any size to messages, within limits.
 
+use std::fmt;
 use std::marker::PhantomData;
 
 use crate::limits::Limits;
@@ -43,7 +44,6 @@ const HEAD: usize = 9;
 /// Which messages it reads is chosen by who makes it: [`Decoder::new`] reads
 /// those of a sync connection, [`Decoder::pairing`] those of a pairing
 /// connection; each refuses the types of the other as unknown.
-#[derive(Debug)]
 pub struct Decoder<M: Messages = Message> {
     limits: Limits,
     /// The bytes of a head not yet complete.
@@ -55,6 +55,20 @@ pub struct Decoder<M: Messages = Message> {
     body: Vec<u8>,
     failed: Option<ProtocolError>,
     messages: PhantomData<fn() -> M>,
+}
+
+/// The bytes of a frame not yet whole are shown by their count only: on a
+/// pairing connection they may be part of a secret.
+impl<M: Messages> fmt::Debug for Decoder<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decoder")
+            .field("limits", &self.limits)
+            .field("head_len", &self.head_len)
+            .field("frame", &self.frame)
+            .field("body_len", &self.body.len())
+            .field("failed", &self.failed)
+            .finish()
+    }
 }
 
 impl Decoder<Message> {

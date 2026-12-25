@@ -509,7 +509,7 @@ fn enrol(args: &[OsString]) -> Result<(), Exit> {
         .iter()
         .map(|text| address(text, false).and_then(|at| reachable(text, at)))
         .collect::<Result<Vec<_>, _>>()?;
-    let layout = Layout::open(&root).map_err(failed)?;
+    let layout = Layout::open(directory(&root)?).map_err(failed)?;
     // The key `serve` makes at its first start, made here if this runs
     // first: of two processes that make it at once, both end with the one
     // written first.
@@ -594,13 +594,26 @@ fn revoke(args: &[OsString]) -> Result<(), Exit> {
     Ok(())
 }
 
-/// The archive at `root`, which must be there: a command that only reads
-/// or changes the registry makes no archive where a directory was
-/// mistyped.
+/// `root`, if it is a directory: only `serve` makes one, so that a
+/// mistyped path gets no archive and no key.
+fn directory(root: &Path) -> Result<&Path, Exit> {
+    if root.is_dir() {
+        return Ok(root);
+    }
+    Err(failed(format!(
+        "there is no directory {}; give the archive directory the server serves",
+        root.display()
+    )))
+}
+
+/// The archive at `root`, which must be one already: a command that only
+/// reads or changes the registry looks before it opens anything, so that
+/// it writes nothing into a directory that holds no archive.
 fn existing(root: &Path) -> Result<Layout, Exit> {
-    if !root.is_dir() {
+    if !directory(root)?.join(".spiegelbild").is_dir() {
         return Err(failed(format!(
-            "there is no directory {}; give the archive directory the server serves",
+            "the directory {} holds no archive (no .spiegelbild in it); give the directory \
+             the server serves",
             root.display()
         )));
     }

@@ -363,6 +363,63 @@ fn stops_on(mut server: Child, signal: &str) -> Vec<String> {
 
 // ---- the tests of the brief ----------------------------------------------
 
+/// Every path below `dir`, sorted.
+fn listing(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(next) = todo.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                todo.push(path.clone());
+            }
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn commands_make_no_archive_where_the_directory_was_mistyped() {
+    let dir = fresh_dir("mistyped");
+    let missing = dir.join("missing");
+    let args = [
+        "enrol",
+        path(&missing),
+        "anna",
+        "phone",
+        "--address",
+        "192.0.2.7",
+    ];
+    let sentence = one_sentence(&run(&args), &args);
+    assert!(sentence.contains("no directory"), "{sentence}");
+    assert!(!missing.exists(), "enrol made {missing:?}");
+
+    // A directory that holds no archive: left exactly as it was.
+    let other = dir.join("photos");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("holiday.jpg"), b"a picture").unwrap();
+    let before = listing(&other);
+    for args in [
+        vec!["devices", path(&other)],
+        vec!["revoke", path(&other), "anna", "phone"],
+    ] {
+        let sentence = one_sentence(&run(&args), &args);
+        assert!(sentence.contains("holds no archive"), "{sentence}");
+        assert!(sentence.contains("the server serves"), "{sentence}");
+        assert_eq!(listing(&other), before, "{args:?} changed the directory");
+    }
+    for args in [
+        vec!["devices", path(&missing)],
+        vec!["revoke", path(&missing), "anna", "phone"],
+    ] {
+        let sentence = one_sentence(&run(&args), &args);
+        assert!(sentence.contains("no directory"), "{sentence}");
+        assert!(!missing.exists(), "{args:?} made {missing:?}");
+    }
+}
+
 #[test]
 fn enrol_refuses_addresses_no_phone_can_reach_and_says_what_to_give() {
     let dir = fresh_dir("unreachable-addresses");
@@ -456,6 +513,8 @@ fn no_arguments_help_and_a_wrong_command_show_the_usage_text() {
 fn enrol_prints_the_code_and_then_devices_shows_no_device_and_the_same_name_is_refused() {
     let dir = fresh_dir("enrol");
     let root = dir.join("archive");
+    // An empty directory: enrol may run before the first serve.
+    fs::create_dir(&root).unwrap();
     let enrolled = run(&[
         "enrol",
         path(&root),
@@ -714,6 +773,7 @@ fn the_key_file_is_private_and_a_second_start_proves_the_same_key() {
     let phone = dir.join("phone");
     // The code is made before the server ever ran: enrol makes the key.
     let at = format!("127.0.0.1:{}", free_port());
+    fs::create_dir(&root).unwrap();
     let enrolled = run(&["enrol", path(&root), "anna", "phone", "--address", &at]);
     assert!(enrolled.status.success(), "{:?}", enrolled.err);
     let code = code_in(&enrolled.out);

@@ -1,5 +1,6 @@
 //! The talk between phone and server of Spiegelbild, as bytes: the
-//! messages, their encoding, and reading them from pieces of any size.
+//! messages, their encoding, reading them from pieces of any size, and the
+//! server's end of the talk as a machine.
 //!
 //! This crate does no input or output. It is given bytes and gives
 //! messages, or is given messages and appends their bytes to a `Vec<u8>`.
@@ -7,6 +8,7 @@
 mod decoder;
 mod limits;
 mod message;
+mod server;
 mod varint;
 
 pub use decoder::{Decoder, UploadHeaderReader};
@@ -15,3 +17,7 @@ pub use message::{
     Answer, EncodeError, Hash, Hello, Message, Offer, Offered, ProtocolError, Reason, Receipt,
     Refusal, UploadHeader, Want, Welcome,
 };
+pub use server::{Began, Command, Filed, Finished, Found, Outcome, ServerSession, Write, Wrote};
+
+/// The version of the protocol this crate speaks.
+pub const VERSION: u64 = 1;

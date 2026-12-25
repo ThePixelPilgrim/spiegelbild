@@ -76,7 +76,9 @@ component Reception
   owns     want  derives from own offer, authenticated_peer, stored_content, partial_upload
 
   promises "a content that is stored is never asked for, whichever device stored it"
+    at "crates/wire/src/server.rs#ServerSession"
   promises "a content that is partly received is asked for from the first byte the server lacks"
+    at "crates/wire/src/server.rs#ServerSession"
   promises "the answer to a batch costs one look-up per picture and reads no tree and no file contents"
     at "crates/archive/src/store.rs#ContentStore::look_up"
   promises "the answer tells a device whether bytes are needed and from where, and nothing of who sent a content, under which name, or what else is stored"
@@ -171,6 +173,7 @@ component Confirmation
   owns     receipt  derives from own device_entry, shared_entry, authenticated_peer
 
   promises "a receipt is given after the content is stored and the device's entry and the shared entry are on the disk for good, and not before"
+    at "crates/wire/src/server.rs#ServerSession"
   promises "a picture whose content was already stored gets its receipt without a byte of it being sent"
   promises "a receipt that was lost on the way is given again when the picture is offered again, and changes nothing in the archive"
   unsaid   how receipts are batched, the wire encoding

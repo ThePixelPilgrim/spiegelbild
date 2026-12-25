@@ -35,6 +35,25 @@ pub enum ProtocolError {
     /// An Offer or Want holds more pictures than [`Limits::offer`], or a
     /// Receipt more than [`Limits::unsettled`].
     TooManyPictures { count: u64, limit: usize },
+    /// A Hello with a version other than [`crate::VERSION`].
+    UnsupportedVersion(u64),
+    /// A message the receiver does not take in this state: anything before
+    /// Hello, a second Hello, a message only the other side sends.
+    UnexpectedMessage,
+    /// An Offer whose `first` is not the next free number.
+    WrongFirst { expected: u64, got: u64 },
+    /// An Offer that would put more pictures than [`Limits::unsettled`] in
+    /// play at once.
+    TooManyUnsettled { limit: usize },
+    /// One upload more than [`Limits::uploads`] side by side.
+    TooManyUploads { limit: usize },
+    /// An upload stream for a picture whose Want did not say send, or for
+    /// one that already has its upload.
+    UnexpectedUpload { picture: u64 },
+    /// An upload stream whose `from` is not the one the Want named.
+    WrongFrom { picture: u64, wanted: u64, got: u64 },
+    /// An upload stream with more bytes than the content has.
+    ContentTooLong { picture: u64 },
 }
 
 /// A message could not be encoded.

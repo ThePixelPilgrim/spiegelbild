@@ -70,8 +70,13 @@ struct Child {
 
 impl Child {
     fn start(args: &[&str]) -> Child {
+        Child::start_with(args, &[])
+    }
+
+    fn start_with(args: &[&str], env: &[(&str, &str)]) -> Child {
         let mut child = Command::new(PROGRAM)
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -197,7 +202,12 @@ struct Ran {
 
 /// Runs the program with `args` to its end, within `WAIT`.
 fn run(args: &[&str]) -> Ran {
-    let mut child = Child::start(args);
+    run_with(args, &[])
+}
+
+/// Runs the program with `args` and the environment `env` added.
+fn run_with(args: &[&str], env: &[(&str, &str)]) -> Ran {
+    let mut child = Child::start_with(args, env);
     let (status, lines, err) = child.ended_within(WAIT);
     let out = lines.iter().map(|line| format!("{line}\n")).collect();
     Ran { status, out, err }
@@ -378,6 +388,61 @@ fn listing(dir: &Path) -> Vec<PathBuf> {
     }
     found.sort();
     found
+}
+
+/// The user this test runs as, and its name in /etc/passwd if it has one.
+fn own_user() -> (u32, Option<String>) {
+    use std::os::unix::fs::MetadataExt;
+    let dir = fresh_dir("own-user");
+    let probe = dir.join("probe");
+    fs::write(&probe, b"").unwrap();
+    let uid = fs::metadata(&probe).unwrap().uid();
+    let name = fs::read_to_string("/etc/passwd").ok().and_then(|text| {
+        text.lines().find_map(|line| {
+            let fields: Vec<&str> = line.split(':').collect();
+            (fields.get(2) == Some(&uid.to_string().as_str())).then(|| fields[0].to_string())
+        })
+    });
+    (uid, name)
+}
+
+#[test]
+fn a_command_run_as_another_user_than_the_archive_s_is_refused_with_who_owns_it() {
+    let dir = fresh_dir("other-user");
+    let root = dir.join("archive");
+    Layout::open(&root).unwrap();
+    let (uid, name) = own_user();
+    // The program is told it runs as another user (a seam for tests).
+    let other = (uid + 1).to_string();
+    let env = [("SPIEGELBILD_TEST_UID", other.as_str())];
+    let before = listing(&root);
+    let root = path(&root);
+    for args in [
+        vec!["serve", root, "--listen", "127.0.0.1:0"],
+        vec!["enrol", root, "anna", "phone", "--address", "192.0.2.7"],
+        vec!["devices", root],
+        vec!["revoke", root, "anna", "phone"],
+    ] {
+        let ran = run_with(&args, &env);
+        let sentence = one_sentence(&ran, &args);
+        assert!(
+            sentence.starts_with(&format!("This archive belongs to another user (uid {uid})")),
+            "{sentence}"
+        );
+        let user = name.clone().unwrap_or_else(|| format!("#{uid}"));
+        assert!(
+            sentence.contains(&format!("sudo -u {user} spiegelbild {}", args[0])),
+            "{sentence}"
+        );
+    }
+    assert_eq!(listing(Path::new(root)), before, "a refused command wrote");
+    // As its own user, the same command goes on.
+    let own = uid.to_string();
+    let ran = run_with(
+        &["devices", root],
+        &[("SPIEGELBILD_TEST_UID", own.as_str())],
+    );
+    assert!(ran.status.success(), "{:?}", ran.err);
 }
 
 #[test]

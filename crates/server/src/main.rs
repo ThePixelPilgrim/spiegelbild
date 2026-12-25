@@ -34,9 +34,11 @@
 
 use std::ffi::OsString;
 use std::fmt::Display;
+use std::fs;
 use std::future::poll_fn;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -331,6 +333,7 @@ fn serve(args: &[OsString]) -> Result<(), Exit> {
             ))));
         }
     };
+    same_user(&root, "serve")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -509,7 +512,8 @@ fn enrol(args: &[OsString]) -> Result<(), Exit> {
         .iter()
         .map(|text| address(text, false).and_then(|at| reachable(text, at)))
         .collect::<Result<Vec<_>, _>>()?;
-    let layout = Layout::open(directory(&root)?).map_err(failed)?;
+    same_user(directory(&root)?, "enrol")?;
+    let layout = Layout::open(&root).map_err(failed)?;
     // The key `serve` makes at its first start, made here if this runs
     // first: of two processes that make it at once, both end with the one
     // written first.
@@ -539,7 +543,7 @@ fn enrol(args: &[OsString]) -> Result<(), Exit> {
 
 fn devices(args: &[OsString]) -> Result<(), Exit> {
     let parsed = parse("devices", DEVICES, args, &["<archive directory>"], &[])?;
-    let layout = existing(&PathBuf::from(&parsed.places[0]))?;
+    let layout = existing(&PathBuf::from(&parsed.places[0]), "devices")?;
     let (mut devices, bad) = spiegelbild_server::list_readable(&layout).map_err(failed)?;
     devices.sort_by(|a, b| (a.id.person(), a.id.device()).cmp(&(b.id.person(), b.id.device())));
     if devices.is_empty() && bad.is_empty() {
@@ -584,7 +588,7 @@ fn revoke(args: &[OsString]) -> Result<(), Exit> {
         &["<archive directory>", "<person>", "<device>"],
         &[],
     )?;
-    let layout = existing(&PathBuf::from(&parsed.places[0]))?;
+    let layout = existing(&PathBuf::from(&parsed.places[0]), "revoke")?;
     let person = parsed.name(1, "person")?;
     let device = parsed.name(2, "device")?;
     spiegelbild_server::revoke(&layout, &person, &device).map_err(failed)?;
@@ -609,7 +613,7 @@ fn directory(root: &Path) -> Result<&Path, Exit> {
 /// The archive at `root`, which must be one already: a command that only
 /// reads or changes the registry looks before it opens anything, so that
 /// it writes nothing into a directory that holds no archive.
-fn existing(root: &Path) -> Result<Layout, Exit> {
+fn existing(root: &Path, command: &str) -> Result<Layout, Exit> {
     if !directory(root)?.join(".spiegelbild").is_dir() {
         return Err(failed(format!(
             "the directory {} holds no archive (no .spiegelbild in it); give the directory \
@@ -617,7 +621,71 @@ fn existing(root: &Path) -> Result<Layout, Exit> {
             root.display()
         )));
     }
+    same_user(root, command)?;
     Layout::open(root).map_err(failed)
+}
+
+/// Refuses an archive at `root` whose hidden directory belongs to another
+/// user than the one this runs as: what one writes there, the other may
+/// not read (an offer the server cannot see, a tree `serve` cannot write).
+/// An archive not made yet, or a user that cannot be told, passes.
+fn same_user(root: &Path, command: &str) -> Result<(), Exit> {
+    let Ok(hidden) = fs::metadata(root.join(".spiegelbild")) else {
+        return Ok(());
+    };
+    let owner = hidden.uid();
+    match own_uid() {
+        Some(own) if own != owner => {
+            let user = user_name(owner).unwrap_or_else(|| format!("#{owner}"));
+            Err(failed(format!(
+                "This archive belongs to another user (uid {owner}), and this runs as uid \
+                 {own}; run spiegelbild as that user, for example with sudo -u {user} \
+                 spiegelbild {command}"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The user this program runs as: the effective uid of `/proc/self/status`
+/// (the owner of the files it makes), else the owner of a file made for a
+/// moment in the system's temporary directory. `SPIEGELBILD_TEST_UID`
+/// stands in for it, for the tests (not documented for operators: it only
+/// makes the check refuse or pass, and the files' own modes still decide
+/// what may be read and written).
+fn own_uid() -> Option<u32> {
+    if let Some(uid) = std::env::var("SPIEGELBILD_TEST_UID")
+        .ok()
+        .and_then(|uid| uid.parse().ok())
+    {
+        return Some(uid);
+    }
+    let from_proc = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|ids| ids.split_whitespace().nth(1))
+                .and_then(|uid| uid.parse().ok())
+        });
+    from_proc.or_else(|| {
+        let probe = std::env::temp_dir().join(format!(".spiegelbild-uid-{}", std::process::id()));
+        let made = fs::File::create(&probe).and_then(|file| file.metadata());
+        let _ = fs::remove_file(&probe);
+        made.ok().map(|meta| meta.uid())
+    })
+}
+
+/// The name of user `uid` in `/etc/passwd`, if it has one there.
+fn user_name(uid: u32) -> Option<String> {
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let id = fields.nth(1)?;
+        (id.parse() == Ok(uid)).then(|| name.to_string())
+    })
 }
 
 // ---- output ---------------------------------------------------------------

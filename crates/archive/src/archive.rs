@@ -2,13 +2,8 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use crate::names::{clean_component, clean_relative, with_hash_suffix};
+use crate::names::{NAME_MAX, clean_component, clean_relative};
 use crate::{ContentHash, DeviceId, Layout, capture_month, link_device_entry, link_shared_entry};
-
-/// The longest path component, in bytes, of the file systems Linux commonly
-/// runs on (ext4, XFS, Btrfs, ZFS, tmpfs). A file system with a lower limit
-/// turns a longer name into trouble of the disk instead of a refusal.
-const NAME_MAX: usize = 255;
 
 /// A picture as a device offers it.
 #[derive(Clone, Copy, Debug)]
@@ -89,10 +84,12 @@ pub fn archive_picture(
     })
 }
 
-/// Refuses a picture whose name, with the hash suffix a clash may give it, or
-/// one of whose album's parts is longer than a path component may be.
+/// Refuses a picture whose cleaned name, or one of whose album's parts, is
+/// longer than a path component may be (`NAME_MAX`; a file system with a
+/// lower limit turns a longer name into trouble of the disk instead of a
+/// refusal). A name with the hash suffix a clash may give it is cut to fit.
 fn fits(picture: &Picture<'_>) -> Result<(), ArchiveError> {
-    let name = with_hash_suffix(&clean_component(picture.name), &picture.hash);
+    let name = clean_component(picture.name);
     let album = clean_relative(picture.album);
     let too_long = std::iter::once(name.as_str())
         .chain(

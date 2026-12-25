@@ -294,14 +294,14 @@ fn a_name_longer_than_the_file_system_allows_cannot_be_archived_and_leaves_nothi
 }
 
 #[test]
-fn a_name_that_fits_only_without_the_hash_suffix_cannot_be_archived() {
-    let root = common::fresh_dir("archive-name-no-room-for-suffix");
+fn a_name_of_255_bytes_is_archived_under_itself() {
+    let root = common::fresh_dir("archive-name-255");
     let layout = Layout::open(&root).unwrap();
-    let hash = store(&layout, b"a picture whose name nearly fills a component");
-    // 250 bytes fit a component; with "~" and eight hex digits they do not.
-    let name = format!("{}.jpg", "b".repeat(246));
+    let hash = store(&layout, b"a picture whose name fills a component");
+    let name = format!("{}.jpg", "b".repeat(251));
+    assert_eq!(name.len(), 255);
 
-    let error = archive_picture(
+    let receipt = archive_picture(
         &layout,
         &DeviceId::new("christoph", "pixel-9"),
         &Picture {
@@ -311,11 +311,56 @@ fn a_name_that_fits_only_without_the_hash_suffix_cannot_be_archived() {
             reported_unix: DECEMBER_2026,
         },
     )
-    .unwrap_err();
+    .unwrap();
 
-    assert!(matches!(error, ArchiveError::UnusableName(_)), "{error:?}");
-    assert!(files_below(layout.shared()).is_empty());
-    assert!(files_below(layout.devices()).is_empty());
+    assert_eq!(
+        receipt.device_entry,
+        layout
+            .devices()
+            .join("christoph/pixel-9/Camera")
+            .join(&name)
+    );
+    assert_eq!(
+        receipt.shared_entry,
+        layout.shared().join("2026/12").join(&name)
+    );
+}
+
+#[test]
+fn a_name_of_255_bytes_holding_another_content_gets_a_cut_name_with_the_suffix() {
+    let root = common::fresh_dir("archive-name-255-clash");
+    let layout = Layout::open(&root).unwrap();
+    let pixel = DeviceId::new("christoph", "pixel-9");
+    let name = format!("{}.jpg", "b".repeat(251));
+    let picture = |hash| Picture {
+        hash,
+        album: "Camera",
+        name: &name,
+        reported_unix: DECEMBER_2026,
+    };
+    let first = store(&layout, b"the first content under the long name");
+    archive_picture(&layout, &pixel, &picture(first)).unwrap();
+
+    let second = store(&layout, b"the second content under the long name");
+    let receipt = archive_picture(&layout, &pixel, &picture(second)).unwrap();
+
+    let ending = format!("~{}.jpg", &second.to_hex()[..8]);
+    for entry in [&receipt.device_entry, &receipt.shared_entry] {
+        let file_name = entry.file_name().unwrap().to_str().unwrap();
+        assert!(file_name.len() <= 255, "{} bytes", file_name.len());
+        assert!(file_name.ends_with(&ending), "{file_name}");
+        assert!(file_name.starts_with("bbbb"), "{file_name}");
+    }
+    assert_eq!(
+        receipt.device_entry.parent().unwrap(),
+        layout.devices().join("christoph/pixel-9/Camera")
+    );
+    assert_eq!(
+        receipt.shared_entry.parent().unwrap(),
+        layout.shared().join("2026/12")
+    );
+    assert_eq!(files_below(layout.shared()).len(), 2);
+    assert_eq!(files_below(layout.devices()).len(), 2);
 }
 
 #[test]

@@ -86,7 +86,7 @@ crates/archive/src/archive.rs   gains the typed refusal
 2. the exact bytes of one small example of each message are pinned (so that the format cannot drift unseen);
 3. a stream of several messages fed to the decoder one byte at a time, and split at every single position into two pieces, gives the same messages as fed whole;
 4. an integer in a longer form than needed, a string that is not UTF-8, an unknown type, a body with bytes left over, a body that ends inside a field, a `count` larger than the body could hold: each is the fitting error, and nothing is allocated for the claimed `count` (a `count` of 2^40 in a 10-byte body must not try to reserve memory);
-5. a frame length over the limit is refused as soon as the length is complete; a string over its limit and an offer over its limit likewise;
+5. a frame length over the limit is refused as soon as the length is complete; a string over its limit and an offer over its limit are refused when the body is decoded, before anything is allocated for them;
 6. the upload header read from pieces of every split gives the number, `from`, and the content bytes that followed in the same piece;
 7. no panic: feed the decoder each prefix of a valid stream followed by a fixed set of garbage tails (for example 2000 inputs made by a simple counter-based generator written in the test, no crate), and it returns messages or an error.
 
@@ -176,7 +176,7 @@ Its outputs:
 
 **Behaviour:**
 - Sends Hello first; offers nothing before Welcome; a Welcome with another version ends the session.
-- Offers pictures in batches up to the limits (pictures per offer; pictures unsettled). Pictures handed in beyond what may be offered now wait in the machine only up to a bound given at construction; the machine says how many more it will take, so that the caller never has to queue without bound (component `Uploader`: "memory in use does not grow … with the number of pictures that wait").
+- Offers pictures in batches up to the limits (pictures per offer; pictures unsettled). An Offer is also cut so that its encoded body fits the limit of a frame: the limits of count and of string length together allow more than one frame holds, so the batch is ended by bytes as well as by count. A picture whose album or name is longer than the limit of a string is never offered: it ends at once as "cannot be archived under this name". Pictures handed in beyond what may be offered now wait in the machine only up to a bound given at construction; the machine says how many more it will take, so that the caller never has to queue without bound (component `Uploader`: "memory in use does not grow … with the number of pictures that wait").
 - For a Want that says send from k: opens an upload when one of the allowed side-by-side places is free, smaller contents first among those that wait (so that a large video does not hold up the photos behind it), and feeds it by asking for reads from byte k on. **It never sends a byte for a picture the server did not ask for, and never a byte before k** (rule `nothing_sent_twice`).
 - A Want, Receipt or Refusal for a number it did not offer, a Want whose `first`/`count` do not match its Offer, a `from` beyond the size: protocol error.
 - A failed read of a content resets that upload and ends the picture as "offer again later"; the session goes on.

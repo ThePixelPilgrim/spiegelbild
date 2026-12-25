@@ -363,6 +363,10 @@ impl ServerSession {
     /// tells them to the device, and the device keeps to the smaller of
     /// each of them and its own. A device refuses limits that are not
     /// [`workable`](Limits::workable).
+    ///
+    /// The limits are not checked here, so that tests can hold the machine
+    /// to its bounds under any limits; a production caller checks them
+    /// first (the server's driver refuses unworkable ones).
     pub fn new(limits: Limits) -> Self {
         ServerSession {
             limits,

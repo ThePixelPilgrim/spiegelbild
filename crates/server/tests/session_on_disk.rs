@@ -535,3 +535,25 @@ fn a_let_go_frees_the_content_while_the_session_lives() {
     );
     assert!(round.faults.is_empty(), "{:?}", round.faults);
 }
+
+#[test]
+fn a_session_is_refused_limits_that_cannot_work_together() {
+    let root = fresh_dir("unworkable");
+    let layout = Layout::open(&root).unwrap();
+    assert!(spiegelbild_server::Session::new(Limits::default(), &layout, phone()).is_ok());
+    for limits in [
+        Limits {
+            uploads: 0,
+            ..Limits::default()
+        },
+        Limits {
+            unsettled: 1,
+            ..Limits::default()
+        },
+    ] {
+        assert_eq!(
+            spiegelbild_server::Session::new(limits, &layout, phone()).err(),
+            Some(spiegelbild_server::UnworkableLimits(limits))
+        );
+    }
+}

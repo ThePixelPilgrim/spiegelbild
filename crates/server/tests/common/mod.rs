@@ -239,7 +239,7 @@ impl<'a> Link<'a> {
             layout,
             device_id: device_id.clone(),
             device: DeviceSession::new(limits, 64, carriage.read),
-            server: Session::new(limits, layout, device_id),
+            server: Session::new(limits, layout, device_id).expect("workable limits"),
             photos: photos
                 .iter()
                 .map(|p| (p.picture.handle, p.clone()))

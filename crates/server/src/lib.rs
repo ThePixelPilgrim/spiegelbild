@@ -4,4 +4,4 @@
 
 mod session;
 
-pub use session::{Fault, Order, Session, Step};
+pub use session::{Fault, Order, Session, Step, UnworkableLimits};

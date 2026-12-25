@@ -60,6 +60,19 @@ impl fmt::Display for Fault {
     }
 }
 
+/// Limits that cannot work together (see [`Limits::workable`]): a device
+/// would refuse the Welcome that tells them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnworkableLimits(pub Limits);
+
+impl fmt::Display for UnworkableLimits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "limits that cannot work together: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for UnworkableLimits {}
+
 /// The disk half of the server's driver for one connection: it owns the
 /// connection's [`ServerSession`], carries out each command on the archive
 /// when it takes it, and answers at once. It does no network input or
@@ -158,8 +171,16 @@ enum Input {
 
 impl<'a> Session<'a> {
     /// A session for a connection of `device`, over the archive `layout`.
-    pub fn new(limits: Limits, layout: &'a Layout, device: DeviceId) -> Self {
-        Session {
+    /// Refused for limits that are not [`workable`](Limits::workable).
+    pub fn new(
+        limits: Limits,
+        layout: &'a Layout,
+        device: DeviceId,
+    ) -> Result<Self, UnworkableLimits> {
+        if !limits.workable() {
+            return Err(UnworkableLimits(limits));
+        }
+        Ok(Session {
             machine: ServerSession::new(limits),
             layout,
             device,
@@ -170,7 +191,7 @@ impl<'a> Session<'a> {
             faults: Vec::new(),
             resumed: BTreeSet::new(),
             answered: false,
-        }
+        })
     }
 
     /// Bytes of the control stream. Advances `bytes` past what the machine

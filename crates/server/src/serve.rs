@@ -508,6 +508,15 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
             );
             return;
         }
+        Taken::Fault => {
+            // Closed before its grant, as a fault: its file cannot be read
+            // now, which says nothing about the device.
+            connection.close(
+                quinn::VarInt::from_u32(close::SERVER_FAULT),
+                b"the server cannot read this device's entry in its registry now; try again later",
+            );
+            return;
+        }
         Taken::Stale => {
             // Closed before its grant, as a fault: the device is paired as
             // far as the server last knew.

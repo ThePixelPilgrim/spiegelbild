@@ -265,6 +265,37 @@ fn a_device_revoked_while_connected_is_cut_off_within_three_seconds() {
 }
 
 #[test]
+fn a_device_whose_file_the_server_cannot_read_any_more_is_told_of_a_fault_and_not_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    run(async {
+        let mut test = Test::new("device-file-unreadable");
+        let phone = test.device("anna", "phone");
+        test.serve();
+        let mut connection = test.connect(&phone, Files::new(&[])).await;
+        let file = test
+            .layout
+            .registry()
+            .join("devices")
+            .join("anna")
+            .join("phone");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&file).is_ok() {
+            // This user reads a file of mode 000 (root): nothing to test.
+            eprintln!("skipped: a file of mode 000 can still be read by this user");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            close(connection).await;
+            test.stop().await;
+            return;
+        }
+        let (why, ended) = closed(&mut connection).await;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(why, Closed::ServerFault(_)), "{why:?}");
+        assert_eq!(ended, []);
+        test.stop().await;
+    });
+}
+
+#[test]
 fn a_picture_whose_source_fails_is_offered_again_later_and_the_connection_goes_on() {
     run(async {
         let mut test = Test::new("source-fails");

@@ -1065,6 +1065,58 @@ fn a_settlement_the_server_fails_keeps_the_pending_record() {
 }
 
 #[test]
+fn a_settlement_against_a_device_file_the_server_cannot_read_keeps_the_key_and_the_record() {
+    run(async {
+        let mut test = Test::new("pairing-settle-unreadable");
+        let dir = test.phone_dir("phone");
+        let key = Identity::load_or_make(&dir).unwrap().public();
+        let secret = [0x7B; 16];
+        let now = std::time::SystemTime::now();
+        spiegelbild_server::enrol(&test.layout, "anna", "phone", &secret, now).unwrap();
+        spiegelbild_server::pair(&test.layout, &secret, key.as_bytes(), now).unwrap();
+        // The server knows the device, and then cannot read its file.
+        test.serve();
+        let file = test
+            .layout
+            .registry()
+            .join("devices")
+            .join("anna")
+            .join("phone");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&file).is_ok() {
+            eprintln!("skipped: a file of mode 000 can still be read by this user");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            test.stop().await;
+            return;
+        }
+        loop {
+            match within("the unreadable note", test.notes.recv()).await {
+                Some(spiegelbild_server::Note::RegistryUnreadable(_)) => break,
+                Some(_) => {}
+                None => panic!("the notes ended"),
+            }
+        }
+        pending_by_hand(&dir, &test.server().key(), test.server().addr());
+        // Short: refused, the key would go and the code be tried at its
+        // address, where nothing answers.
+        let settings = Settings {
+            connect_within: Duration::from_millis(500),
+            ..Settings::default()
+        };
+        let paired = within("the pairing", pair(&any_code(), &dir, settings)).await;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let failed = paired.err().unwrap();
+        assert!(
+            matches!(failed, PairingFailed::Unsettled(Closed::ServerFault(_))),
+            "{failed:?}"
+        );
+        assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
+        assert_eq!(key_in(&dir), Some(key), "kept");
+        test.stop().await;
+    });
+}
+
+#[test]
 fn a_pairings_per_address_of_none_is_held_at_one() {
     run(async {
         let mut test = Test::new("pairing-per-address-zero");

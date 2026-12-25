@@ -11,10 +11,16 @@
 //!
 //! - **Before the first snapshot** every key is refused: a registry that was
 //!   never read admits nobody.
-//! - **A device file that cannot be read** or is no device's file leaves
-//!   that one file's device out of the snapshot (its key is refused); the
-//!   others are read as usual. Each such file is reported once, while it
-//!   stays bad.
+//! - **A device file that is no device's file** leaves that one file's
+//!   device out of the snapshot (its key is refused); the others are read
+//!   as usual. Each bad file is reported once, while it stays bad.
+//! - **A device file that cannot be read** (or its person's directory: an
+//!   error of input or output, a wrong owner, too many open files) says
+//!   nothing about the device. A device the last snapshot knew as paired
+//!   keeps its entry, marked as a fault: like a key in a stale snapshot it
+//!   passes the handshake and is closed with [`close::SERVER_FAULT`] before
+//!   its grant, and its open connection is closed so too, not refused. A
+//!   key never read, or read revoked, is refused as ever.
 //! - **A snapshot older than [`MOST_AGE`]** admits nobody, and a timer on
 //!   the runtime that does no input or output ([`Gate::sweep_stale`])
 //!   closes every open connection with [`close::SERVER_FAULT`]: so a directory
@@ -46,8 +52,9 @@
 //!   another one that was taken is not taken.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -81,6 +88,9 @@ struct Snapshot {
 enum Known {
     Paired(DeviceId),
     Revoked,
+    /// Paired as far as an earlier snapshot knew, and its file (or its
+    /// person's directory) cannot be read now.
+    Fault(DeviceId),
 }
 
 impl Snapshot {
@@ -118,24 +128,39 @@ impl Snapshot {
         self.pairing && self.fresh()
     }
 
-    fn device(&self, key: &PublicKey) -> Option<&DeviceId> {
-        match self.look(key) {
-            Look::Fresh(id) => Some(id),
-            _ => None,
-        }
-    }
-
     fn look(&self, key: &PublicKey) -> Look<'_> {
         match self.devices.get(key.as_bytes()) {
             Some(Known::Paired(id)) if self.fresh() => Look::Fresh(id),
             Some(Known::Paired(_)) => Look::Stale,
+            Some(Known::Fault(_)) => Look::Fault,
             _ => Look::No,
+        }
+    }
+
+    /// Keeps, as faults, the devices `last` knew as paired (or as faults)
+    /// whose file or person's directory is among `unreadable` and that
+    /// this snapshot does not know: a file the server cannot read says
+    /// nothing about the device.
+    fn keep_faults(&mut self, last: &Snapshot, devices: &Path, unreadable: &BTreeSet<PathBuf>) {
+        for (key, known) in &last.devices {
+            let (Known::Paired(id) | Known::Fault(id)) = known else {
+                continue;
+            };
+            let person = devices.join(id.person());
+            let file = person.join(id.device());
+            if (unreadable.contains(&file) || unreadable.contains(&person))
+                && !self.devices.contains_key(key)
+            {
+                self.devices.insert(*key, Known::Fault(id.clone()));
+            }
         }
     }
 }
 
 /// A read of the registry, not yet taken by the gate.
 pub(crate) struct Read {
+    /// The directory of the devices.
+    devices: PathBuf,
     listing: Result<(Vec<registry::Device>, Vec<RegistryError>), RegistryError>,
     /// Whether an offer is open, or why that cannot be read.
     pairing: Result<bool, RegistryError>,
@@ -148,6 +173,7 @@ impl Read {
     pub(crate) fn of(layout: &Layout, now: SystemTime) -> Read {
         let read_at = Instant::now();
         Read {
+            devices: layout.registry().join("devices"),
             listing: registry::list_readable(layout),
             pairing: registry::is_pairing_open(layout, now),
             read_at,
@@ -161,6 +187,8 @@ enum Look<'a> {
     Fresh(&'a DeviceId),
     /// Paired, in a snapshot too old to admit anyone.
     Stale,
+    /// Paired as far as the server last knew; its file cannot be read now.
+    Fault,
     /// Not paired, or revoked.
     No,
 }
@@ -173,6 +201,9 @@ pub(crate) enum Taken {
     In { device: DeviceId, ticket: Ticket },
     /// Paired in a snapshot too old: a fault of the server, not a refusal.
     Stale,
+    /// Paired as far as the last snapshot knew, and its file cannot be
+    /// read now: a fault of the server, not a refusal.
+    Fault,
     /// The server has as many sync connections as it takes.
     Busy,
     /// Not paired, or revoked.
@@ -244,6 +275,30 @@ fn path_of(error: &RegistryError) -> Option<PathBuf> {
     }
 }
 
+/// The path that could not be read, where `error` says the server could
+/// not read it (not that what it read is no device's file, nor that it is
+/// gone).
+fn unreadable_path(error: &RegistryError) -> Option<PathBuf> {
+    match error {
+        RegistryError::Io { path, source }
+            if !matches!(
+                source.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::NotFound
+            ) =>
+        {
+            Some(path.clone())
+        }
+        _ => None,
+    }
+}
+
+fn close_as_fault(connection: &quinn::Connection) {
+    connection.close(
+        quinn::VarInt::from_u32(close::SERVER_FAULT),
+        b"the server cannot read this device's entry in its registry now; try again later",
+    );
+}
+
 impl Gate {
     /// A gate that has read nothing yet: it refuses every key. It takes at
     /// most `most` sync connections.
@@ -296,8 +351,9 @@ impl Gate {
             Err(error) => (false, bad.into_iter().chain([error]).collect()),
         };
         // The map is built before the lock is taken.
-        let snapshot = Snapshot::of(devices, pairing, read.read_at);
+        let mut snapshot = Snapshot::of(devices, pairing, read.read_at);
         let bad_paths: BTreeSet<PathBuf> = bad.iter().filter_map(path_of).collect();
+        let unreadable: BTreeSet<PathBuf> = bad.iter().filter_map(unreadable_path).collect();
         let mut state = self.lock();
         // A read begun before the one taken last says less: a pairing
         // refreshes the snapshot beside the refresh thread, and what it
@@ -310,14 +366,19 @@ impl Gate {
             return Vec::new();
         }
         state.unreadable = false;
+        if let Some(last) = state.snapshot.as_ref() {
+            snapshot.keep_faults(last, &read.devices, &unreadable);
+        }
         let new: Vec<RegistryError> = bad
             .into_iter()
             .filter(|error| path_of(error).is_none_or(|path| !state.reported.contains(&path)))
             .collect();
         state.reported = bad_paths;
         for open in state.open.values() {
-            if snapshot.device(&open.key).is_none() {
-                refuse(&open.connection);
+            match snapshot.look(&open.key) {
+                Look::Fresh(_) => {}
+                Look::Fault => close_as_fault(&open.connection),
+                Look::Stale | Look::No => refuse(&open.connection),
             }
         }
         state.snapshot = Some(snapshot);
@@ -366,6 +427,7 @@ impl Gate {
         let device = match state.snapshot.as_ref().map(|s| s.look(key)) {
             Some(Look::Fresh(device)) => device.clone(),
             Some(Look::Stale) => return Taken::Stale,
+            Some(Look::Fault) => return Taken::Fault,
             Some(Look::No) | None => return Taken::Refused,
         };
         // A device that reconnects (a phone that changed networks) takes
@@ -428,7 +490,7 @@ impl Judge for Gate {
         // A paired key in a snapshot too old passes the handshake, to be
         // told of the server's fault before its grant, not refused.
         let sync = match state.snapshot.as_ref().map(|s| s.look(key)) {
-            Some(Look::Fresh(_) | Look::Stale) => Verdict::Accept,
+            Some(Look::Fresh(_) | Look::Stale | Look::Fault) => Verdict::Accept,
             Some(Look::No) | None => Verdict::Refuse,
         };
         // Any key may pair while an offer is open, in a snapshot fresh
@@ -671,12 +733,12 @@ mod tests {
     /// gate to hold; what they need is kept alive with them.
     struct Connections {
         server_side: Vec<quinn::Connection>,
-        _kept: (
+        kept: (
             quinn::Endpoint,
             quinn::Endpoint,
             Vec<spiegelbild_transport::Connected>,
         ),
-        _runtime: tokio::runtime::Runtime,
+        runtime: tokio::runtime::Runtime,
     }
 
     fn connections(n: usize) -> Connections {
@@ -725,8 +787,8 @@ mod tests {
         });
         Connections {
             server_side,
-            _kept: kept,
-            _runtime: runtime,
+            kept,
+            runtime,
         }
     }
 
@@ -735,6 +797,7 @@ mod tests {
             Taken::In { ticket, .. } => ticket,
             Taken::Busy => panic!("busy"),
             Taken::Stale => panic!("stale"),
+            Taken::Fault => panic!("fault"),
             Taken::Refused => panic!("refused"),
         }
     }
@@ -858,6 +921,124 @@ mod tests {
         assert_eq!(
             gate.judge(&PublicKey::from_bytes(KEY)).sync,
             Verdict::Accept
+        );
+    }
+
+    /// Makes `file` unreadable (mode 000); false where this user can still
+    /// read it (root), for the test to skip.
+    fn unreadable(file: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(file).is_ok() {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+            eprintln!("skipped: a file of mode 000 can still be read by this user");
+            return false;
+        }
+        true
+    }
+
+    /// The code the device's side of connection `n` was closed with.
+    fn close_code(connections: &Connections, n: usize) -> Option<u32> {
+        let device = connections.kept.2[n].connection.clone();
+        let closed = connections.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), device.closed())
+                .await
+                .expect("closed within 20 seconds")
+        });
+        match closed {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                u32::try_from(close.error_code.into_inner()).ok()
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_known_device_whose_file_cannot_be_read_any_more_is_a_fault_of_the_server() {
+        let root = fresh_dir("gate-file-unreadable");
+        let layout = Layout::open(&root).unwrap();
+        paired(&layout, "anna", "phone", KEY);
+        paired(&layout, "ben", "phone", OTHER);
+        let gate = Gate::new(64);
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
+        let connections = connections(1);
+        let open = &connections.server_side[0];
+        let key = PublicKey::from_bytes(KEY);
+        let _ticket = ticket(gate.take(&key, open));
+        let file = layout.registry().join("devices").join("anna").join("phone");
+        if !unreadable(&file) {
+            return;
+        }
+        assert_eq!(gate.refresh(&layout, SystemTime::now()).len(), 1);
+        // Through the handshake, so that it is not told "refused", and
+        // taken as a fault of the server.
+        assert_eq!(gate.judge(&key).sync, Verdict::Accept);
+        assert!(matches!(gate.take(&key, open), Taken::Fault));
+        // Its open connection is closed as a fault, not refused.
+        assert_eq!(close_code(&connections, 0), Some(close::SERVER_FAULT));
+        // The others are as they were.
+        assert_eq!(
+            gate.judge(&PublicKey::from_bytes(OTHER)).sync,
+            Verdict::Accept
+        );
+        // Readable again: paired as before.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
+        assert!(matches!(
+            gate.take(&key, &connections.server_side[0]),
+            Taken::In { .. }
+        ));
+    }
+
+    #[test]
+    fn a_person_s_directory_that_cannot_be_read_any_more_is_a_fault_for_its_devices() {
+        let root = fresh_dir("gate-person-unreadable");
+        let layout = Layout::open(&root).unwrap();
+        paired(&layout, "anna", "phone", KEY);
+        let gate = Gate::new(64);
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
+        let person = layout.registry().join("devices").join("anna");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&person, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&person).is_ok() {
+            fs::set_permissions(&person, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: a directory of mode 000 can still be read by this user");
+            return;
+        }
+        assert_eq!(gate.refresh(&layout, SystemTime::now()).len(), 1);
+        fs::set_permissions(&person, fs::Permissions::from_mode(0o700)).unwrap();
+        let key = PublicKey::from_bytes(KEY);
+        assert_eq!(gate.judge(&key).sync, Verdict::Accept);
+    }
+
+    #[test]
+    fn an_unreadable_file_of_a_key_never_read_or_revoked_is_refused_as_before() {
+        let root = fresh_dir("gate-unreadable-unknown");
+        let layout = Layout::open(&root).unwrap();
+        paired(&layout, "anna", "phone", KEY);
+        paired(&layout, "ben", "phone", OTHER);
+        registry::revoke(&layout, "ben", "phone").unwrap();
+        let gate = Gate::new(64);
+        // Anna's key was never read: her file is unreadable from the start.
+        let anna = layout.registry().join("devices").join("anna").join("phone");
+        if !unreadable(&anna) {
+            return;
+        }
+        assert_eq!(gate.refresh(&layout, SystemTime::now()).len(), 1);
+        assert_eq!(
+            gate.judge(&PublicKey::from_bytes(KEY)).sync,
+            Verdict::Refuse
+        );
+        // Ben's key was read revoked, and his file then went unreadable.
+        let ben = layout.registry().join("devices").join("ben").join("phone");
+        if !unreadable(&ben) {
+            return;
+        }
+        assert!(!gate.refresh(&layout, SystemTime::now()).is_empty());
+        assert_eq!(
+            gate.judge(&PublicKey::from_bytes(OTHER)).sync,
+            Verdict::Refuse
         );
     }
 

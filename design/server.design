@@ -70,7 +70,7 @@ component Gate
   promises "every offer and every byte the server takes belongs to a connection whose device has proven a paired, unrevoked key"
     at "crates/server/src/gate.rs#Gate"
   promises "a peer that proves no such key costs the server a bounded, small amount of work, writes nothing to the disk and learns nothing of the archive"
-    at "crates/server/src/gate.rs#Gate"
+    at "crates/server/src/gate.rs#Gate", "crates/transport/src/quic.rs#ServerEnd::admit"
   promises "a revocation ends the device's open connections; it does not wait for them to close"
     at "crates/server/src/gate.rs#Gate::refresh"
   unsaid   the limits on connections and attempts, the ports, how the public address is reached from outside

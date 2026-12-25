@@ -33,7 +33,10 @@ sdlint view design -o design-view.html --source .
 ## Running the server
 
 Build the program with `cargo build --release -p spiegelbild-server`; it
-is `target/release/spiegelbild`.
+is `target/release/spiegelbild`. Whoever packages it builds it so: a
+release build of all targets or of the tests (`cargo build --release
+--all-targets`, `cargo test --release`) leaves in `target/release` a
+binary with the switches of the tests in it.
 
 ```
 spiegelbild serve <archive directory> [--listen <address:port>]

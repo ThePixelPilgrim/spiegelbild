@@ -552,6 +552,34 @@ fn a_noted_place_outside_the_device_trees_or_below_a_file_is_not_found() {
 }
 
 #[test]
+fn a_noted_line_that_cannot_be_looked_up_is_not_found() {
+    let root = common::fresh_dir("device-note-unlookable");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+    link_device_entry(
+        &layout,
+        &DeviceId::new("christoph", "pixel-9"),
+        "Camera",
+        "IMG_1.jpg",
+        &hash,
+    )
+    .unwrap();
+    // Lines no call wrote: one with a NUL byte, one with a name too long, one
+    // through a symlink that points at itself.
+    std::os::unix::fs::symlink("loop", root.join("devices/christoph/loop")).unwrap();
+    let mut note = fs::read_to_string(layout.device_note_path(&hash)).unwrap();
+    note.push_str("christoph/pixel-9/Camera/IMG\0_1.jpg\n");
+    note.push_str(&format!("christoph/pixel-9/Camera/{}\n", "x".repeat(300)));
+    note.push_str("christoph/loop/IMG_1.jpg\n");
+    fs::write(layout.device_note_path(&hash), note).unwrap();
+
+    assert_eq!(
+        device_entries(&layout, &hash).unwrap(),
+        [PathBuf::from("christoph/pixel-9/Camera/IMG_1.jpg")]
+    );
+}
+
+#[test]
 fn a_call_waits_for_the_lock_on_the_stored_content() {
     let root = common::fresh_dir("device-note-lock");
     let layout = Layout::open(&root).unwrap();

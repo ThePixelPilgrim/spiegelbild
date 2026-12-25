@@ -82,9 +82,14 @@ pub fn link_device_entry(
     Ok(entry)
 }
 
+/// The error number of a symlink loop; `io::ErrorKind::FilesystemLoop` is not
+/// stable yet.
+const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
+
 /// The places, relative to `devices/`, that the note of a content names and
 /// that hold this content now. The trees are the truth: a noted place that
-/// is gone or holds another file is left out. No note: no places.
+/// is gone or holds another file, or a line that names no place, is left
+/// out. No note: no places.
 pub fn device_entries(layout: &Layout, hash: &ContentHash) -> io::Result<Vec<PathBuf>> {
     let Some(noted) = read_device_note(&layout.device_note_path(hash))? else {
         return Ok(Vec::new());
@@ -104,11 +109,16 @@ pub fn device_entries(layout: &Layout, hash: &ContentHash) -> io::Result<Vec<Pat
                 found.push(relative.to_path_buf());
             }
             Ok(_) => {}
+            // A place that is not there, or a line that names none: a NUL
+            // byte, a name too long, a symlink loop.
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) => {}
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::NotADirectory
+                        | io::ErrorKind::InvalidInput
+                        | io::ErrorKind::InvalidFilename
+                ) || error.raw_os_error() == Some(ELOOP) => {}
             Err(error) => return Err(error),
         }
     }

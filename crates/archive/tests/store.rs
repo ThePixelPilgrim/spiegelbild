@@ -352,6 +352,17 @@ fn a_stored_content_with_a_partial_upload_left_beside_it_is_stored() {
 }
 
 #[test]
+fn a_partial_upload_of_exactly_the_offered_size_counts_whole() {
+    let root = common::fresh_dir("store-look-up-whole-partial");
+    let layout = Layout::open(&root).unwrap();
+    let store = ContentStore::new(&layout);
+    let bytes = vec![5u8; 777];
+    let hash = leave_partial(&store, &bytes, 777);
+
+    assert_eq!(store.look_up(&hash, 777).unwrap(), Held::Received(777));
+}
+
+#[test]
 fn a_partial_upload_longer_than_the_offered_size_counts_as_nothing_received() {
     let root = common::fresh_dir("store-look-up-overlong");
     let layout = Layout::open(&root).unwrap();
@@ -429,7 +440,9 @@ fn senders_of_one_content_at_once_end_in_one_stored_content() {
         let hash = hash_of(&bytes);
         let start = std::sync::Barrier::new(SENDERS);
 
-        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        // Per sender: `true` when it was handed a `Receiving` and stored the
+        // content, `false` when it was told the content is already stored.
+        let results: Vec<Result<bool, String>> = std::thread::scope(|scope| {
             let senders: Vec<_> = (0..SENDERS)
                 .map(|_| {
                     scope.spawn(|| {
@@ -447,9 +460,10 @@ fn senders_of_one_content_at_once_end_in_one_stored_content() {
                                     }
                                     return receiving
                                         .finish()
+                                        .map(|()| true)
                                         .map_err(|e| format!("finish: {e:?}"));
                                 }
-                                Err(ReceiveError::AlreadyStored) => return Ok(()),
+                                Err(ReceiveError::AlreadyStored) => return Ok(false),
                                 Err(ReceiveError::Busy) => std::thread::yield_now(),
                                 Err(ReceiveError::Io(error)) => {
                                     return Err(format!("receive: {error}"));
@@ -465,6 +479,13 @@ fn senders_of_one_content_at_once_end_in_one_stored_content() {
         for result in &results {
             assert!(result.is_ok(), "round {round}: a sender got {result:?}");
         }
+        // The lock lets one holder at a time; the first stores the content,
+        // and every later one finds it stored after taking the lock.
+        let storers = results.iter().filter(|r| matches!(r, Ok(true))).count();
+        assert_eq!(
+            storers, 1,
+            "round {round}: {storers} senders were handed a Receiving and stored the content"
+        );
         let stored = layout.content_path(&hash);
         assert_eq!(fs::read(&stored).unwrap(), bytes, "round {round}");
         assert_eq!(

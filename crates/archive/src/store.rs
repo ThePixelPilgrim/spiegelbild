@@ -77,11 +77,16 @@ impl<'a> ContentStore<'a> {
     }
 
     /// What the archive holds of a content offered with `size` bytes, found
-    /// by two `stat` calls: no file is opened, no lock taken, no content and
+    /// by one `stat` of the stored path and, when nothing is stored there, one
+    /// of the partial upload: no file is opened, no lock taken, no content and
     /// no directory read, nothing changed. A stored content is stored, even
     /// with a partial upload left beside it; a partial upload longer than
     /// `size` counts as nothing received, as `receive` starts it again. An
     /// error in looking is an error, not "not stored".
+    ///
+    /// The answer is a snapshot: another sender may store the content or add
+    /// to its partial upload before `receive` is called. The offset `receive`
+    /// gives (or its "already stored" or "busy") is the truth.
     pub fn look_up(&self, hash: &ContentHash, size: u64) -> io::Result<Held> {
         if self.is_stored(hash)? {
             return Ok(Held::Stored);

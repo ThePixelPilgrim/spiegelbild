@@ -377,8 +377,10 @@ impl Gate {
         for open in state.open.values() {
             match snapshot.look(&open.key) {
                 Look::Fresh(_) => {}
-                Look::Fault => close_as_fault(&open.connection),
-                Look::Stale | Look::No => refuse(&open.connection),
+                // A read stale when it arrives says nothing against a
+                // paired key: the server is behind, which is its fault.
+                Look::Fault | Look::Stale => close_as_fault(&open.connection),
+                Look::No => refuse(&open.connection),
             }
         }
         state.snapshot = Some(snapshot);
@@ -974,6 +976,30 @@ mod tests {
             }
             _ => None,
         }
+    }
+
+    #[test]
+    fn a_read_that_is_stale_when_it_arrives_closes_a_paired_connection_as_a_fault() {
+        let root = fresh_dir("gate-stale-on-arrival");
+        let layout = Layout::open(&root).unwrap();
+        paired(&layout, "anna", "phone", KEY);
+        let gate = Gate::new(64);
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
+        let connections = connections(1);
+        let open = &connections.server_side[0];
+        let _ticket = ticket(gate.take(&PublicKey::from_bytes(KEY), open));
+        // A read that took longer than the most age: begun long ago, and
+        // still newer than the one taken (moved back further).
+        let old = Instant::now()
+            .checked_sub(MOST_AGE + Duration::from_millis(100))
+            .unwrap();
+        gate.lock().snapshot.as_mut().unwrap().read_at =
+            old.checked_sub(Duration::from_millis(1)).unwrap();
+        let mut read = Read::of(&layout, SystemTime::now());
+        read.read_at = old;
+        assert!(gate.take_read(read).is_empty());
+        // Nothing says the device is not paired: a fault, not refused.
+        assert_eq!(close_code(&connections, 0), Some(close::SERVER_FAULT));
     }
 
     #[test]

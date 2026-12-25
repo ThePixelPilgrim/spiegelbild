@@ -32,6 +32,9 @@ sdlint view design -o design-view.html --source .
 
 ## Running the server
 
+Build the program with `cargo build --release -p spiegelbild-server`; it
+is `target/release/spiegelbild`.
+
 ```
 spiegelbild serve <archive directory> [--listen <address:port>]
 spiegelbild enrol <archive directory> <person> <device> --address <address[:port]>
@@ -43,14 +46,17 @@ spiegelbild revoke <archive directory> <person> <device>
 first start: the phones' trees and the shared tree, and in the hidden
 directory `.spiegelbild` the server's key and the registry of the phones.
 It listens on UDP port 47474 of all addresses, IPv6 and IPv4; open that
-port in a firewall. Its first line is `listening on <address> (...); <n>
-devices paired`, the address its third word; then one line per event.
-SIGINT or SIGTERM stops it.
+port in a firewall (`--listen` with port 0 lets the system choose one).
+The line that begins with `listening on` says where it listens, the
+address its third word, and how many phones are paired; then one line per
+event. SIGINT or SIGTERM stops it.
 
 `enrol` prints a pairing code for one phone, valid for 10 minutes, which
 is typed into the phone's app. For now the server cannot find its own
 address: give `--address` the address the phone reaches it at, such as
-`--address 192.168.1.20`.
+`--address 192.168.1.20`, up to 8 times. `devices` lists the phones, one
+per line, tab-separated. Run every command as the user `serve` runs as;
+one run as another user is refused.
 
 ## License
 

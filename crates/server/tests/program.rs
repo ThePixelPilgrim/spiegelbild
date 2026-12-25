@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use spiegelbild_archive::{ContentHash, Layout};
 use spiegelbild_client::{
-    Closed, Ending, Event, Handle, Hash, Identity, Paired, Picture, Settings, Source,
-    connect_paired, pair,
+    Closed, Ending, Event, Handle, Hash, Identity, Paired, Picture, Record, Settings, Source,
+    connect, connect_paired, pair,
 };
 use spiegelbild_transport::KeyPair;
 use spiegelbild_wire::PairingCode;
@@ -266,15 +266,6 @@ fn path(dir: &Path) -> &str {
     dir.to_str().unwrap()
 }
 
-/// A port of the loopback that was free a moment ago.
-fn free_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// The pairing code `enrol` printed: its lines of groups put together.
 fn code_in(out: &str) -> String {
     let lines: Vec<&str> = out
@@ -345,15 +336,35 @@ fn picture(seed: u8, content: &[u8]) -> Picture {
 /// Syncs one picture from the paired phone in `phone` by its record, and
 /// sees it in the archive at `root` under anna's phone.
 async fn syncs(phone: &Path, root: &Path, seed: u8) {
+    syncs_to(phone, root, seed, None).await;
+}
+
+/// As [`syncs`], at `at` if given, with the server key of the phone's
+/// record pinned: the phone connects only to the server it paired with.
+async fn syncs_to(phone: &Path, root: &Path, seed: u8, at: Option<SocketAddr>) {
     let bytes = content(seed);
     let picture = picture(seed, &bytes);
     let name = picture.name.clone();
-    let mut connection = within(
-        "the connection",
-        connect_paired(phone, Arc::new(Pictures(vec![bytes])), Settings::default()),
-    )
-    .await
-    .expect("the paired phone connects");
+    let source = Arc::new(Pictures(vec![bytes]));
+    let connected = match at {
+        None => {
+            within(
+                "the connection",
+                connect_paired(phone, source, Settings::default()),
+            )
+            .await
+        }
+        Some(at) => {
+            let record = Record::load(phone).unwrap().expect("the phone's record");
+            let identity = Identity::load_or_make(phone).unwrap();
+            within(
+                "the connection",
+                connect(&identity, record.server(), at, source, Settings::default()),
+            )
+            .await
+        }
+    };
+    let mut connection = connected.expect("the paired phone connects");
     within("room", connection.offer(picture))
         .await
         .expect("the connection takes the picture");
@@ -927,6 +938,12 @@ fn serve_on_a_directory_it_cannot_write_says_so_in_one_sentence() {
     let root = dir.join("archive");
     fs::create_dir(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(root.join("probe"), b"").is_ok() {
+        // Still writable (the tests run as root): nothing to test.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: the directory is writable after chmod 0500");
+        return;
+    }
     let args = ["serve", path(&root), "--listen", "127.0.0.1:0"];
     let ran = run(&args);
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1034,14 +1051,27 @@ fn the_key_file_is_private_and_a_second_start_proves_the_same_key() {
     let root = dir.join("archive");
     let phone = dir.join("phone");
     fs::create_dir(&root).unwrap();
-    // The code is made before the server ever ran: enrol makes the key.
-    let at = format!("127.0.0.1:{}", free_port());
-    let enrolled = run(&["enrol", path(&root), "anna", "phone", "--address", &at]);
+    // The key is made before the server ever ran, by an enrol of another
+    // name at a placeholder address.
+    let placeholder = run(&[
+        "enrol",
+        path(&root),
+        "nobody",
+        "placeholder",
+        "--address",
+        "192.0.2.7",
+    ]);
+    assert!(placeholder.status.success(), "{:?}", placeholder.err);
+    let made = KeyPair::load(Layout::open(&root).unwrap().server_key())
+        .unwrap()
+        .public();
+    let (server, _, at) = serve(&root, "127.0.0.1:0");
+    let address = at.to_string();
+    let enrolled = run(&["enrol", path(&root), "anna", "phone", "--address", &address]);
     assert!(enrolled.status.success(), "{:?}", enrolled.err);
     let code = code_in(&enrolled.out);
-
-    let (server, _, listening) = serve(&root, &at);
-    assert_eq!(listening.to_string(), at);
+    let code_key = *PairingCode::from_str(&code).unwrap().server_key();
+    assert_eq!(&code_key, made.as_bytes(), "the key of the first enrol");
     let layout = Layout::open(&root).unwrap();
     let key = layout.server_key();
     let mode = fs::metadata(key).unwrap().permissions().mode() & 0o777;
@@ -1060,11 +1090,13 @@ fn the_key_file_is_private_and_a_second_start_proves_the_same_key() {
     });
     stops_on(server, "TERM");
 
-    let (server, line, _) = serve(&root, &at);
+    // The second start is on a port of its own (no port is held for it
+    // between the starts, so none is reused): the phone is pointed there,
+    // with the key its record pins, and connects only if the server proves
+    // the same key.
+    let (server, line, again) = serve(&root, "127.0.0.1:0");
     assert!(line.contains("1 device paired"), "{line}");
-    // The phone's record pins the key and the address: it connects only
-    // if the server proves the same key.
-    on_runtime(syncs(&phone, &root, 2));
+    on_runtime(syncs_to(&phone, &root, 2, Some(again)));
     stops_on(server, "TERM");
 }
 

@@ -137,9 +137,10 @@ pub struct Settings {
     /// the four places in all.
     pub pairings_per_address: usize,
     /// Whether the sink is told of each connection taken
-    /// ([`Note::Connected`]) and each pairing made ([`Note::Paired`]), as
-    /// an operator's log wants. Off by default: a caller that watches for
-    /// what went wrong and the ends of connections is not told more.
+    /// ([`Note::Connected`]) and each pairing made ([`Note::Paired`]). It
+    /// exists for the program `spiegelbild`, whose operator's log wants
+    /// them. Off by default: a caller that watches for what went wrong and
+    /// the ends of connections is not told more.
     pub tell_arrivals: bool,
     /// For tests of a registry no longer read: the registry is read for
     /// this long, then no more, as by a refresh thread that died. `None`

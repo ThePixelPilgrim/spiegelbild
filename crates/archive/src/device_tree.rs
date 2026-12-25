@@ -60,11 +60,14 @@ pub fn link_device_entry(
         .expect("an entry lies in the device trees")
         .to_str()
         .expect("an entry is named from UTF-8");
-    let noted = noted.unwrap_or_default();
+    let noted = noted.unwrap_or(DeviceNote {
+        lines: Vec::new(),
+        ended: true,
+    });
     let mut text = String::new();
-    if !noted.lines().any(|noted| noted == line) {
-        // A last line a crash cut short stays a line of its own.
-        if !noted.is_empty() && !noted.ends_with('\n') {
+    if !noted.lines.iter().any(|noted| noted == line) {
+        // A torn tail stays a line of its own, also when it equals this one.
+        if !noted.ended {
             text.push('\n');
         }
         text.push_str(line);
@@ -88,7 +91,7 @@ pub fn device_entries(layout: &Layout, hash: &ContentHash) -> io::Result<Vec<Pat
     };
     let content = fs::metadata(layout.content_path(hash))?;
     let mut found = Vec::new();
-    for relative in noted.lines().map(Path::new) {
+    for relative in noted.lines.iter().map(Path::new) {
         let plain = relative.components().next().is_some()
             && relative
                 .components()
@@ -112,9 +115,19 @@ pub fn device_entries(layout: &Layout, hash: &ContentHash) -> io::Result<Vec<Pat
     Ok(found)
 }
 
-/// The text of a note of device entries. No note is `None`; a note that
-/// cannot be read or is not UTF-8 is an error that names it.
-fn read_device_note(note: &Path) -> io::Result<Option<String>> {
+/// The lines of a note of device entries: the part up to its last line
+/// break. What follows it is a torn line, a line a crash cut short: it is
+/// neither read nor compared, and `ended` is false.
+struct DeviceNote {
+    lines: Vec<String>,
+    ended: bool,
+}
+
+/// The note of device entries. No note is `None`; a note that cannot be read,
+/// or with a whole line that is not UTF-8, is an error that names it. A whole
+/// line that is UTF-8 up to a character cut short is the torn line of an
+/// earlier crash, which a later call ended: it is left out.
+fn read_device_note(note: &Path) -> io::Result<Option<DeviceNote>> {
     let bytes = match fs::read(note) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -125,10 +138,25 @@ fn read_device_note(note: &Path) -> io::Result<Option<String>> {
             ));
         }
     };
-    String::from_utf8(bytes).map(Some).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("the note {} is not UTF-8", note.display()),
-        )
-    })
+    let whole = bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |last| last + 1);
+    let mut lines = Vec::new();
+    for line in bytes[..whole].split_inclusive(|&byte| byte == b'\n') {
+        match std::str::from_utf8(&line[..line.len() - 1]) {
+            Ok(line) => lines.push(line.to_string()),
+            Err(cut) if cut.error_len().is_none() => {}
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the note {} is not UTF-8", note.display()),
+                ));
+            }
+        }
+    }
+    Ok(Some(DeviceNote {
+        lines,
+        ended: whole == bytes.len(),
+    }))
 }

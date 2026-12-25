@@ -443,6 +443,63 @@ fn a_line_a_crash_cut_short_does_not_swallow_the_next_line() {
 }
 
 #[test]
+fn a_line_a_crash_cut_inside_a_character_is_a_torn_line_and_no_error() {
+    let root = common::fresh_dir("device-note-torn-char");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+    let note = layout.device_note_path(&hash);
+    // The cut fell between the two bytes of a character.
+    fs::write(&note, b"anna/\xC3").unwrap();
+
+    link_device_entry(
+        &layout,
+        &DeviceId::new("christoph", "pixel-9"),
+        "Camera",
+        "IMG_1.jpg",
+        &hash,
+    )
+    .unwrap();
+
+    let bytes = fs::read(&note).unwrap();
+    assert!(
+        bytes.ends_with(b"\nchristoph/pixel-9/Camera/IMG_1.jpg\n"),
+        "the note does not end in the whole wanted line: {bytes:?}"
+    );
+    assert_eq!(
+        device_entries(&layout, &hash).unwrap(),
+        [PathBuf::from("christoph/pixel-9/Camera/IMG_1.jpg")]
+    );
+}
+
+#[test]
+fn a_torn_line_equal_to_the_wanted_line_is_followed_by_the_whole_line() {
+    let root = common::fresh_dir("device-note-torn-same");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+    // The line break of the wanted line was lost in a crash.
+    fs::write(
+        layout.device_note_path(&hash),
+        b"christoph/pixel-9/Camera/IMG_1.jpg",
+    )
+    .unwrap();
+
+    link_device_entry(
+        &layout,
+        &DeviceId::new("christoph", "pixel-9"),
+        "Camera",
+        "IMG_1.jpg",
+        &hash,
+    )
+    .unwrap();
+
+    let lines = common::device_note_lines(&layout, &hash);
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("christoph/pixel-9/Camera/IMG_1.jpg")
+    );
+}
+
+#[test]
 fn a_noted_place_outside_the_device_trees_or_below_a_file_is_not_found() {
     let root = common::fresh_dir("device-note-outside");
     let layout = Layout::open(&root).unwrap();

@@ -1367,10 +1367,32 @@ fn a_stream_for_a_picture_already_received_is_stopped() {
             matches!(written, Ok(Err(quinn::WriteError::Stopped(_)))),
             "the server stops the stream: {written:?}"
         );
+        // One round trip on the control stream before the close, so that
+        // the burst written into the stopped stream is behind it: a close
+        // sent into a full receive buffer is lost, and the server, which
+        // has nothing to answer, would wait its idle time (30 s).
+        let more = bytes(1601, 1_000);
+        let offer = Message::Offer(Offer {
+            first: 1,
+            pictures: vec![Offered {
+                hash: Hash(*hash_of(&more).as_bytes()),
+                size: more.len() as u64,
+                reported: 0,
+                album: "Camera".into(),
+                name: "b.jpg".into(),
+            }],
+        });
+        link.send.write_all(&encoded(&offer)).await.unwrap();
+        let heard = Fake::messages(&mut link.recv, &mut decoder, 1).await;
+        assert!(matches!(&heard[..], [Message::Want(_)]), "{heard:?}");
         link.connection
             .close(quinn::VarInt::from_u32(close::DONE), b"");
+        // Above the idle time, as a backstop should a close still be lost.
+        let backstop = Duration::from_secs(40);
         loop {
-            let note = within("a note", test.notes.recv()).await;
+            let note = tokio::time::timeout(backstop, test.notes.recv())
+                .await
+                .expect("the server notes the end within 40 s");
             if matches!(note, Some(Note::Ended { .. })) {
                 break;
             }

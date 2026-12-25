@@ -844,10 +844,23 @@ fn an_offer_made_beside_an_open_one_gives_it_no_more_tries() {
 
 #[test]
 fn wrong_secrets_while_no_offer_is_open_do_not_count_against_the_next() {
-    let (_root, layout) = archive("registry-count-none-open");
+    let (root, layout) = archive("registry-count-none-open");
     enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
-    // An old code used late: the offer has ended.
-    wrong_tries(&layout, 5, T + 600);
+    // An old code used late: the offer has ended. The first try clears it
+    // away; from then on no try changes anything.
+    wrong_tries(&layout, 1, T + 600);
+    let registry = root.join(".spiegelbild/registry");
+    let snapshot = || {
+        (
+            fs::read(registry.join("wrong")).unwrap(),
+            files_in(&registry),
+            offers_of(&root),
+        )
+    };
+    let before = snapshot();
+    assert_eq!(before.0, b"0\n");
+    wrong_tries(&layout, 4, T + 600);
+    assert_eq!(snapshot(), before);
 
     enrol(&layout, "anna", "Pixel", &OTHER_SECRET, at(T + 700)).unwrap();
     wrong_tries(&layout, 4, T + 701);
@@ -921,4 +934,123 @@ fn a_long_unclean_name_is_told_its_length_first() {
         }) => {}
         other => panic!("{other:?}"),
     }
+}
+
+// --- after the second review --------------------------------------------
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Whether this user can create a file in `dir` (mode bits do not bind root).
+fn can_create_in(dir: &Path) -> bool {
+    let probe = dir.join(".probe");
+    let created = fs::write(&probe, b"").is_ok();
+    let _ = fs::remove_file(&probe);
+    created
+}
+
+#[test]
+fn a_count_at_the_limit_beside_an_open_offer_voids_it_also_for_the_right_secret() {
+    let (root, layout) = archive("registry-count-at-limit");
+    enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
+    // As a crash while voiding leaves it: the count at the limit, an offer left.
+    fs::write(root.join(".spiegelbild/registry/wrong"), b"5\n").unwrap();
+
+    assert_eq!(
+        pair(&layout, &SECRET, &KEY, at(T + 1)).unwrap(),
+        Pairing::NoSuchOffer
+    );
+    assert!(offers_of(&root).is_empty(), "{:?}", offers_of(&root));
+    assert_eq!(who_is(&layout, &KEY).unwrap(), None);
+    assert_eq!(read_count(&root), "0\n");
+}
+
+#[test]
+fn offers_that_cannot_be_removed_at_the_limit_pair_nothing_afterwards() {
+    let (root, layout) = archive("registry-void-unwritable");
+    enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
+    wrong_tries(&layout, 4, T + 1);
+    let offers = root.join(".spiegelbild/registry/offers");
+
+    set_mode(&offers, 0o500);
+    let creatable = can_create_in(&offers);
+    let fifth = pair(&layout, &OTHER_SECRET, &KEY, at(T + 2));
+    let right = pair(&layout, &SECRET, &KEY, at(T + 3));
+    set_mode(&offers, 0o700);
+    if creatable {
+        eprintln!("skipped: this user writes what mode 500 forbids");
+        return;
+    }
+
+    // The fifth wrong try could not remove the offer: the caller is told so.
+    match &fifth {
+        Err(error @ RegistryError::Io { path, .. }) => {
+            assert!(path.starts_with(&offers), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!matches!(right, Ok(Pairing::Paired(_))), "{right:?}");
+    assert_eq!(read_count(&root), "5\n");
+    // Once the offer can be removed, the right secret still pairs nothing.
+    assert_eq!(
+        pair(&layout, &SECRET, &KEY, at(T + 4)).unwrap(),
+        Pairing::NoSuchOffer
+    );
+    assert!(offers_of(&root).is_empty());
+    assert_eq!(who_is(&layout, &KEY).unwrap(), None);
+}
+
+#[test]
+fn a_count_that_cannot_be_set_back_after_a_pairing_still_answers_paired() {
+    let (root, layout) = paired_anna("registry-reset-unwritable");
+    enrol(&layout, "anna", "Tablet", &OTHER_SECRET, at(T + 2)).unwrap();
+    enrol(&layout, "bob", "Phone", &[9; 16], at(T + 2)).unwrap();
+    let registry = root.join(".spiegelbild/registry");
+
+    set_mode(&registry, 0o500);
+    let creatable = can_create_in(&registry);
+    let answer = pair(&layout, &OTHER_SECRET, &OTHER_KEY, at(T + 3));
+    set_mode(&registry, 0o700);
+    if creatable {
+        eprintln!("skipped: this user writes what mode 500 forbids");
+        return;
+    }
+
+    assert_eq!(
+        answer.unwrap(),
+        Pairing::Paired(DeviceId::new("anna", "Tablet"))
+    );
+    assert_eq!(
+        who_is(&layout, &OTHER_KEY).unwrap().unwrap().id,
+        DeviceId::new("anna", "Tablet")
+    );
+    assert!(offers_of(&root).is_empty(), "{:?}", offers_of(&root));
+}
+
+#[test]
+fn a_leftover_temporary_file_with_a_wide_mode_never_lends_it_to_a_device() {
+    let (root, layout) = paired_anna("registry-leftover-mode");
+    let leftover = root.join(".spiegelbild/registry/devices/anna/.new");
+    fs::write(&leftover, b"half a file").unwrap();
+    set_mode(&leftover, 0o644);
+
+    enrol(&layout, "anna", "Tablet", &OTHER_SECRET, at(T + 2)).unwrap();
+    pair(&layout, &OTHER_SECRET, &OTHER_KEY, at(T + 3)).unwrap();
+
+    assert_eq!(
+        mode(&root.join(".spiegelbild/registry/devices/anna/Tablet")),
+        0o600
+    );
+}
+
+#[test]
+fn a_count_deleted_while_an_offer_is_open_voids_it_at_the_next_wrong_try() {
+    let (root, layout) = archive("registry-count-deleted");
+    enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
+    fs::remove_file(root.join(".spiegelbild/registry/wrong")).unwrap();
+
+    wrong_tries(&layout, 1, T + 1);
+
+    assert!(offers_of(&root).is_empty(), "{:?}", offers_of(&root));
 }

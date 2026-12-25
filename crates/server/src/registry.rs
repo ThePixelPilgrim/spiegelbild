@@ -58,8 +58,8 @@ pub type Secret = [u8; 16];
 /// How long an offer is open.
 const OFFER_VALID: u64 = 10 * 60;
 
-/// After this many wrong secrets since the last pairing, every open offer
-/// is void.
+/// After this many wrong secrets against the offers open together, every
+/// open offer is void.
 const WRONG_SECRETS: u64 = 5;
 
 /// The longest name, in bytes, a file may have.
@@ -202,6 +202,13 @@ pub fn pair(
     let _lock = registry.lock()?;
 
     let offers = registry.clear_ended(now)?;
+    // A count at the limit or unreadable beside open offers is what a crash
+    // or a failed removal while voiding leaves: they are void, whatever the
+    // secret.
+    if !offers.is_empty() && registry.count().is_none_or(|count| count >= WRONG_SECRETS) {
+        registry.void(&offers)?;
+        return Ok(Pairing::NoSuchOffer);
+    }
     let Some(offer) = matching(&offers, &hash_of(secret)) else {
         return registry.no_such_offer(&offers);
     };
@@ -235,7 +242,16 @@ pub fn pair(
         Err(error) => return Err(error),
     }
     remove_all(std::slice::from_ref(offer))?;
-    registry.set_count(0)?;
+    // The device is on the disk for good: it is paired whatever follows. A
+    // count that cannot be set back voids the other offers instead.
+    if registry.set_count(0).is_err() {
+        let used = offer.path.clone();
+        let others: Vec<Offer> = offers
+            .into_iter()
+            .filter(|other| other.path != used)
+            .collect();
+        let _ = remove_all(&others);
+    }
     Ok(Pairing::Paired(id))
 }
 
@@ -363,26 +379,40 @@ impl Registry {
 
     /// Counts a try that paired nothing as a wrong secret against the
     /// offers `open`; none open, it counts nothing. At the fifth, or where the
-    /// count cannot be read, the open offers are removed and flushed and then
-    /// the count is set to 0. Where the count cannot be written, the open
-    /// offers are removed before the error is returned.
+    /// count cannot be read, the offers are void. Where the count cannot be
+    /// written, the open offers are removed before the error is returned.
     fn no_such_offer(&self, open: &[Offer]) -> Result<Pairing, RegistryError> {
         if open.is_empty() {
             return Ok(Pairing::NoSuchOffer);
         }
-        let path = self.root.join("wrong");
-        let count = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| text.strip_suffix('\n')?.parse::<u64>().ok())
+        let count = self
+            .count()
             .map_or(WRONG_SECRETS, |count| count.saturating_add(1));
         if count >= WRONG_SECRETS {
-            remove_all(open)?;
-            self.set_count(0)?;
+            self.void(open)?;
         } else if let Err(error) = self.set_count(count) {
             remove_all(open)?;
             return Err(error);
         }
         Ok(Pairing::NoSuchOffer)
+    }
+
+    /// The count of wrong secrets; none where it cannot be read.
+    fn count(&self) -> Option<u64> {
+        fs::read_to_string(self.root.join("wrong"))
+            .ok()
+            .and_then(|text| text.strip_suffix('\n')?.parse::<u64>().ok())
+    }
+
+    /// Voids the offers `open`: the count is written at the limit, then the
+    /// offers are removed and flushed, then the count is set to 0. A crash or
+    /// a failure between leaves the count at the limit, and the offers left
+    /// are void at the next try.
+    fn void(&self, open: &[Offer]) -> Result<(), RegistryError> {
+        let at_limit = self.set_count(WRONG_SECRETS);
+        remove_all(open)?;
+        at_limit?;
+        self.set_count(0)
     }
 
     fn set_count(&self, count: u64) -> Result<(), RegistryError> {
@@ -599,12 +629,17 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), RegistryError> {
         .expect("a file of the registry has a directory");
     // One name for every file of the directory, whatever the target's
     // length: every write holds the registry's lock, and reads skip it.
+    // A leftover is removed, not opened: its mode would be kept.
     let beside = dir.join(".new");
     (|| {
+        match fs::remove_file(&beside) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&beside)?;
         file.write_all(bytes)?;

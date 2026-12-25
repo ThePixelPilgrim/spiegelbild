@@ -10,7 +10,7 @@ use crate::message::{EncodeError, ProtocolError};
 pub(crate) const MAX: u64 = (1 << 62) - 1;
 
 /// The bytes of the shortest form of `value`.
-fn shortest_len(value: u64) -> usize {
+pub(crate) fn shortest_len(value: u64) -> usize {
     match value {
         0..=63 => 1,
         64..=16_383 => 2,

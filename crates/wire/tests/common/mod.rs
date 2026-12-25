@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use spiegelbild_wire::{
-    Began, Command, Decoder, Filed, Finished, Found, Hash, Hello, Limits, Message, Outcome,
-    ProtocolError, ServerSession, UploadHeader, VERSION, Wrote,
+    Began, Command, Decoder, Filed, Finished, Found, GivenUp, Hash, Hello, Limits, Message,
+    Outcome, ProtocolError, ServerSession, UploadHeader, VERSION, Wrote,
 };
 
 pub fn encode(message: &Message) -> Vec<u8> {
@@ -313,11 +313,170 @@ struct Pending {
     end: bool,
 }
 
+/// A content the driver opened (its begin answered ready).
+#[derive(Debug)]
+struct Opened {
+    next: u64,
+    size: u64,
+    closed: bool,
+}
+
+/// What the driver checks of the machine as it goes. A breach panics.
+#[derive(Debug, Default)]
+struct Monitor {
+    uploads: usize,
+    /// The command or write unanswered per picture.
+    outstanding: BTreeMap<u64, Kind>,
+    /// The size each picture's begin named.
+    sizes: BTreeMap<u64, u64>,
+    opened: BTreeMap<u64, Opened>,
+    let_go: BTreeSet<u64>,
+    archived: BTreeSet<u64>,
+    given_up: BTreeSet<u64>,
+    receipted: BTreeSet<u64>,
+    decoder: Option<Decoder>,
+    read: usize,
+}
+
+impl Monitor {
+    fn commanded(&mut self, command: &Command) {
+        let picture = match command {
+            Command::LookUp { picture, .. }
+            | Command::Begin { picture, .. }
+            | Command::Finish { picture }
+            | Command::Archive { picture, .. }
+            | Command::LetGo { picture } => *picture,
+            Command::StopReading { .. } | Command::End(_) => return,
+        };
+        assert!(
+            !self.let_go.contains(&picture),
+            "{command:?} after the let-go of picture {picture}"
+        );
+        assert!(
+            !self.outstanding.contains_key(&picture),
+            "{command:?} while {:?} is unanswered",
+            self.outstanding.get(&picture)
+        );
+        match command {
+            Command::LookUp { .. } => {
+                self.outstanding.insert(picture, Kind::LookUp);
+            }
+            Command::Archive { .. } => {
+                self.outstanding.insert(picture, Kind::Archive);
+            }
+            Command::Begin { size, .. } => {
+                assert!(!self.sizes.contains_key(&picture), "a second begin");
+                self.sizes.insert(picture, *size);
+                self.outstanding.insert(picture, Kind::Begin);
+            }
+            Command::Finish { .. } => {
+                self.close(picture, "finish");
+                self.outstanding.insert(picture, Kind::Finish);
+            }
+            Command::LetGo { .. } => {
+                self.close(picture, "let-go");
+                self.let_go.insert(picture);
+            }
+            _ => {}
+        }
+        self.check_held();
+    }
+
+    fn close(&mut self, picture: u64, what: &str) {
+        let opened = self
+            .opened
+            .get_mut(&picture)
+            .unwrap_or_else(|| panic!("a {what} for picture {picture}, not opened"));
+        assert!(
+            !opened.closed,
+            "a {what} for picture {picture}, closed already"
+        );
+        opened.closed = true;
+    }
+
+    fn wrote(&mut self, picture: u64, len: usize) {
+        assert!(!self.let_go.contains(&picture), "a write after the let-go");
+        assert!(
+            !self.outstanding.contains_key(&picture),
+            "a write while another is unanswered"
+        );
+        let opened = self.opened.get_mut(&picture).expect("a write, not opened");
+        assert!(!opened.closed, "a write to a closed content");
+        assert!(
+            opened.next + len as u64 <= opened.size,
+            "a write past the size"
+        );
+        opened.next += len as u64;
+        self.outstanding.insert(picture, Kind::Write);
+    }
+
+    fn answered(&mut self, picture: u64, outcome: Outcome) {
+        self.outstanding.remove(&picture);
+        match outcome {
+            Outcome::Began(Began::Ready(next)) => {
+                let size = self.sizes[&picture];
+                self.opened.insert(
+                    picture,
+                    Opened {
+                        next,
+                        size,
+                        closed: false,
+                    },
+                );
+            }
+            Outcome::Filed(Filed::Archived) => {
+                self.archived.insert(picture);
+            }
+            _ => {}
+        }
+        self.check_held();
+    }
+
+    /// Contents open and begins unanswered, together.
+    fn check_held(&self) {
+        let open = self.opened.values().filter(|o| !o.closed).count();
+        let beginning = self
+            .outstanding
+            .values()
+            .filter(|&&k| k == Kind::Begin)
+            .count();
+        assert!(
+            open + beginning <= self.uploads,
+            "{open} contents open and {beginning} begun, limit {}",
+            self.uploads
+        );
+    }
+
+    fn sent(&mut self, sent: &[u8]) {
+        let decoder = self
+            .decoder
+            .get_or_insert_with(|| Decoder::new(Limits::default()));
+        let mut input = &sent[self.read..];
+        while let Some(message) = decoder.next_message(&mut input).unwrap() {
+            if let Message::Receipt(receipt) = message {
+                for picture in receipt.pictures {
+                    assert!(
+                        self.archived.contains(&picture),
+                        "a Receipt for {picture}, not archived"
+                    );
+                    assert!(
+                        !self.given_up.contains(&picture),
+                        "a Receipt for {picture}, given up"
+                    );
+                    assert!(self.receipted.insert(picture), "a second Receipt");
+                }
+            }
+        }
+        self.read = sent.len();
+    }
+}
+
 /// A driver of the server machine on the scripted archive. It answers each
 /// command at once, unless its kind is in `hold`; then it waits until a
 /// test releases it. Bytes of an upload stream the machine does not take
 /// yet are held back, as the transport would, and handed in again; the end
-/// of a stream is handed in once all its bytes are taken.
+/// of a stream is handed in once all its bytes are taken. It checks the
+/// machine's promises to a driver as it goes, and panics on a breach.
 pub struct Server {
     pub session: ServerSession,
     pub archive: Archive,
@@ -328,6 +487,7 @@ pub struct Server {
     held: VecDeque<Logged>,
     streams: BTreeMap<u64, Pending>,
     pub ended: Option<ProtocolError>,
+    monitor: Monitor,
 }
 
 impl Server {
@@ -341,6 +501,10 @@ impl Server {
             held: VecDeque::new(),
             streams: BTreeMap::new(),
             ended: None,
+            monitor: Monitor {
+                uploads: limits.uploads,
+                ..Monitor::default()
+            },
         }
     }
 
@@ -351,6 +515,12 @@ impl Server {
 
     pub fn send(&mut self, message: &Message) {
         self.control(&encode(message));
+    }
+
+    /// Sends GivenUp for `picture`.
+    pub fn give_up(&mut self, picture: u64) {
+        self.monitor.given_up.insert(picture);
+        self.send(&Message::GivenUp(GivenUp { picture }));
     }
 
     pub fn open(&mut self, stream: u64) {
@@ -394,16 +564,20 @@ impl Server {
         self.pump();
     }
 
+    /// The connection gone and every held answer given: every content the
+    /// driver opened has had exactly one finish or let-go.
+    pub fn gone_and_settled(&mut self) {
+        self.gone();
+        self.release_all();
+        for (picture, opened) in &self.monitor.opened {
+            assert!(opened.closed, "picture {picture}'s content is still open");
+        }
+        assert!(self.held.is_empty());
+    }
+
     /// The messages sent so far.
     pub fn messages(&self) -> Vec<Message> {
-        let mut decoder = Decoder::new(Limits::default());
-        let mut input = &self.sent[..];
-        let mut messages = Vec::new();
-        while let Some(message) = decoder.next_message(&mut input).unwrap() {
-            messages.push(message);
-        }
-        decoder.finish().unwrap();
-        messages
+        messages(&self.sent, Limits::default())
     }
 
     /// The commands of the log, writes left out.
@@ -424,7 +598,13 @@ impl Server {
 
     /// Answers the first held command or write.
     pub fn release_one(&mut self) {
-        if let Some(logged) = self.held.pop_front() {
+        self.release_nth(0);
+    }
+
+    /// Answers the held command or write at `index` (in the order they
+    /// came), if there is one.
+    pub fn release_nth(&mut self, index: usize) {
+        if let Some(logged) = self.held.remove(index) {
             self.carry_out(logged);
         }
         self.pump();
@@ -440,28 +620,38 @@ impl Server {
         self.hold = hold;
     }
 
-    fn carry_out(&mut self, logged: Logged) {
-        match logged {
-            Logged::Command(command) => {
-                if let (Some(picture), Some(outcome)) =
-                    (picture_of(&command), self.archive.carry_out(&command))
-                {
-                    self.session.answer(picture, outcome);
-                }
-            }
-            Logged::Write { picture, bytes } => {
-                let outcome = self.archive.write(picture, &bytes);
-                self.session.answer(picture, outcome);
-            }
+    /// Answers every held command and write, then takes the outputs once.
+    pub fn release_all_at_once(&mut self) {
+        while let Some(logged) = self.held.pop_front() {
+            self.carry_out(logged);
         }
+        self.pump();
+    }
+
+    fn carry_out(&mut self, logged: Logged) {
+        let (picture, outcome) = match logged {
+            Logged::Command(command) => {
+                let (Some(picture), Some(outcome)) =
+                    (picture_of(&command), self.archive.carry_out(&command))
+                else {
+                    return;
+                };
+                (picture, outcome)
+            }
+            Logged::Write { picture, bytes } => (picture, self.archive.write(picture, &bytes)),
+        };
+        self.monitor.answered(picture, outcome);
+        self.session.answer(picture, outcome);
     }
 
     fn pump(&mut self) {
         loop {
             let mut progressed = false;
             self.sent.extend(self.session.take_bytes());
+            self.monitor.sent(&self.sent);
             while let Some(command) = self.session.next_command() {
                 progressed = true;
+                self.monitor.commanded(&command);
                 let logged = Logged::Command(command.clone());
                 self.log.push(logged.clone());
                 match &command {
@@ -500,6 +690,7 @@ impl Server {
                         range.start <= slice.start && slice.end <= range.end,
                         "a write that is not a slice of the bytes handed in"
                     );
+                    self.monitor.wrote(write.picture, write.bytes.len());
                     let logged = Logged::Write {
                         picture: write.picture,
                         bytes: write.bytes.to_vec(),
@@ -509,6 +700,7 @@ impl Server {
                         self.held.push_back(logged);
                     } else {
                         let outcome = self.archive.write(write.picture, write.bytes);
+                        self.monitor.answered(write.picture, outcome);
                         self.session.answer(write.picture, outcome);
                     }
                 }
@@ -526,6 +718,18 @@ impl Server {
             }
         }
     }
+}
+
+/// The messages in `bytes`, read under `limits`.
+pub fn messages(bytes: &[u8], limits: Limits) -> Vec<Message> {
+    let mut decoder = Decoder::new(limits);
+    let mut input = bytes;
+    let mut messages = Vec::new();
+    while let Some(message) = decoder.next_message(&mut input).unwrap() {
+        messages.push(message);
+    }
+    decoder.finish().unwrap();
+    messages
 }
 
 /// Consecutive writes for one picture joined into one, so that logs of

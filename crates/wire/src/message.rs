@@ -52,6 +52,8 @@ pub enum ProtocolError {
     UnexpectedUpload { picture: u64 },
     /// An upload stream whose `from` is not the one the Want named.
     WrongFrom { picture: u64, wanted: u64, got: u64 },
+    /// A GivenUp for a number that was never offered.
+    UnofferedPicture { picture: u64 },
     /// An upload stream with more bytes than the content has.
     ContentTooLong { picture: u64 },
 }

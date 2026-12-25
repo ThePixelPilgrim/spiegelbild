@@ -19,6 +19,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use spiegelbild_archive::{DeviceId, Layout, LayoutError};
 use spiegelbild_transport::{
@@ -30,6 +31,10 @@ use crate::connection;
 use crate::gate::{self, Gate};
 use crate::registry::RegistryError;
 use crate::session::Fault;
+
+/// How often the gate looks whether its snapshot of the registry is too
+/// old.
+const SWEEP: Duration = Duration::from_secs(1);
 
 /// What the server tells its operator's log.
 #[derive(Debug)]
@@ -58,6 +63,9 @@ pub struct Settings {
     pub limits: Limits,
     /// The most sync connections open at once.
     pub most_connections: usize,
+    /// How long an admitted connection may take to send its first control
+    /// bytes before it is ended.
+    pub first_bytes_within: Duration,
 }
 
 impl Default for Settings {
@@ -65,6 +73,7 @@ impl Default for Settings {
         Settings {
             limits: Limits::default(),
             most_connections: 64,
+            first_bytes_within: Duration::from_secs(10),
         }
     }
 }
@@ -107,7 +116,8 @@ pub struct Server {
     endpoint: quinn::Endpoint,
     accepting: Option<tokio::task::JoinHandle<()>>,
     threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
-    stop_gate: Option<mpsc::Sender<()>>,
+    stop_gate: Mutex<Option<mpsc::Sender<()>>>,
+    sweeping: tokio::task::JoinHandle<()>,
     gate_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -125,7 +135,7 @@ pub fn serve(
     let layout = Arc::new(Layout::open(root).map_err(ServeError::Archive)?);
     let keys = KeyPair::load_or_make(layout.server_key()).map_err(ServeError::Key)?;
     let gate = Gate::new();
-    if let Err(error) = gate.refresh(&layout) {
+    for error in gate.refresh(&layout) {
         sink(Note::RegistryUnreadable(error));
     }
     let end =
@@ -141,6 +151,18 @@ pub fn serve(
         let sink = sink.clone();
         let report = move |error| sink(Note::RegistryUnreadable(error));
         gate::watch(gate.clone(), layout.clone(), report, stopped).map_err(ServeError::Thread)?
+    };
+    // A snapshot too old ends every open connection; the timer does no
+    // input or output.
+    let sweeping = {
+        let gate = gate.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(SWEEP);
+            loop {
+                tick.tick().await;
+                gate.sweep_stale();
+            }
+        })
     };
     let threads = Arc::new(Mutex::new(Vec::new()));
     let accepting = tokio::spawn(accept(Accepting {
@@ -159,7 +181,8 @@ pub fn serve(
         endpoint,
         accepting: Some(accepting),
         threads,
-        stop_gate: Some(stop_gate),
+        stop_gate: Mutex::new(Some(stop_gate)),
+        sweeping,
         gate_thread: Some(gate_thread),
     })
 }
@@ -175,6 +198,13 @@ impl Server {
         self.key
     }
 
+    /// Stops reading the registry, as a refresh thread that died would: for
+    /// tests of what an old snapshot does.
+    #[doc(hidden)]
+    pub fn stop_reading_the_registry(&self) {
+        drop(lock(&self.stop_gate).take());
+    }
+
     /// Stops the server: the endpoint and every connection are closed, and
     /// the threads of the sessions and of the registry are joined.
     pub async fn stop(mut self) {
@@ -184,7 +214,8 @@ impl Server {
             let _ = accepting.await;
         }
         let threads = std::mem::take(&mut *lock(&self.threads));
-        drop(self.stop_gate.take());
+        drop(lock(&self.stop_gate).take());
+        self.sweeping.abort();
         let gate_thread = self.gate_thread.take();
         let _ = tokio::task::spawn_blocking(move || {
             for thread in threads {
@@ -206,6 +237,7 @@ impl Drop for Server {
         if let Some(accepting) = self.accepting.take() {
             accepting.abort();
         }
+        self.sweeping.abort();
         // The registry's thread ends at once when its sender is dropped;
         // the sessions' threads end with their connections.
     }
@@ -290,6 +322,7 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
         device,
         accepting.layout.clone(),
         accepting.settings.limits,
+        accepting.settings.first_bytes_within,
         accepting.sink.clone(),
         (ticket, place),
     );

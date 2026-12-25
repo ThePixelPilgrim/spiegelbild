@@ -303,6 +303,30 @@ pub fn list(layout: &Layout) -> Result<Vec<Device>, RegistryError> {
     Registry::new(layout).devices()
 }
 
+/// The devices whose files can be read, and apart from them an error for
+/// each file, or person's directory, that cannot be read or is no device's
+/// file. Fails only when the directory of the devices cannot be read. For
+/// a reader that must not let one bad file hide every device; a device
+/// whose file is bad is not among the devices.
+pub fn list_readable(layout: &Layout) -> Result<(Vec<Device>, Vec<RegistryError>), RegistryError> {
+    let registry = Registry::new(layout);
+    let (mut devices, mut bad) = (Vec::new(), Vec::new());
+    for person in entries(&registry.root.join("devices"))? {
+        match entries(&person) {
+            Ok(paths) => {
+                for path in paths {
+                    match read_device(&path) {
+                        Ok(device) => devices.push(device),
+                        Err(error) => bad.push(error),
+                    }
+                }
+            }
+            Err(error) => bad.push(error),
+        }
+    }
+    Ok((devices, bad))
+}
+
 /// Whether any offer has not ended at `now`.
 pub fn is_pairing_open(layout: &Layout, now: SystemTime) -> Result<bool, RegistryError> {
     let now = seconds(now);

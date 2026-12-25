@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_server::{
-    Device, Pairing, RegistryError, enrol, is_pairing_open, list, pair, revoke, who_is,
+    Device, Pairing, RegistryError, enrol, is_pairing_open, list, list_readable, pair, revoke,
+    who_is,
 };
 
 const SECRET: [u8; 16] = [7; 16];
@@ -1053,4 +1054,33 @@ fn a_count_deleted_while_an_offer_is_open_voids_it_at_the_next_wrong_try() {
     wrong_tries(&layout, 1, T + 1);
 
     assert!(offers_of(&root).is_empty(), "{:?}", offers_of(&root));
+}
+
+// --- the tolerant listing --------------------------------------------------
+
+#[test]
+fn a_listing_of_the_readable_gives_the_good_devices_and_each_bad_file_apart() {
+    let (root, layout) = archive("registry-list-readable");
+    enrol(&layout, "anna", "phone", &SECRET, at(T)).unwrap();
+    pair(&layout, &SECRET, &[1; 32], at(T)).unwrap();
+    enrol(&layout, "ben", "phone", &OTHER_SECRET, at(T)).unwrap();
+    pair(&layout, &OTHER_SECRET, &[2; 32], at(T)).unwrap();
+    let stray = root.join(".spiegelbild/registry/devices/anna/stray");
+    fs::write(&stray, "not a device\n").unwrap();
+    assert!(list(&layout).is_err(), "the strict listing fails");
+
+    let (devices, bad) = list_readable(&layout).unwrap();
+    let ids: Vec<DeviceId> = devices.into_iter().map(|d| d.id).collect();
+    assert_eq!(
+        ids,
+        [
+            DeviceId::new("anna", "phone"),
+            DeviceId::new("ben", "phone")
+        ]
+    );
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    assert!(
+        matches!(&bad[0], RegistryError::Io { path, .. } if *path == stray),
+        "{bad:?}"
+    );
 }

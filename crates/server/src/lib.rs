@@ -9,8 +9,8 @@ mod serve;
 mod session;
 
 pub use registry::{
-    Device, Pairing, PublicKey, RegistryError, Secret, enrol, is_pairing_open, list, pair, revoke,
-    who_is,
+    Device, Pairing, PublicKey, RegistryError, Secret, enrol, is_pairing_open, list, list_readable,
+    pair, revoke, who_is,
 };
 
 pub use serve::{Note, ServeError, Server, Settings, Sink, serve};

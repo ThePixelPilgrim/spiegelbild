@@ -1003,3 +1003,104 @@ fn the_server_ends_a_connection_whose_device_breaks_the_protocol_or_its_control_
         test.stop().await;
     });
 }
+
+// ---- after review: the gate ---------------------------------------------
+
+#[test]
+fn a_revocation_beside_a_stray_file_in_the_registry_still_ends_the_connection() {
+    run(async {
+        let mut test = Test::new("revoked-beside-stray");
+        let phone = test.device("anna", "phone");
+        let stray = test.layout.registry().join("devices/anna/stray");
+        fs::write(&stray, "not a device\n").unwrap();
+        test.serve();
+        match within("the note", test.notes.recv()).await {
+            Some(Note::RegistryUnreadable(_)) => {}
+            other => panic!("the stray file is reported first: {other:?}"),
+        }
+        let photos = test.photos(&[(1, "a.jpg", bytes(800, 5_000))]);
+        let mut connection = test.connect(&phone, Files::new(&photos)).await;
+        offer(&connection, &photos).await;
+        all_archived(&endings(&mut connection, 1).await);
+        spiegelbild_server::revoke(&test.layout, "anna", "phone").unwrap();
+        let revoked = Instant::now();
+        let (why, _) = closed(&mut connection).await;
+        assert_eq!(why, Closed::Refused);
+        assert!(
+            revoked.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            revoked.elapsed()
+        );
+        test.session_ended().await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_snapshot_no_longer_read_refuses_new_connections_and_ends_the_open_ones() {
+    run(async {
+        let mut test = Test::new("stale-snapshot");
+        let phone = test.device("anna", "phone");
+        let tablet = test.device("anna", "tablet");
+        test.serve();
+        let photos = test.photos(&[(1, "a.jpg", bytes(810, 5_000))]);
+        let mut connection = test.connect(&phone, Files::new(&photos)).await;
+        test.server().stop_reading_the_registry();
+        let stopped = Instant::now();
+        let (why, _) = closed(&mut connection).await;
+        assert_eq!(why, Closed::Refused);
+        let took = stopped.elapsed();
+        // The bound is 5 seconds, looked at every second, from the last read.
+        assert!(took < Duration::from_secs(7), "took {took:?}");
+        let refused = within(
+            "the refusal",
+            connect(
+                &tablet,
+                test.server().key(),
+                test.server().addr(),
+                Files::new(&photos),
+                Settings::default(),
+            ),
+        )
+        .await;
+        assert_eq!(refused.err(), Some(Closed::Refused));
+        test.session_ended().await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_new_connection_of_a_device_closes_its_older_one() {
+    run(async {
+        let mut test = Test::new("one-connection");
+        let phone = test.device("anna", "phone");
+        test.serve();
+        let photos = test.photos(&[(1, "a.jpg", bytes(820, 5_000))]);
+        let mut older = test.connect(&phone, Files::new(&photos)).await;
+        let mut newer = test.connect(&phone, Files::new(&photos)).await;
+        let (why, _) = closed(&mut older).await;
+        assert!(matches!(why, Closed::Lost(_)), "{why:?}");
+        offer(&newer, &photos).await;
+        all_archived(&endings(&mut newer, 1).await);
+        close(newer).await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_connection_that_says_nothing_is_ended_after_the_deadline() {
+    run(async {
+        let mut test = Test::new("silent");
+        let phone = test.device("anna", "phone");
+        test.serve_with(spiegelbild_server::Settings {
+            first_bytes_within: Duration::from_millis(300),
+            ..Default::default()
+        });
+        let dir = test.dir.join("phones").join("anna").join("phone");
+        let link = raw(&test, &phone, &dir).await;
+        let saw = within("the close", link.connection.closed()).await;
+        assert_eq!(app_code(&saw), Some(close::PROTOCOL), "{saw:?}");
+        test.session_ended().await;
+        test.stop().await;
+    });
+}

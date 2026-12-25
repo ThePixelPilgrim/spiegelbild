@@ -36,8 +36,10 @@ use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::thread;
+use std::time::Duration;
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_transport::quinn::{self, ReadError, VarInt, WriteError};
@@ -95,6 +97,7 @@ pub(crate) fn start(
     device: DeviceId,
     layout: Arc<Layout>,
     limits: Limits,
+    first_bytes_within: Duration,
     sink: Arc<dyn Fn(Note) + Send + Sync>,
     keep: impl Send + 'static,
 ) -> std::io::Result<thread::JoinHandle<()>> {
@@ -129,8 +132,19 @@ pub(crate) fn start(
         }
     };
     let places = Arc::new(Semaphore::new(limits.uploads.saturating_mul(2)));
+    let heard = Arc::new(AtomicBool::new(false));
     tokio::spawn(watch_closed(connection.clone(), inputs.clone()));
-    tokio::spawn(accept_control(connection.clone(), inputs.clone(), writes));
+    tokio::spawn(deadline(
+        connection.clone(),
+        heard.clone(),
+        first_bytes_within,
+    ));
+    tokio::spawn(accept_control(
+        connection.clone(),
+        inputs.clone(),
+        writes,
+        heard,
+    ));
     tokio::spawn(accept_uploads(connection, inputs, places));
     Ok(thread)
 }
@@ -144,10 +158,20 @@ async fn watch_closed(connection: quinn::Connection, inputs: UnboundedSender<Inp
     let _ = inputs.send(Input::Gone);
 }
 
+/// Ends the connection when no control byte came within `within` of the
+/// grant: an admitted connection that says nothing holds no place for long.
+async fn deadline(connection: quinn::Connection, heard: Arc<AtomicBool>, within: Duration) {
+    tokio::time::sleep(within).await;
+    if !heard.load(Ordering::Acquire) {
+        protocol_close(&connection, "no control bytes came in time");
+    }
+}
+
 async fn accept_control(
     connection: quinn::Connection,
     inputs: UnboundedSender<Input>,
     writes: UnboundedReceiver<Vec<u8>>,
+    heard: Arc<AtomicBool>,
 ) {
     let Ok((send, recv)) = connection.accept_bi().await else {
         return;
@@ -162,7 +186,7 @@ async fn accept_control(
         writes,
         inputs.clone(),
     ));
-    tokio::spawn(read_control(connection.clone(), recv, going, inputs));
+    tokio::spawn(read_control(connection.clone(), recv, going, inputs, heard));
     // The control stream is one, and quinn renews the credit of a freed
     // stream: a second one ends the connection.
     if connection.accept_bi().await.is_ok() {
@@ -175,10 +199,12 @@ async fn read_control(
     mut recv: quinn::RecvStream,
     mut go: mpsc::Receiver<Go>,
     inputs: UnboundedSender<Input>,
+    heard: Arc<AtomicBool>,
 ) {
     loop {
         match recv.read_chunk(CHUNK, true).await {
             Ok(Some(chunk)) => {
+                heard.store(true, Ordering::Release);
                 if inputs.send(Input::Control(Vec::from(chunk.bytes))).is_err() {
                     return;
                 }

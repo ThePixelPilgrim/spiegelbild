@@ -28,7 +28,10 @@ pub struct Receiving {
 pub enum ReceiveError {
     /// The content is stored; no byte of it is needed.
     AlreadyStored,
-    /// Another sender is sending this content right now.
+    /// Another sender is sending this content right now. The answer also
+    /// appears while the stored content is being linked into a tree, when a
+    /// partial upload is left over as a second link to it: the link takes the
+    /// same lock.
     Busy,
     Io(io::Error),
 }

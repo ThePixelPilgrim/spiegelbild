@@ -8,6 +8,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
@@ -15,6 +16,9 @@ use ring::signature::{Ed25519KeyPair, KeyPair as _};
 /// The most bytes a key file is read for: a PKCS#8 Ed25519 key is 83 bytes,
 /// so anything longer than this is not one.
 const MOST_KEY_FILE_BYTES: u64 = 1024;
+
+/// The number of the next part file this process writes a key to.
+static PART_NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// A public key: the 32 bytes of an Ed25519 public key. Its text form, for
 /// lists and logs, is 64 lowercase hex digits.
@@ -118,9 +122,13 @@ impl KeyPair {
     /// existing directory keeps its mode, and a key that is there already is
     /// never overwritten ([`KeyError::Exists`]).
     ///
-    /// The key is written whole and flushed to the disk under another name
-    /// in the same directory, and only then given its name, so that a crash
-    /// leaves either no key at `path` or a whole one.
+    /// The key is written whole and flushed to the disk under a name of this
+    /// writer's own in the same directory, and only then linked to its
+    /// name, so that a crash leaves either no key at `path` or a whole one,
+    /// and of two writers at once the second is told [`KeyError::Exists`].
+    /// If only the directory's flush fails afterwards, the key is in place
+    /// and [`KeyError::NotFlushed`] says so. Parts other writers left are
+    /// not touched.
     pub fn write_new(&self, path: &Path) -> Result<(), KeyError> {
         let io_error = |error| KeyError::Io {
             path: path.to_path_buf(),
@@ -135,20 +143,15 @@ impl KeyPair {
             .mode(0o700)
             .create(dir)
             .map_err(io_error)?;
-        if fs::symlink_metadata(path).is_ok() {
-            return Err(KeyError::Exists {
-                path: path.to_path_buf(),
-            });
-        }
+        // A part name of this writer's own, so that two writers never share
+        // one, and a part another writer left is not touched.
         let mut part = path.as_os_str().to_owned();
-        part.push(".part");
+        part.push(format!(
+            ".{}.{}.part",
+            std::process::id(),
+            PART_NUMBER.fetch_add(1, Ordering::Relaxed)
+        ));
         let part = PathBuf::from(part);
-        // A part left by a crash holds no whole key: it is made again.
-        match fs::remove_file(&part) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_error(error)),
-        }
         let written = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -158,13 +161,49 @@ impl KeyPair {
             file.write_all(&self.pkcs8)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&part, path)?;
-            File::open(dir)?.sync_all()
+            // A link, unlike a rename, refuses to replace a key that is
+            // there: of two writers at once, the second is told "exists".
+            fs::hard_link(&part, path)
         })();
-        if written.is_err() {
-            let _ = fs::remove_file(&part);
+        // The part is let go in every case; one that cannot be removed holds
+        // a copy of the key beside it, in a file of the same mode.
+        let _ = fs::remove_file(&part);
+        match written {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(KeyError::Exists {
+                    path: path.to_path_buf(),
+                });
+            }
+            Err(error) => return Err(io_error(error)),
         }
-        written.map_err(io_error)
+        File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| KeyError::NotFlushed {
+                path: path.to_path_buf(),
+                error,
+            })
+    }
+
+    /// The key pair at `path`, made and written there first if there is
+    /// none. Of two processes that make one at once, both end with the
+    /// key that was written first.
+    pub fn load_or_make(path: &Path) -> Result<KeyPair, KeyError> {
+        match KeyPair::load(path) {
+            Err(KeyError::Io { error, .. }) if error.kind() == io::ErrorKind::NotFound => {}
+            loaded => return loaded,
+        }
+        let made = KeyPair::generate().map_err(|_| KeyError::Io {
+            path: path.to_path_buf(),
+            error: io::Error::other("the system's random source gave no bytes"),
+        })?;
+        match made.write_new(path) {
+            Ok(()) => Ok(made),
+            // Another writer was first, or the key is in place and only the
+            // directory's flush failed: the key on the disk is the one.
+            Err(KeyError::Exists { .. } | KeyError::NotFlushed { .. }) => KeyPair::load(path),
+            Err(error) => Err(error),
+        }
     }
 
     /// Loads the key pair from the file at `path`. A file that anyone but
@@ -204,6 +243,10 @@ pub enum KeyError {
     NotAKey { path: PathBuf },
     /// A key is there already and is not overwritten.
     Exists { path: PathBuf },
+    /// The key was written and has its name, but its directory could not
+    /// be flushed to the disk: it can be loaded and used, and a crash soon
+    /// after may lose it.
+    NotFlushed { path: PathBuf, error: io::Error },
 }
 
 impl fmt::Display for KeyError {
@@ -226,6 +269,12 @@ impl fmt::Display for KeyError {
                 "the key file {} does not hold a whole key (it may have been cut short); \
                  restore it from a backup, or remove it so that a new key is made, \
                  after which what was paired with the old key must be paired again",
+                path.display()
+            ),
+            KeyError::NotFlushed { path, error } => write!(
+                f,
+                "the key {} was written, but its directory could not be flushed to the disk \
+                 ({error}); it is used, and if the machine stops soon it may be lost",
                 path.display()
             ),
             KeyError::Exists { path } => write!(

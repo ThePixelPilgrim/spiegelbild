@@ -7,13 +7,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use spiegelbild_transport::{
     Admitted, ConnectFailed, DeviceEnd, Judge, KeyError, KeyPair, NotAdmitted, Protocol, PublicKey,
-    ServerEnd, Verdict, fill_random,
+    ServerEnd, Verdict, Verdicts, fill_random,
 };
 use spiegelbild_wire::Limits;
 
@@ -173,6 +173,56 @@ fn a_cut_short_key_file_is_refused() {
 }
 
 #[test]
+fn two_that_make_a_key_at_once_end_with_the_same_key() {
+    let dir = fresh_dir("race");
+    for round in 0..100 {
+        let path = dir.join(round.to_string()).join("server.key");
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let makers: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, start) = (path.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    KeyPair::load_or_make(&path).expect("a key").public()
+                })
+            })
+            .collect();
+        let held: Vec<PublicKey> = makers
+            .into_iter()
+            .map(|maker| maker.join().expect("the maker ran"))
+            .collect();
+        let on_disk = KeyPair::load(&path).expect("the key on the disk").public();
+        assert_eq!(held, [on_disk, on_disk], "round {round}");
+    }
+}
+
+#[test]
+fn a_part_left_beside_the_key_is_not_touched() {
+    let dir = fresh_dir("leftover");
+    let path = dir.join("server.key");
+    let parts = [
+        dir.join("server.key.part"),
+        dir.join("server.key.4242.7.part"),
+    ];
+    for part in &parts {
+        fs::write(part, b"half a key of another writer").expect("a part");
+    }
+    let made = KeyPair::load_or_make(&path).expect("a key is made");
+    assert_eq!(
+        KeyPair::load(&path).expect("loaded").public(),
+        made.public()
+    );
+    for part in &parts {
+        assert_eq!(
+            fs::read(part).expect("the part is still there"),
+            b"half a key of another writer"
+        );
+    }
+    let again = KeyPair::load_or_make(&path).expect("the key is loaded");
+    assert_eq!(again.public(), made.public());
+}
+
+#[test]
 fn two_made_keys_differ() {
     let a = KeyPair::generate().expect("a key pair");
     let b = KeyPair::generate().expect("a key pair");
@@ -276,6 +326,8 @@ fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
 struct Devices {
     paired: Vec<PublicKey>,
     pairing_open: AtomicBool,
+    /// How often the transport asked.
+    calls: AtomicUsize,
 }
 
 impl Devices {
@@ -283,20 +335,24 @@ impl Devices {
         Arc::new(Devices {
             paired,
             pairing_open: AtomicBool::new(pairing_open),
+            calls: AtomicUsize::new(0),
         })
     }
 }
 
 impl Judge for Devices {
-    fn judge(&self, key: &PublicKey, protocol: Protocol) -> Verdict {
-        let accept = match protocol {
-            Protocol::Sync => self.paired.contains(key),
-            Protocol::Pairing => self.pairing_open.load(Ordering::SeqCst),
+    fn judge(&self, key: &PublicKey) -> Verdicts {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let verdict = |accept| {
+            if accept {
+                Verdict::Accept
+            } else {
+                Verdict::Refuse
+            }
         };
-        if accept {
-            Verdict::Accept
-        } else {
-            Verdict::Refuse
+        Verdicts {
+            sync: verdict(self.paired.contains(key)),
+            pairing: verdict(self.pairing_open.load(Ordering::SeqCst)),
         }
     }
 }
@@ -864,4 +920,100 @@ mod foreign {
         let quic = QuicServerConfig::try_from(tls).expect("a QUIC configuration");
         quinn::ServerConfig::with_crypto(Arc::new(quic))
     }
+}
+
+#[test]
+fn the_judge_is_asked_once_in_the_handshake_and_once_at_admission() {
+    on_each_loopback(|at| async move {
+        let paired = KeyPair::generate().expect("a key");
+        let stranger = KeyPair::generate().expect("a key");
+        let endpoint = device_endpoint(at);
+        // (pairing open, the key, the protocol asked for)
+        let attempts = [
+            (false, &paired, Protocol::Sync),
+            (true, &stranger, Protocol::Pairing),
+            (true, &stranger, Protocol::Sync),
+            (false, &stranger, Protocol::Sync),
+            (false, &paired, Protocol::Pairing),
+        ];
+        for (open, device, protocol) in attempts {
+            let judge = Devices::new(vec![paired.public()], open);
+            let server = Server::new(at, judge.clone(), &Limits::default());
+            let admission = server.admit_next();
+            let end = DeviceEnd::new(device, server.key, protocol).expect("an end");
+            let _ = within("the connect", end.connect(&endpoint, server.addr())).await;
+            let _ = within("the admission", admission).await;
+            let calls = judge.calls.load(Ordering::SeqCst);
+            assert!(
+                calls <= 2,
+                "pairing open {open}, {protocol:?}: the judge was asked {calls} times"
+            );
+        }
+    });
+}
+
+#[test]
+fn the_server_end_refuses_limits_that_cannot_work_or_ask_for_too_many_streams() {
+    let keys = KeyPair::generate().expect("a key");
+    let new = |limits: Limits| ServerEnd::new(&keys, Devices::new(vec![], false), &limits);
+    let refusal = |limits: Limits| match new(limits) {
+        Ok(_) => panic!("{limits:?} are taken"),
+        Err(refused) => refused.to_string(),
+    };
+    let unworkable = Limits {
+        unsettled: 1,
+        ..Limits::default()
+    };
+    assert!(
+        refusal(unworkable).contains("limits"),
+        "the reason names the limits"
+    );
+    for uploads in [513, usize::MAX] {
+        let sentence = refusal(Limits {
+            uploads,
+            unsettled: usize::MAX,
+            ..Limits::default()
+        });
+        assert!(
+            sentence.contains("512"),
+            "the sentence names the most: {sentence}"
+        );
+    }
+    let most = Limits {
+        uploads: 512,
+        unsettled: 4096,
+        ..Limits::default()
+    };
+    assert!(new(most).is_ok(), "512 uploads, 1024 streams, are taken");
+}
+
+#[test]
+fn a_sync_session_may_send_a_stream_window_the_server_has_not_read() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::new(
+            at,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+        );
+        let admission = server.admit_next();
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("the device's end");
+        let endpoint = device_endpoint(at);
+        let link = within("the connect", end.connect(&endpoint, server.addr()))
+            .await
+            .expect("the device connects");
+        let _admitted = within("the admission", admission)
+            .await
+            .expect("the admission ran")
+            .expect("admitted");
+        let mut upload = within("the open", link.connection.open_uni())
+            .await
+            .expect("opened");
+        // Far more than the few KiB before admission, within one stream's
+        // window: the server's transport takes it without being read.
+        let bytes = vec![7u8; 512 * 1024];
+        within("the bytes taken by the transport", upload.write_all(&bytes))
+            .await
+            .expect("written");
+    });
 }

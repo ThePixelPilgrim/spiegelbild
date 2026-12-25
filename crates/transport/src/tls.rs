@@ -49,10 +49,43 @@ pub enum Verdict {
     Refuse,
 }
 
+/// What a [`Judge`] says about a key under each of the two protocols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verdicts {
+    pub sync: Verdict,
+    pub pairing: Verdict,
+}
+
+impl Verdicts {
+    /// The verdict under `protocol`.
+    pub fn under(&self, protocol: Protocol) -> Verdict {
+        match protocol {
+            Protocol::Sync => self.sync,
+            Protocol::Pairing => self.pairing,
+        }
+    }
+
+    fn accepts_any(&self) -> bool {
+        Protocol::ALL
+            .into_iter()
+            .any(|protocol| self.under(protocol) == Verdict::Accept)
+    }
+}
+
 /// The server's decision about each device's key, made by the caller.
+///
+/// **It is asked inside the handshake, on the transport's thread, for any
+/// peer on the network, paired or not:** once by the TLS check, when the
+/// device has shown its key (rustls does not tell the protocol there, so
+/// the judge answers for both protocols at once), and once more by
+/// [`ServerEnd::admit`](crate::ServerEnd::admit) right after the
+/// handshake. So it answers from memory, does no input or output, takes
+/// no lock that can be held long, and does not block: a slow judge slows
+/// every handshake of the server.
 pub trait Judge: Send + Sync {
-    /// Whether the device that proved `key` may connect under `protocol`.
-    fn judge(&self, key: &PublicKey, protocol: Protocol) -> Verdict;
+    /// Whether the device that proved `key` may connect under each
+    /// protocol.
+    fn judge(&self, key: &PublicKey) -> Verdicts;
 }
 
 /// The DER head of an Ed25519 SubjectPublicKeyInfo; the 32 key bytes
@@ -243,10 +276,7 @@ impl ClientCertVerifier for Devices {
         _now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
         let key = key_of_spki(end_entity.as_ref()).ok_or_else(refused)?;
-        let accepted = Protocol::ALL
-            .into_iter()
-            .any(|protocol| self.judge.judge(&key, protocol) == Verdict::Accept);
-        if accepted {
+        if self.judge.judge(&key).accepts_any() {
             Ok(ClientCertVerified::assertion())
         } else {
             Err(refused())

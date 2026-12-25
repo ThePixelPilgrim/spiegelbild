@@ -10,7 +10,9 @@
 //! gives it no stream credit before admission, and the credit of its
 //! protocol after it. An unknown key costs the server a handshake; a key
 //! that fits only the other protocol costs a handshake and a close, and
-//! neither can make it hold a byte of a stream.
+//! neither can make it hold a byte of a stream. The connection's receive
+//! window is 4 KiB until a sync session is admitted, and stays so under
+//! pairing, so that a peer with any key holds no more of the server.
 
 use std::fmt;
 use std::io;
@@ -37,8 +39,18 @@ const REFUSED: VarInt = VarInt::from_u32(1);
 /// The receive window of one stream.
 const STREAM_WINDOW: u64 = 1 << 20;
 
-/// The most streams QUIC lets a peer count (RFC 9000, 4.6).
-const MOST_STREAMS: u64 = 1 << 60;
+/// The most uploads side by side a server takes: quinn sets up the state
+/// of every stream it allows at once, so twice this, 1024 streams, is what
+/// a connection may cost in stream state.
+const MOST_UPLOADS: usize = 512;
+
+/// The connection's receive window before admission and under pairing.
+const SMALL_WINDOW: u64 = 4 * 1024;
+
+/// The most connection attempts the server holds before `admit` takes
+/// them up, and the bytes it buffers for each.
+const MOST_INCOMING: usize = 256;
+const INCOMING_BUFFER: u64 = 16 * 1024;
 
 /// A connection ends after this long without a packet from the peer.
 const IDLE: Duration = Duration::from_secs(30);
@@ -60,10 +72,28 @@ impl ServerEnd {
         judge: Arc<dyn Judge>,
         limits: &Limits,
     ) -> Result<ServerEnd, ConfigFailed> {
+        if limits.uploads > MOST_UPLOADS {
+            return Err(ConfigFailed(format!(
+                "at most {MOST_UPLOADS} uploads side by side are allowed \
+                 (twice as many upload streams), not {}",
+                limits.uploads
+            )));
+        }
+        if !limits.workable() {
+            return Err(ConfigFailed(format!(
+                "the limits {limits:?} cannot work together: none may be zero, \
+                 and `unsettled` must hold an Offer and the uploads"
+            )));
+        }
         let tls = tls::server_config(keys, judge.clone())?;
         let quic = QuicServerConfig::try_from(tls).map_err(|e| ConfigFailed(e.to_string()))?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
-        config.transport_config(Arc::new(server_settings(limits).transport()));
+        config.transport_config(Arc::new(server_settings().transport()));
+        let incoming = incoming_settings();
+        config
+            .max_incoming(incoming.most)
+            .incoming_buffer_size(incoming.buffer)
+            .incoming_buffer_size_total(incoming.buffer_total);
         Ok(ServerEnd {
             config,
             judge,
@@ -79,16 +109,28 @@ impl ServerEnd {
     /// Carries the handshake of `incoming` through and admits the
     /// connection if the judge accepts the key proven under the protocol
     /// agreed. Only then may the device open the streams of its protocol.
+    ///
+    /// **The accept loop.** The caller takes each `quinn::Incoming` from
+    /// the endpoint's `accept()` and runs `admit` for it on a task of its
+    /// own, at once: a handshake that stalls holds its task for up to the
+    /// idle time (30 seconds), and must not hold up the next one. The
+    /// endpoint holds at most 256 attempts that are not yet taken up, and
+    /// refuses more on its own. Under load the loop may, before `admit`,
+    /// answer an attempt whose address is not yet proven with a retry
+    /// (`if !incoming.remote_address_validated() { incoming.retry() }`,
+    /// quinn's own calls), so that a peer must show it receives at its
+    /// address before the server does the handshake's cryptography.
     pub async fn admit(&self, incoming: quinn::Incoming) -> Result<Admitted, NotAdmitted> {
         let connection = incoming.await.map_err(|_| NotAdmitted::Handshake)?;
         let fitting = peer_key(&connection)
             .zip(agreed_protocol(&connection))
-            .filter(|(key, protocol)| self.judge.judge(key, *protocol) == Verdict::Accept);
+            .filter(|(key, protocol)| self.judge.judge(key).under(*protocol) == Verdict::Accept);
         let Some((key, protocol)) = fitting else {
             connection.close(REFUSED, b"");
             return Err(NotAdmitted::Refused);
         };
         let granted = grant(protocol, &self.limits);
+        connection.set_receive_window(var_int(granted.connection_window));
         connection.set_max_concurrent_uni_streams(var_int(granted.uni_streams));
         connection.set_max_concurrent_bi_streams(var_int(granted.bidi_streams));
         Ok(Admitted {
@@ -249,7 +291,8 @@ impl fmt::Display for ConnectFailed {
 
 impl std::error::Error for ConnectFailed {}
 
-/// The TLS configuration could not be built.
+/// The transport could not be configured: limits it does not take, or a
+/// TLS configuration that could not be built.
 #[derive(Debug)]
 pub struct ConfigFailed(String);
 
@@ -261,7 +304,7 @@ impl From<rustls::Error> for ConfigFailed {
 
 impl fmt::Display for ConfigFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the TLS configuration could not be built: {}", self.0)
+        write!(f, "the transport could not be configured: {}", self.0)
     }
 }
 
@@ -286,6 +329,27 @@ struct Settings {
 struct Grant {
     uni_streams: u64,
     bidi_streams: u64,
+    connection_window: u64,
+}
+
+/// How many connection attempts the server holds before it takes them up,
+/// and how many bytes of each.
+#[derive(Debug, PartialEq, Eq)]
+struct Incoming {
+    most: usize,
+    buffer: u64,
+    buffer_total: u64,
+}
+
+fn incoming_settings() -> Incoming {
+    // A household has a few devices; 256 attempts not yet taken up are
+    // far above what it makes, and a flood beyond them is refused at once
+    // by quinn. A handshake's first flight is a few KiB.
+    Incoming {
+        most: MOST_INCOMING,
+        buffer: INCOMING_BUFFER,
+        buffer_total: INCOMING_BUFFER * MOST_INCOMING as u64,
+    }
 }
 
 /// Twice `uploads`, bounded.
@@ -295,7 +359,7 @@ fn twice_uploads(limits: &Limits) -> u64 {
         .saturating_mul(2)
 }
 
-fn server_settings(limits: &Limits) -> Settings {
+fn server_settings() -> Settings {
     Settings {
         // No stream before the connection is admitted (`ServerEnd::admit`
         // grants them): what an unpaired peer can make the server do is a
@@ -303,13 +367,9 @@ fn server_settings(limits: &Limits) -> Settings {
         uni_streams: 0,
         bidi_streams: 0,
         stream_window: STREAM_WINDOW,
-        // "The connection's receive window must leave room for twice
-        // `uploads` streams whose bytes are not yet read and, besides them,
-        // for the control stream's window" (`ServerSession`).
-        connection_window: twice_uploads(limits)
-            .saturating_add(1)
-            .saturating_mul(STREAM_WINDOW)
-            .min(VarInt::MAX.into_inner()),
+        // Before admission a peer may hold a few KiB of the server's memory
+        // and no more; a sync session gets its window at admission.
+        connection_window: SMALL_WINDOW,
         // A silent connection ends after 30 seconds; the device keeps a
         // quiet one alive.
         idle: IDLE,
@@ -323,14 +383,24 @@ fn grant(protocol: Protocol, limits: &Limits) -> Grant {
         // (`ServerSession`); and the one control stream, which the device
         // opens.
         Protocol::Sync => Grant {
-            uni_streams: twice_uploads(limits).min(MOST_STREAMS),
+            uni_streams: twice_uploads(limits),
             bidi_streams: 1,
+            // "The connection's receive window must leave room for twice
+            // `uploads` streams whose bytes are not yet read and, besides
+            // them, for the control stream's window" (`ServerSession`).
+            connection_window: twice_uploads(limits)
+                .saturating_add(1)
+                .saturating_mul(STREAM_WINDOW)
+                .min(VarInt::MAX.into_inner()),
         },
         // The pairing exchange is one bidirectional stream opened by the
         // device, and all such a connection may do.
         Protocol::Pairing => Grant {
             uni_streams: 0,
             bidi_streams: 1,
+            // The request is about 20 bytes, and the answer goes the other
+            // way: a peer with any key holds no more than this.
+            connection_window: SMALL_WINDOW,
         },
     }
 }
@@ -383,7 +453,7 @@ mod tests {
 
     #[test]
     fn the_server_lets_no_stream_be_opened_before_admission() {
-        let settings = server_settings(&Limits::default());
+        let settings = server_settings();
         assert_eq!((settings.uni_streams, settings.bidi_streams), (0, 0));
     }
 
@@ -398,7 +468,8 @@ mod tests {
             granted,
             Grant {
                 uni_streams: 6,
-                bidi_streams: 1
+                bidi_streams: 1,
+                connection_window: (2 * 3 + 1) * MIB,
             }
         );
     }
@@ -410,38 +481,34 @@ mod tests {
             granted,
             Grant {
                 uni_streams: 0,
-                bidi_streams: 1
+                bidi_streams: 1,
+                connection_window: 4 * 1024,
             }
         );
     }
 
     #[test]
-    fn the_server_window_holds_twice_uploads_unread_streams_and_the_control_stream() {
-        let limits = Limits {
-            uploads: 3,
-            ..Limits::default()
-        };
-        let settings = server_settings(&limits);
+    fn before_admission_a_connection_may_send_the_server_a_few_kib() {
+        let settings = server_settings();
         assert_eq!(settings.stream_window, MIB);
-        assert_eq!(settings.connection_window, (2 * 3 + 1) * MIB);
+        assert_eq!(settings.connection_window, 4 * 1024);
     }
 
     #[test]
-    fn huge_limits_are_bounded_not_overflowed() {
-        let limits = Limits {
-            uploads: usize::MAX,
-            ..Limits::default()
-        };
-        assert_eq!(grant(Protocol::Sync, &limits).uni_streams, 1 << 60);
+    fn the_server_holds_at_most_256_attempts_of_16_kib_each_before_taking_them_up() {
         assert_eq!(
-            server_settings(&limits).connection_window,
-            quinn::VarInt::MAX.into_inner()
+            incoming_settings(),
+            Incoming {
+                most: 256,
+                buffer: 16 * 1024,
+                buffer_total: 256 * 16 * 1024,
+            }
         );
     }
 
     #[test]
     fn a_silent_connection_ends_after_30_seconds_and_the_device_keeps_it_alive() {
-        let server = server_settings(&Limits::default());
+        let server = server_settings();
         let device = device_settings();
         assert_eq!(server.idle, Duration::from_secs(30));
         assert_eq!(device.idle, Duration::from_secs(30));

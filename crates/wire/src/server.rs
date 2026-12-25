@@ -165,9 +165,12 @@ pub enum Outcome {
 ///   whose begin the machine holds back. It rests on the device's count: a
 ///   device counts an upload stream as open from opening it until its
 ///   picture ends (Receipt, Refusal or its own GivenUp), and never
-///   has more than `uploads` open by that count. The transport's receive
+///   has more than `uploads` open by that count. The connection's receive
 ///   window must leave room for twice `uploads` streams whose bytes are not
-///   yet read, or a device that keeps to the protocol stalls;
+///   yet read and, besides them, for the control stream's window: control
+///   bytes the machine holds back (see [`control_bytes`]) take connection
+///   credit too, and without that room a stream being received could not
+///   finish, and nothing would free the hold;
 /// - keep a content it opened (`Began::Ready`) until `Finish` or `LetGo`
 ///   for that picture.
 ///
@@ -750,15 +753,15 @@ impl ServerSession {
         self.send_wants();
     }
 
-    /// The device gives the picture up: what it was receiving is let go, its
-    /// stream stopped, a command for it not yet taken by the driver taken
-    /// back, and nothing more is said about it.
     /// Whether no control byte is read until an answer comes.
     fn reading_held(&self) -> bool {
         let limit = self.limits.unsettled.max(1);
         self.tombs >= limit || self.offers.len() >= limit
     }
 
+    /// The device gives the picture up: what it was receiving is let go, its
+    /// stream stopped, a command for it not yet taken by the driver taken
+    /// back, and nothing more is said about it.
     fn on_given_up(&mut self, number: u64) {
         if number >= self.next_picture {
             return self.close(Some(ProtocolError::UnofferedPicture { picture: number }));

@@ -86,6 +86,13 @@ pub enum Note {
     /// read: every connection is ended as a fault of the server and none
     /// is taken until it is read again. Told once each time it goes stale.
     RegistryStale,
+    /// A device connected and was taken. Told only with
+    /// [`Settings::tell_arrivals`], on the session's thread, before any
+    /// other note of the connection.
+    Connected { device: DeviceId },
+    /// A device paired as `device`. Told only with
+    /// [`Settings::tell_arrivals`].
+    Paired { device: DeviceId },
     /// The registry failed while a device paired (its look-up of the
     /// secret); the device was told the server failed. Only a device let
     /// in while an offer is open can come so far, at most four at once.
@@ -128,6 +135,11 @@ pub struct Settings {
     /// the server is busy and tries again in a moment. Held between 1 and
     /// the four places in all.
     pub pairings_per_address: usize,
+    /// Whether the sink is told of each connection taken
+    /// ([`Note::Connected`]) and each pairing made ([`Note::Paired`]), as
+    /// an operator's log wants. Off by default: a caller that watches for
+    /// what went wrong and the ends of connections is not told more.
+    pub tell_arrivals: bool,
     /// For tests of a registry no longer read: the registry is read for
     /// this long, then no more, as by a refresh thread that died. `None`
     /// (the default): read for as long as the server runs.
@@ -144,6 +156,7 @@ impl Default for Settings {
             stop_within: Duration::from_secs(5),
             pairing_within: Duration::from_secs(10),
             pairings_per_address: 1,
+            tell_arrivals: false,
             read_registry_for: None,
         }
     }

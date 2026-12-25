@@ -68,7 +68,9 @@ component Gate
   owns     authenticated_peer  derives from connection_attempt, device_identity, server_key
 
   promises restart_keeps(server_key)
+    at "crates/transport/src/keys.rs#KeyPair::load_or_make"
   promises "the server proves its own key to every device before it takes anything from it, and the private part leaves the server in no message and no log"
+    at "crates/transport/src/quic.rs#ServerEnd::admit", "crates/transport/src/keys.rs#KeyPair"
   promises "every offer and every byte the server takes belongs to a connection whose device has proven a paired, unrevoked key"
     at "crates/server/src/gate.rs#Gate"
   promises "a peer that proves no such key costs the server a bounded, small amount of work, writes nothing to the disk and learns nothing of the archive"

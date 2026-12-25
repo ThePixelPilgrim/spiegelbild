@@ -6,8 +6,15 @@ license.workspace = true
 repository.workspace = true
 description = "The server of Spiegelbild: it carries out the server machine's commands on the archive"
 
+[[bin]]
+name = "spiegelbild"
+path = "src/main.rs"
+
 [dependencies]
 spiegelbild-archive = { path = "../archive" }
 spiegelbild-wire = { path = "../wire" }
 spiegelbild-transport = { path = "../transport" }
-tokio = { version = "1.55.0", default-features = false, features = ["rt", "sync", "time"] }
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "signal", "sync", "time"] }
+
+[dev-dependencies]
+spiegelbild-client = { path = "../client" }

@@ -329,6 +329,14 @@ async fn look_up(
             key.as_bytes(),
             (pairings.clock)(),
         );
+        if let Ok(Pairing::Paired(device)) = &paired
+            && pairings.settings.tell_arrivals
+        {
+            let device = device.clone();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (pairings.sink)(Note::Paired { device })
+            }));
+        }
         if paired.is_ok() {
             for error in pairings.gate.refresh(&pairings.layout, (pairings.clock)()) {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

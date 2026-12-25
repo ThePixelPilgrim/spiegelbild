@@ -1,0 +1,709 @@
+//! The program `spiegelbild`, run as the operator runs it: the built
+//! binary as a child process, its output read line by line, and the
+//! client library as the phone.
+//!
+//! Every child is killed when its test ends, however it ends ([`Child`]);
+//! its output is read on threads of their own, and every wait for it has a
+//! time-out that fails the test.
+
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
+use std::net::{SocketAddr, UdpSocket};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::str::FromStr;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use spiegelbild_archive::{ContentHash, Layout};
+use spiegelbild_client::{
+    Closed, Ending, Event, Handle, Hash, Identity, Paired, Picture, Settings, Source,
+    connect_paired, pair,
+};
+use spiegelbild_transport::KeyPair;
+use spiegelbild_wire::PairingCode;
+
+/// How long a test waits for anything before it fails.
+const WAIT: Duration = Duration::from_secs(20);
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_spiegelbild");
+
+/// An empty directory below the build directory, never under /tmp.
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("program")
+        .join(name);
+    if dir.exists() {
+        // A directory a test made unwritable is made writable to go.
+        make_writable(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn make_writable(dir: &Path) {
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                make_writable(&entry.path());
+            }
+        }
+    }
+}
+
+/// A running child, killed when dropped.
+struct Child {
+    child: std::process::Child,
+    /// Its standard output, a line at a time; disconnected at its end.
+    lines: mpsc::Receiver<String>,
+    /// Every line it wrote, for messages.
+    seen: Vec<String>,
+    /// Its standard error, whole once the child closed it.
+    errors: Arc<Mutex<String>>,
+    errors_done: mpsc::Receiver<()>,
+}
+
+impl Child {
+    fn start(args: &[&str]) -> Child {
+        let mut child = Command::new(PROGRAM)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the program starts");
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (to_lines, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if to_lines.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let errors = Arc::new(Mutex::new(String::new()));
+        let (done, errors_done) = mpsc::channel();
+        {
+            let errors = errors.clone();
+            thread::spawn(move || {
+                let mut text = String::new();
+                let _ = BufReader::new(stderr).read_to_string(&mut text);
+                *errors.lock().unwrap() = text;
+                let _ = done.send(());
+            });
+        }
+        Child {
+            child,
+            lines,
+            seen: Vec::new(),
+            errors,
+            errors_done,
+        }
+    }
+
+    /// The next line of its output, within `WAIT`.
+    fn next_line(&mut self, what: &str) -> String {
+        match self.lines.recv_timeout(WAIT) {
+            Ok(line) => {
+                self.seen.push(line.clone());
+                line
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("waited {WAIT:?} for {what}; the output was {:?}", self.seen)
+            }
+            Err(RecvTimeoutError::Disconnected) => panic!(
+                "the program ended before {what}; the output was {:?}, its errors {:?}",
+                self.seen,
+                self.errors_now()
+            ),
+        }
+    }
+
+    /// The lines up to and with the first that `matches`.
+    fn line_where(&mut self, what: &str, matches: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        loop {
+            let line = self.next_line(what);
+            let found = matches(&line);
+            lines.push(line);
+            if found {
+                return lines;
+            }
+        }
+    }
+
+    fn errors_now(&self) -> String {
+        self.errors.lock().unwrap().clone()
+    }
+
+    /// Waits at most `within` for the child to end; its status, the rest
+    /// of its output and its errors.
+    fn ended_within(&mut self, within: Duration) -> (ExitStatus, Vec<String>, String) {
+        let deadline = Instant::now() + within;
+        let mut rest = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    self.seen.push(line.clone());
+                    rest.push(line);
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!(
+                    "the program did not end within {within:?}; its output was {:?}",
+                    self.seen
+                ),
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        self.errors_done
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("the program did not close its errors within {within:?}"));
+        // Both its outputs are closed: it has ended, or is about to.
+        let status = self.child.wait().unwrap();
+        (status, rest, self.errors_now())
+    }
+
+    fn signal(&self, name: &str) {
+        let sent = Command::new("kill")
+            .arg(format!("-{name}"))
+            .arg(self.child.id().to_string())
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "kill -{name}");
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What a command that ends gave.
+struct Ran {
+    status: ExitStatus,
+    out: String,
+    err: String,
+}
+
+/// Runs the program with `args` to its end, within `WAIT`.
+fn run(args: &[&str]) -> Ran {
+    let mut child = Child::start(args);
+    let (status, lines, err) = child.ended_within(WAIT);
+    let out = lines.iter().map(|line| format!("{line}\n")).collect();
+    Ran { status, out, err }
+}
+
+/// The run failed with one sentence on standard error and nothing on its
+/// output.
+fn one_sentence(ran: &Ran, args: &[&str]) -> String {
+    assert!(!ran.status.success(), "{args:?} succeeded: {:?}", ran.out);
+    assert_eq!(ran.out, "", "{args:?} wrote to its output");
+    let lines: Vec<&str> = ran.err.lines().collect();
+    assert_eq!(lines.len(), 1, "{args:?}: not one line: {:?}", ran.err);
+    let sentence = lines[0];
+    assert!(
+        sentence.ends_with('.'),
+        "{args:?}: no sentence: {sentence:?}"
+    );
+    assert!(
+        sentence.chars().next().is_some_and(char::is_uppercase),
+        "{args:?}: no sentence: {sentence:?}"
+    );
+    for debug in ["panicked", "Os {", "kind:", "Error {", "{ "] {
+        assert!(!sentence.contains(debug), "{args:?}: {sentence:?}");
+    }
+    sentence.to_string()
+}
+
+fn path(dir: &Path) -> &str {
+    dir.to_str().unwrap()
+}
+
+/// A port of the loopback that was free a moment ago.
+fn free_port() -> u16 {
+    UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// The pairing code `enrol` printed: its lines of groups put together.
+fn code_in(out: &str) -> String {
+    let lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("SB1-"))
+        .take_while(|line| !line.is_empty() && !line.contains(' '))
+        .collect();
+    assert!(!lines.is_empty(), "no code in {out:?}");
+    lines.join("-")
+}
+
+/// The address of the start line: its third word.
+fn listening_at(line: &str) -> SocketAddr {
+    assert!(line.starts_with("listening on "), "{line:?}");
+    line.split_whitespace()
+        .nth(2)
+        .and_then(|word| word.parse().ok())
+        .unwrap_or_else(|| panic!("no address in {line:?}"))
+}
+
+fn on_runtime<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    match tokio::time::timeout(WAIT, future).await {
+        Ok(output) => output,
+        Err(_) => panic!("waited {WAIT:?} for {what}"),
+    }
+}
+
+/// The pictures of a phone, in memory.
+struct Pictures(Vec<Vec<u8>>);
+
+impl Source for Pictures {
+    fn read(&self, handle: Handle, from: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let content = &self.0[handle.0 as usize];
+        let from = (from as usize).min(content.len());
+        let n = buf.len().min(content.len() - from);
+        buf[..n].copy_from_slice(&content[from..from + n]);
+        Ok(n)
+    }
+}
+
+fn content(seed: u8) -> Vec<u8> {
+    (0..5_000u32)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+fn picture(seed: u8, content: &[u8]) -> Picture {
+    let hash = ContentHash::of_reader(content).unwrap().0;
+    Picture {
+        handle: Handle(0),
+        hash: Hash(*hash.as_bytes()),
+        size: content.len() as u64,
+        reported: 1_700_000_000,
+        album: "Camera".into(),
+        name: format!("{seed}.jpg"),
+    }
+}
+
+/// Syncs one picture from the paired phone in `phone` by its record, and
+/// sees it in the archive at `root` under anna's phone.
+async fn syncs(phone: &Path, root: &Path, seed: u8) {
+    let bytes = content(seed);
+    let picture = picture(seed, &bytes);
+    let name = picture.name.clone();
+    let mut connection = within(
+        "the connection",
+        connect_paired(phone, Arc::new(Pictures(vec![bytes])), Settings::default()),
+    )
+    .await
+    .expect("the paired phone connects");
+    within("room", connection.offer(picture))
+        .await
+        .expect("the connection takes the picture");
+    match within("the ending", connection.next()).await {
+        Some(Event::Ended(_, Ending::Archived)) => {}
+        other => panic!("the picture did not end archived: {other:?}"),
+    }
+    connection.close();
+    match within("the close", connection.next()).await {
+        Some(Event::Closed(Closed::Done)) => {}
+        other => panic!("not closed as done: {other:?}"),
+    }
+    let layout = Layout::open(root).unwrap();
+    let entry = layout
+        .devices()
+        .join("anna")
+        .join("phone")
+        .join("Camera")
+        .join(name);
+    assert!(entry.is_file(), "{entry:?} not archived");
+}
+
+/// Starts `serve` and reads its start line; the address it listens on.
+fn serve(root: &Path, listen: &str) -> (Child, String, SocketAddr) {
+    let mut server = Child::start(&["serve", path(root), "--listen", listen]);
+    let line = server.next_line("the start line");
+    let at = listening_at(&line);
+    (server, line, at)
+}
+
+fn stops_on(mut server: Child, signal: &str) -> Vec<String> {
+    let sent = Instant::now();
+    server.signal(signal);
+    let (status, rest, errors) = server.ended_within(Duration::from_secs(5));
+    assert!(
+        sent.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        sent.elapsed()
+    );
+    assert!(status.success(), "{status:?}; errors {errors:?}");
+    assert_eq!(errors, "", "errors on a stop");
+    rest
+}
+
+// ---- the tests of the brief ----------------------------------------------
+
+#[test]
+fn no_arguments_help_and_a_wrong_command_show_the_usage_text() {
+    let help = run(&["--help"]);
+    assert!(help.status.success(), "{:?}", help.status);
+    let usage = help.out.clone();
+    let lines: Vec<&str> = usage.lines().collect();
+    assert!(lines.len() <= 20, "{} lines: {usage}", lines.len());
+    assert!(
+        lines.iter().all(|line| line.chars().count() <= 80),
+        "{usage}"
+    );
+    for command in [
+        "serve",
+        "enrol",
+        "devices",
+        "revoke",
+        "--address",
+        "--listen",
+    ] {
+        assert!(usage.contains(command), "{command} not in {usage}");
+    }
+    let none = run(&[]);
+    assert!(!none.status.success());
+    assert_eq!(none.out, "");
+    assert!(none.err.contains(&usage), "{:?}", none.err);
+    let wrong = run(&["frobnicate"]);
+    assert!(!wrong.status.success());
+    assert_eq!(wrong.out, "");
+    assert!(wrong.err.contains(&usage), "{:?}", wrong.err);
+    assert!(wrong.err.lines().next().unwrap().contains("frobnicate"));
+    assert!(wrong.err.lines().count() <= 20, "{:?}", wrong.err);
+}
+
+#[test]
+fn enrol_prints_the_code_and_then_devices_shows_no_device_and_the_same_name_is_refused() {
+    let dir = fresh_dir("enrol");
+    let root = dir.join("archive");
+    let enrolled = run(&[
+        "enrol",
+        path(&root),
+        "anna",
+        "phone",
+        "--address",
+        "192.0.2.7",
+        "--address",
+        "[2001:db8::7]:4000",
+    ]);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    assert_eq!(enrolled.err, "");
+    let out = &enrolled.out;
+    assert!(out.lines().all(|line| line.chars().count() <= 80), "{out}");
+    let code = PairingCode::from_str(&code_in(out)).expect("the code reads");
+    let addresses: Vec<SocketAddr> = vec![
+        "192.0.2.7:47474".parse().unwrap(),
+        "[2001:db8::7]:4000".parse().unwrap(),
+    ];
+    assert_eq!(code.addresses(), addresses);
+    // The key of the code is the one the server will prove: made by enrol
+    // before any start, where the server's start finds it.
+    let layout = Layout::open(&root).unwrap();
+    let key = KeyPair::load(layout.server_key()).expect("the server's key");
+    assert_eq!(code.server_key(), key.public().as_bytes());
+    assert!(out.contains("valid for 10 minutes"), "{out}");
+    assert!(out.contains("anna") && out.contains("phone"), "{out}");
+
+    let devices = run(&["devices", path(&root)]);
+    assert!(devices.status.success(), "{:?}", devices.err);
+    assert_eq!(devices.out, "no device is paired yet\n");
+
+    let args = [
+        "enrol",
+        path(&root),
+        "anna",
+        "phone",
+        "--address",
+        "192.0.2.7",
+    ];
+    let again = run(&args);
+    let sentence = one_sentence(&again, &args);
+    assert!(sentence.contains("already open"), "{sentence}");
+}
+
+#[test]
+fn wrong_arguments_to_each_command_are_one_sentence_and_a_failure() {
+    let dir = fresh_dir("wrong-arguments");
+    let root = dir.join("archive");
+    let root = path(&root);
+    let nine: Vec<String> = (1..=9).map(|i| format!("192.0.2.{i}")).collect();
+    let mut too_many = vec!["enrol", root, "anna", "phone"];
+    for address in &nine {
+        too_many.push("--address");
+        too_many.push(address);
+    }
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["serve"], "archive directory"),
+        (vec!["serve", root, "--listen"], "--listen"),
+        (vec!["serve", root, "--listen", "nonsense"], "nonsense"),
+        (
+            vec!["serve", root, "--listen", "example.com:47474"],
+            "addresses only",
+        ),
+        (vec!["serve", root, "--bogus"], "--bogus"),
+        (vec!["serve", root, "other"], "other"),
+        (vec!["enrol", root, "anna"], "device"),
+        (vec!["enrol", root, "anna", "phone"], "--address"),
+        (
+            vec!["enrol", root, "anna", "phone", "--address", "example.com"],
+            "addresses only",
+        ),
+        (
+            vec!["enrol", root, "anna", "phone", "--address", "192.0.2.1:0"],
+            "port",
+        ),
+        (
+            vec![
+                "enrol",
+                root,
+                "anna",
+                "phone",
+                "--address",
+                "192.0.2.1:99999",
+            ],
+            "port",
+        ),
+        (too_many, "8"),
+        (
+            vec!["enrol", root, "", "phone", "--address", "192.0.2.1"],
+            "name",
+        ),
+        (vec!["devices"], "archive directory"),
+        (vec!["devices", root, "extra"], "extra"),
+        (vec!["revoke", root, "anna"], "device"),
+        (vec!["revoke", root, "anna", "ghost"], "ghost"),
+    ];
+    for (args, word) in cases {
+        let ran = run(&args);
+        let sentence = one_sentence(&ran, &args);
+        assert!(
+            sentence.contains(word),
+            "{args:?}: {word:?} not in {sentence:?}"
+        );
+    }
+    // Without --address, the sentence gives an example.
+    let ran = run(&["enrol", root, "anna", "phone"]);
+    assert!(ran.err.contains("--address 192.168."), "{:?}", ran.err);
+}
+
+#[test]
+fn a_device_pairs_with_the_printed_code_syncs_is_listed_and_once_revoked_is_refused() {
+    let dir = fresh_dir("pair-sync-revoke");
+    let root = dir.join("archive");
+    let phone = dir.join("phone");
+    let (mut server, line, at) = serve(&root, "127.0.0.1:0");
+    assert_ne!(at.port(), 0, "{line}");
+    assert!(line.contains("0 devices paired"), "{line}");
+
+    // The code is made while the server runs, with the port it got; the
+    // phone types it at once.
+    let address = at.to_string();
+    let enrolled = run(&["enrol", path(&root), "anna", "phone", "--address", &address]);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    let code = code_in(&enrolled.out);
+    on_runtime(async {
+        let paired = within("the pairing", pair(&code, &phone, Settings::default()))
+            .await
+            .expect("paired");
+        assert!(matches!(paired, Paired::New(_)), "{paired:?}");
+        let record = paired.record();
+        assert_eq!(
+            (record.person(), record.device()),
+            (Some("anna"), Some("phone"))
+        );
+        syncs(&phone, &root, 1).await;
+    });
+    server.line_where("the pairing's line", |line| line == "paired anna/phone");
+    server.line_where("the connection's line", |line| {
+        line == "connected anna/phone"
+    });
+    server.line_where("its end's line", |line| line == "disconnected anna/phone");
+
+    let devices = run(&["devices", path(&root)]);
+    assert!(devices.status.success(), "{:?}", devices.err);
+    let key = Identity::load_or_make(&phone).unwrap().public().to_string();
+    let listed: Vec<&str> = devices.out.lines().collect();
+    assert_eq!(listed.len(), 1, "{:?}", devices.out);
+    let words: Vec<&str> = listed[0].split_whitespace().collect();
+    assert_eq!(words, ["anna", "phone", &key[..16]], "{:?}", listed[0]);
+
+    let revoked = run(&["revoke", path(&root), "anna", "phone"]);
+    assert!(revoked.status.success(), "{:?}", revoked.err);
+    assert_eq!(revoked.err, "");
+    on_runtime(async {
+        within("the refusal", async {
+            loop {
+                match connect_paired(&phone, Arc::new(Pictures(vec![])), Settings::default()).await
+                {
+                    Err(Closed::Refused) => break,
+                    // Not yet seen by the server: closed, and tried again.
+                    Ok(mut connection) => {
+                        connection.close();
+                        while let Some(event) = connection.next().await {
+                            if matches!(event, Event::Closed(_)) {
+                                break;
+                            }
+                        }
+                    }
+                    Err(other) => panic!("not refused: {other:?}"),
+                }
+            }
+        })
+        .await;
+        // Refused attempts print nothing.
+        for _ in 0..3 {
+            let refused =
+                connect_paired(&phone, Arc::new(Pictures(vec![])), Settings::default()).await;
+            assert!(
+                matches!(refused, Err(Closed::Refused)),
+                "{:?}",
+                refused.err()
+            );
+        }
+    });
+    let devices = run(&["devices", path(&root)]);
+    let words: Vec<&str> = devices.out.split_whitespace().collect();
+    assert_eq!(
+        words,
+        ["anna", "phone", &key[..16], "revoked"],
+        "{:?}",
+        devices.out
+    );
+
+    let rest = stops_on(server, "TERM");
+    for line in &rest {
+        assert!(
+            line.starts_with("connected ")
+                || line.starts_with("disconnected ")
+                || line.starts_with("stopp"),
+            "{line:?} in {rest:?}"
+        );
+    }
+}
+
+#[test]
+fn serve_on_a_directory_it_cannot_write_says_so_in_one_sentence() {
+    let dir = fresh_dir("unwritable");
+    let root = dir.join("archive");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+    let args = ["serve", path(&root), "--listen", "127.0.0.1:0"];
+    let ran = run(&args);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let sentence = one_sentence(&ran, &args);
+    assert!(sentence.contains("cannot write"), "{sentence}");
+}
+
+#[test]
+fn serve_on_a_port_taken_says_to_give_another_with_listen() {
+    let dir = fresh_dir("port-taken");
+    let root = dir.join("archive");
+    let taken = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let at = taken.local_addr().unwrap().to_string();
+    let args = ["serve", path(&root), "--listen", &at];
+    let ran = run(&args);
+    let sentence = one_sentence(&ran, &args);
+    assert!(
+        sentence.contains("taken") && sentence.contains("--listen"),
+        "{sentence}"
+    );
+    drop(taken);
+}
+
+#[test]
+fn serve_ends_within_5_seconds_of_sigint_and_of_sigterm_with_status_0() {
+    let dir = fresh_dir("signals");
+    let root = dir.join("archive");
+    let (server, _, _) = serve(&root, "127.0.0.1:0");
+    let rest = stops_on(server, "INT");
+    assert_eq!(rest.last().map(String::as_str), Some("stopped"), "{rest:?}");
+    let (server, _, _) = serve(&root, "127.0.0.1:0");
+    let rest = stops_on(server, "TERM");
+    assert_eq!(rest.last().map(String::as_str), Some("stopped"), "{rest:?}");
+}
+
+#[test]
+fn the_key_file_is_private_and_a_second_start_proves_the_same_key() {
+    let dir = fresh_dir("same-key");
+    let root = dir.join("archive");
+    let phone = dir.join("phone");
+    // The code is made before the server ever ran: enrol makes the key.
+    let at = format!("127.0.0.1:{}", free_port());
+    let enrolled = run(&["enrol", path(&root), "anna", "phone", "--address", &at]);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    let code = code_in(&enrolled.out);
+
+    let (server, _, listening) = serve(&root, &at);
+    assert_eq!(listening.to_string(), at);
+    let layout = Layout::open(&root).unwrap();
+    let key = layout.server_key();
+    let mode = fs::metadata(key).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "{key:?}");
+    let keys = key.parent().unwrap();
+    let mode = fs::metadata(keys).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "{keys:?}");
+    on_runtime(async {
+        within("the pairing", pair(&code, &phone, Settings::default()))
+            .await
+            .expect("paired with the key enrol made");
+        syncs(&phone, &root, 1).await;
+    });
+    stops_on(server, "TERM");
+
+    let (server, line, _) = serve(&root, &at);
+    assert!(line.contains("1 device paired"), "{line}");
+    // The phone's record pins the key and the address: it connects only
+    // if the server proves the same key.
+    on_runtime(syncs(&phone, &root, 2));
+    stops_on(server, "TERM");
+}
+
+#[test]
+fn serve_on_all_ipv6_addresses_takes_ipv4_too_where_the_system_allows() {
+    let dir = fresh_dir("dual-stack");
+    let root = dir.join("archive");
+    let phone = dir.join("phone");
+    let (server, line, at) = serve(&root, "[::]:0");
+    assert!(at.ip().is_unspecified() && at.is_ipv6(), "{line}");
+    if line.contains("IPv6 only") {
+        // The system keeps IPv6 sockets apart from IPv4: said, and done.
+        stops_on(server, "TERM");
+        return;
+    }
+    assert!(line.contains("IPv6 and IPv4"), "{line}");
+    let v4 = format!("127.0.0.1:{}", at.port());
+    let enrolled = run(&["enrol", path(&root), "anna", "phone", "--address", &v4]);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    let code = code_in(&enrolled.out);
+    on_runtime(async {
+        within("the pairing", pair(&code, &phone, Settings::default()))
+            .await
+            .expect("paired over IPv4");
+        syncs(&phone, &root, 1).await;
+    });
+    stops_on(server, "TERM");
+}

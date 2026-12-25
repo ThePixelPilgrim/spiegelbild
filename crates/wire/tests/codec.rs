@@ -1,6 +1,6 @@
 use spiegelbild_wire::{
-    Answer, Decoder, EncodeError, Hash, Hello, Limits, Message, Offer, Offered, ProtocolError,
-    Reason, Receipt, Refusal, UploadHeader, UploadHeaderReader, Want, Welcome,
+    Answer, Decoder, EncodeError, GivenUp, Hash, Hello, Limits, Message, Offer, Offered,
+    ProtocolError, Reason, Receipt, Refusal, UploadHeader, UploadHeaderReader, Want, Welcome,
 };
 
 /// The largest integer the wire carries: 2^62 - 1.
@@ -107,6 +107,8 @@ fn every_kind_of_message() -> Vec<Message> {
             picture: 10,
             reason: Reason::NotNow,
         }),
+        Message::GivenUp(GivenUp { picture: 0 }),
+        Message::GivenUp(GivenUp { picture: MAX }),
     ]
 }
 
@@ -252,6 +254,11 @@ fn the_bytes_of_each_message_are_pinned() {
                 reason: Reason::NotNow,
             }),
             vec![0x13, 2, 7, 4],
+        ),
+        (Message::GivenUp(GivenUp { picture: 7 }), vec![0x14, 1, 7]),
+        (
+            Message::GivenUp(GivenUp { picture: 300 }),
+            vec![0x14, 2, 0x41, 0x2c],
         ),
         (
             Message::Hello(Hello { version: MAX }),
@@ -422,7 +429,7 @@ fn a_string_that_is_not_utf8_is_refused() {
 
 #[test]
 fn an_unknown_type_is_refused() {
-    for kind in [0x00, 0x03, 0x0f, 0x14, 0xff] {
+    for kind in [0x00, 0x03, 0x0f, 0x15, 0xff] {
         assert_eq!(
             decoded(&[kind, 1, 1]),
             Err(ProtocolError::UnknownType(kind))
@@ -432,7 +439,8 @@ fn an_unknown_type_is_refused() {
 
 #[test]
 fn a_body_with_bytes_left_over_is_refused() {
-    let cases: [&[u8]; 4] = [
+    let cases: [&[u8]; 5] = [
+        &[0x14, 2, 7, 0],
         &[0x01, 2, 1, 0],
         &[0x12, 3, 1, 5, 6],
         &[0x13, 3, 7, 2, 0],
@@ -465,6 +473,8 @@ fn a_body_that_ends_inside_a_field_is_refused() {
         vec![0x01, 0],
         vec![0x01, 1, 0x40],
         vec![0x13, 1, 7],
+        vec![0x14, 0],
+        vec![0x14, 1, 0x40],
         vec![0x11, 3, 0, 1, 1],
         vec![0x12, 2, 1, 0x40],
         short_album,

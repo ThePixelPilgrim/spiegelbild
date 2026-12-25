@@ -14,8 +14,8 @@ mod varint;
 pub use decoder::{Decoder, UploadHeaderReader};
 pub use limits::Limits;
 pub use message::{
-    Answer, EncodeError, Hash, Hello, Message, Offer, Offered, ProtocolError, Reason, Receipt,
-    Refusal, UploadHeader, Want, Welcome,
+    Answer, EncodeError, GivenUp, Hash, Hello, Message, Offer, Offered, ProtocolError, Reason,
+    Receipt, Refusal, UploadHeader, Want, Welcome,
 };
 pub use server::{Began, Command, Filed, Finished, Found, Outcome, ServerSession, Write, Wrote};
 

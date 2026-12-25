@@ -137,6 +137,13 @@ pub struct Refusal {
     pub reason: Reason,
 }
 
+/// Device to server: the device gives the picture up; it will not finish
+/// its upload on this connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GivenUp {
+    pub picture: u64,
+}
+
 /// A control message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -146,6 +153,7 @@ pub enum Message {
     Want(Want),
     Receipt(Receipt),
     Refusal(Refusal),
+    GivenUp(GivenUp),
 }
 
 const HELLO: u8 = 0x01;
@@ -154,6 +162,7 @@ const OFFER: u8 = 0x10;
 const WANT: u8 = 0x11;
 const RECEIPT: u8 = 0x12;
 const REFUSAL: u8 = 0x13;
+const GIVEN_UP: u8 = 0x14;
 
 /// The fewest bytes of one offered picture: the hash and four one-byte fields.
 const SMALLEST_OFFERED: usize = 32 + 4;
@@ -210,6 +219,7 @@ impl Message {
             Message::Want(_) => WANT,
             Message::Receipt(_) => RECEIPT,
             Message::Refusal(_) => REFUSAL,
+            Message::GivenUp(_) => GIVEN_UP,
         }
     }
 
@@ -252,6 +262,7 @@ impl Message {
                 }
                 Ok(())
             }
+            Message::GivenUp(GivenUp { picture }) => varint::put(out, *picture),
             Message::Refusal(refusal) => {
                 varint::put(out, refusal.picture)?;
                 out.push(refusal.reason.byte());
@@ -352,6 +363,9 @@ pub(crate) fn decode_body(
             };
             Message::Refusal(Refusal { picture, reason })
         }
+        GIVEN_UP => Message::GivenUp(GivenUp {
+            picture: reader.int()?,
+        }),
         other => return Err(ProtocolError::UnknownType(other)),
     };
     if reader.remaining() > 0 {

@@ -31,11 +31,27 @@ const WAIT: Duration = Duration::from_secs(20);
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_spiegelbild");
 
-/// An empty directory below the build directory, never under /tmp.
+/// An empty directory below the build directory, never under /tmp, of
+/// this run of the tests: two runs at once (two agents in one tree) do not
+/// meet in one directory. The directories of runs that have ended are
+/// removed.
 fn fresh_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("program")
-        .join(name);
+    let runs = Path::new(env!("CARGO_TARGET_TMPDIR")).join("program");
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    SWEPT.call_once(|| {
+        for entry in fs::read_dir(&runs).into_iter().flatten().flatten() {
+            let ended = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("run-"))
+                .is_some_and(|pid| !Path::new("/proc").join(pid).exists());
+            if ended {
+                make_writable(&entry.path());
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    });
+    let dir = runs.join(format!("run-{}", std::process::id())).join(name);
     if dir.exists() {
         // A directory a test made unwritable is made writable to go.
         make_writable(&dir);
@@ -190,6 +206,17 @@ impl Drop for Child {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if thread::panicking() {
+            // What the child said, for the failed test's message.
+            while let Ok(line) = self.lines.recv_timeout(Duration::from_millis(200)) {
+                self.seen.push(line);
+            }
+            eprintln!(
+                "the child's output: {:?}; its errors: {:?}",
+                self.seen,
+                self.errors_now()
+            );
+        }
     }
 }
 
@@ -792,6 +819,106 @@ fn a_device_pairs_with_the_printed_code_syncs_is_listed_and_once_revoked_is_refu
     }
 }
 
+/// Waits until process `pid` waits for a lock (`/proc/locks` lists its
+/// waiters with `->`).
+fn waits_for_a_lock(pid: u32) {
+    let deadline = Instant::now() + WAIT;
+    let pid = pid.to_string();
+    loop {
+        let locks = fs::read_to_string("/proc/locks").unwrap();
+        if locks.lines().any(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            words.get(1) == Some(&"->") && words.get(5) == Some(&pid.as_str())
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server never waited for the lock"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_second_signal_while_the_server_stops_ends_it_at_once_with_status_0() {
+    let dir = fresh_dir("second-signal");
+    let root = dir.join("archive");
+    let phone = dir.join("phone");
+    let (mut server, _, at) = serve(&root, "127.0.0.1:0");
+    let address = at.to_string();
+    let enrolled = run(&["enrol", path(&root), "anna", "phone", "--address", &address]);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    let code = code_in(&enrolled.out);
+    // The operator's command holds the registry's lock: the pairing's
+    // look-up waits on it, and so does the runtime's shutdown, for a
+    // while.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(Layout::open(&root).unwrap().registry().join("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let pairing = thread::spawn(move || {
+        on_runtime(async { pair(&code, &phone, Settings::default()).await.is_ok() })
+    });
+    waits_for_a_lock(server.child.id());
+    server.signal("TERM");
+    server.line_where("the stop", |line| line.starts_with("stopping"));
+    let sent = Instant::now();
+    server.signal("TERM");
+    let (status, rest, errors) = server.ended_within(WAIT);
+    assert!(
+        sent.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        sent.elapsed()
+    );
+    assert!(status.success(), "{status:?}");
+    assert_eq!(errors, "");
+    assert_eq!(rest, ["stopped at once on a second signal"]);
+    drop(lock);
+    let _ = pairing.join();
+}
+
+#[test]
+fn a_fault_of_the_program_is_said_in_words_and_ends_it_with_status_101() {
+    let ran = run_with(&["--help"], &[("SPIEGELBILD_TEST_PANIC", "1")]);
+    assert_eq!(ran.status.code(), Some(101), "{:?}", ran.status);
+    let lines: Vec<&str> = ran.err.lines().collect();
+    assert_eq!(lines.len(), 2, "{:?}", ran.err);
+    assert!(
+        lines[0].starts_with("A fault of the program at ")
+            && lines[0].ends_with(
+                "ended what it was doing; if no 'stopped' line follows, the server goes on. \
+                 Please report it."
+            ),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(
+        lines[1],
+        "Spiegelbild stopped because of a fault of the program."
+    );
+    assert!(!ran.err.contains("panicked"), "{:?}", ran.err);
+}
+
+#[test]
+fn the_start_line_comes_first_and_a_damaged_registry_is_said_after_it() {
+    let dir = fresh_dir("damaged-registry");
+    let root = dir.join("archive");
+    let layout = Layout::open(&root).unwrap();
+    let person = layout.registry().join("devices").join("anna");
+    fs::create_dir_all(&person).unwrap();
+    fs::write(person.join("phone"), "not a device's file\n").unwrap();
+    let (mut server, line, _) = serve(&root, "127.0.0.1:0");
+    assert!(line.contains("0 devices paired"), "{line}");
+    let said = server.line_where("the registry's note", |line| {
+        line.starts_with("registry unreadable: ")
+    });
+    assert!(said.last().unwrap().contains("phone"), "{said:?}");
+    stops_on(server, "TERM");
+}
+
 #[test]
 fn serve_on_a_directory_it_cannot_write_says_so_in_one_sentence() {
     let dir = fresh_dir("unwritable");
@@ -838,9 +965,9 @@ fn the_key_file_is_private_and_a_second_start_proves_the_same_key() {
     let dir = fresh_dir("same-key");
     let root = dir.join("archive");
     let phone = dir.join("phone");
+    fs::create_dir(&root).unwrap();
     // The code is made before the server ever ran: enrol makes the key.
     let at = format!("127.0.0.1:{}", free_port());
-    fs::create_dir(&root).unwrap();
     let enrolled = run(&["enrol", path(&root), "anna", "phone", "--address", &at]);
     assert!(enrolled.status.success(), "{:?}", enrolled.err);
     let code = code_in(&enrolled.out);

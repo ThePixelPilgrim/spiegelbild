@@ -41,7 +41,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +50,7 @@ use spiegelbild_server::{Note, ServeError, Server, Settings, Step};
 use spiegelbild_transport::{KeyPair, PublicKey, fill_random};
 use spiegelbild_wire::{PairingCode, Secret};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::oneshot;
 
 const USAGE: &str = "\
 spiegelbild: a self-hosted photo and video backup for phones.
@@ -103,18 +104,25 @@ enum Exit {
 }
 
 fn main() -> ExitCode {
+    // A panic is a fault of the program: said in words, not as panic text.
+    // The server catches a panic of one connection and goes on; one that
+    // reaches `main` ends the program below.
     std::panic::set_hook(Box::new(|info| {
         let at = info
             .location()
             .map(|at| format!(" at {}:{}", at.file(), at.line()))
             .unwrap_or_default();
         say_err(&format!(
-            "A part of spiegelbild failed unexpectedly{at}, which is a fault of the program; \
-             please report it."
+            "A fault of the program{at} ended what it was doing; if no 'stopped' line follows, \
+             the server goes on. Please report it."
         ));
     }));
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    match run(&args) {
+    let Ok(ran) = std::panic::catch_unwind(|| run(&args)) else {
+        say_err("Spiegelbild stopped because of a fault of the program.");
+        return ExitCode::from(101);
+    };
+    match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(Exit::Help) => {
             let _ = io::stdout().write_all(USAGE.as_bytes());
@@ -136,6 +144,10 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[OsString]) -> Result<(), Exit> {
+    // A fault on demand, for the test of how one is told.
+    if std::env::var_os("SPIEGELBILD_TEST_PANIC").is_some() {
+        panic!("a fault for the tests");
+    }
     let Some(command) = args.first() else {
         return Err(Exit::Usage(None));
     };
@@ -338,7 +350,13 @@ fn serve(args: &[OsString]) -> Result<(), Exit> {
         .enable_all()
         .build()
         .map_err(|error| failed(format!("the server cannot start its runtime: {error}")))?;
-    let served = runtime.block_on(serving(&root, at, parsed.values("--listen").is_empty()));
+    let stop = catch_signals()?;
+    let served = runtime.block_on(serving(
+        &root,
+        at,
+        parsed.values("--listen").is_empty(),
+        stop,
+    ));
     runtime.shutdown_timeout(SHUTDOWN_WITHIN);
     if served.is_ok() {
         say("stopped");
@@ -346,14 +364,78 @@ fn serve(args: &[OsString]) -> Result<(), Exit> {
     served
 }
 
-async fn serving(root: &Path, at: SocketAddr, by_default: bool) -> Result<(), Exit> {
-    // Caught before the start line, so that a signal right after it stops
-    // the server and does not kill it.
-    let catch = |kind: SignalKind| {
-        signal(kind).map_err(|error| failed(format!("the server cannot catch signals: {error}")))
-    };
-    let mut interrupt = catch(SignalKind::interrupt())?;
-    let mut terminate = catch(SignalKind::terminate())?;
+/// Catches SIGINT and SIGTERM on a thread of their own, with a runtime of
+/// its own, so that they are heard through the whole stop, the shutdown of
+/// the server's runtime too: the first is told by the receiver, a second
+/// ends the process at once with status 0. Returns once both are caught,
+/// so that a signal right after the start line stops the server and does
+/// not kill it.
+fn catch_signals() -> Result<oneshot::Receiver<()>, Exit> {
+    let (ready, caught) = std::sync::mpsc::channel();
+    let (first, stop) = oneshot::channel();
+    let started = std::thread::Builder::new()
+        .name("spiegelbild-signals".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let catch = |kind| signal(kind);
+                let (mut interrupt, mut terminate) = match (
+                    catch(SignalKind::interrupt()),
+                    catch(SignalKind::terminate()),
+                ) {
+                    (Ok(interrupt), Ok(terminate)) => (interrupt, terminate),
+                    (Err(error), _) | (_, Err(error)) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                let _ = ready.send(Ok(()));
+                let mut first = Some(first);
+                loop {
+                    poll_fn(|cx| {
+                        if interrupt.poll_recv(cx).is_ready() || terminate.poll_recv(cx).is_ready()
+                        {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    match first.take() {
+                        Some(first) => {
+                            let _ = first.send(());
+                        }
+                        None => break,
+                    }
+                }
+                say("stopped at once on a second signal");
+                std::process::exit(0);
+            });
+        });
+    let cannot = |error: io::Error| failed(format!("the server cannot catch signals: {error}"));
+    started.map_err(cannot)?;
+    match caught.recv() {
+        Ok(Ok(())) => Ok(stop),
+        Ok(Err(error)) => Err(cannot(error)),
+        Err(_) => Err(failed("the server cannot catch signals")),
+    }
+}
+
+async fn serving(
+    root: &Path,
+    at: SocketAddr,
+    by_default: bool,
+    stop: oneshot::Receiver<()>,
+) -> Result<(), Exit> {
     let settings = Settings {
         stop_within: STOP_WITHIN,
         tell_arrivals: true,
@@ -368,14 +450,12 @@ async fn serving(root: &Path, at: SocketAddr, by_default: bool) -> Result<(), Ex
     )
     .map_err(|error| serve_failed(error, by_default))?;
     say(&start_line(root, &server));
-    poll_fn(|cx| {
-        if interrupt.poll_recv(cx).is_ready() || terminate.poll_recv(cx).is_ready() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
+    // What the server told while it started comes after the start line.
+    for line in lock(&HELD).take().unwrap_or_default() {
+        say(&line);
+    }
+    // A closed sender (the signals' thread gone) stops the server too.
+    let _ = stop.await;
     say("stopping: the connections are closed");
     let _ = tokio::time::timeout(STOP_ALL_WITHIN, server.stop()).await;
     Ok(())
@@ -439,7 +519,17 @@ fn start_line(root: &Path, server: &Server) -> String {
     line
 }
 
-/// The server's notes, one line each.
+/// The lines of notes told before the start line, held until it is out:
+/// `Some` until then.
+static HELD: Mutex<Option<Vec<String>>> = Mutex::new(Some(Vec::new()));
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The server's notes, one line each; before the start line, held.
 fn tell(note: Note) {
     let line = match note {
         Note::Connected { device } => format!("connected {}", name(&device)),
@@ -475,7 +565,11 @@ fn tell(note: Note) {
             if sessions == 1 { "" } else { "s" }
         ),
     };
-    say(&line);
+    let mut held = lock(&HELD);
+    match held.as_mut() {
+        Some(held) => held.push(line),
+        None => say(&line),
+    }
 }
 
 fn name(device: &DeviceId) -> String {

@@ -423,10 +423,23 @@ impl Server {
     fn admit_next(&self) -> tokio::task::JoinHandle<Result<Admitted, NotAdmitted>> {
         let end = self.end.clone();
         let endpoint = self.endpoint.clone();
-        tokio::spawn(async move {
-            let incoming = endpoint.accept().await.expect("the endpoint is open");
-            end.admit(incoming).await
-        })
+        tokio::spawn(async move { admit_through_retries(&end, &endpoint).await.1 })
+    }
+}
+
+/// Admits the next attempt, taking the next one again after each Retry, as
+/// the server's accept loop does; with the count of Retries.
+async fn admit_through_retries(
+    end: &ServerEnd,
+    endpoint: &quinn::Endpoint,
+) -> (usize, Result<Admitted, NotAdmitted>) {
+    let mut retries = 0;
+    loop {
+        let incoming = endpoint.accept().await.expect("the endpoint is open");
+        match end.admit(incoming).await {
+            Err(NotAdmitted::Retried) => retries += 1,
+            other => return (retries, other),
+        }
     }
 }
 
@@ -815,7 +828,7 @@ fn no_more_handshakes_than_allowed_are_in_progress_and_a_freed_place_is_given_ag
             at,
             Devices::new(vec![device.public()], false),
             &Limits::default(),
-            |end| end.with_handshake_bounds(1, WAIT * 2),
+            |end| end.with_handshake_bounds(1, Duration::from_secs(10)),
         );
         let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("the device's end");
         let endpoint = device_endpoint(at);
@@ -828,8 +841,9 @@ fn no_more_handshakes_than_allowed_are_in_progress_and_a_freed_place_is_given_ag
         let admission = server.admit_next();
         let connect = within("the connect", end.connect(&endpoint, server.addr())).await;
         assert!(
-            connect.is_err(),
-            "no second handshake while one is in progress"
+            matches!(connect, Err(ConnectFailed::Busy)),
+            "no second handshake while one is in progress: {:?}",
+            connect.err()
         );
         let refused = refusal(admission).await;
         assert!(matches!(refused, NotAdmitted::Busy), "refused: {refused:?}");
@@ -913,6 +927,194 @@ fn a_sync_session_holds_twice_uploads_full_streams_unread_and_more_flows_once_re
             .expect("read");
         assert_eq!(got.len(), 17 * MIB, "all arrived");
         assert!(got[..MIB].iter().all(|&b| b == 1) && got[MIB..].iter().all(|&b| b == 2));
+    });
+}
+
+/// The first datagram a device sends to `at`'s address when it connects:
+/// its Initial, caught by a socket that never answers.
+async fn a_first_initial(at: SocketAddr, server_key: PublicKey) -> Vec<u8> {
+    let catcher = std::net::UdpSocket::bind(SocketAddr::new(at.ip(), 0)).expect("a socket");
+    catcher.set_read_timeout(Some(WAIT)).expect("a timeout");
+    let to = catcher.local_addr().expect("its address");
+    let device = KeyPair::generate().expect("a key");
+    let end = DeviceEnd::new(&device, server_key, Protocol::Sync).expect("an end");
+    let endpoint = device_endpoint(at);
+    let connecting = tokio::spawn(async move {
+        let _ = end.connect(&endpoint, to).await;
+    });
+    let initial = tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; 2048];
+        let (n, _) = catcher
+            .recv_from(&mut buf)
+            .expect("an Initial within the wait");
+        buf.truncate(n);
+        buf
+    })
+    .await
+    .expect("the catcher ran");
+    connecting.abort();
+    initial
+}
+
+#[test]
+fn an_attempt_from_an_unproven_address_gets_a_retry_and_takes_no_place() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::bounded(
+            at,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+            |end| end.with_handshake_bounds(1, Duration::from_secs(10)),
+        );
+        // A peer that sends Initials and never answers, as from an address
+        // it does not hold.
+        let initial = a_first_initial(at, server.key).await;
+        let spoofer = std::net::UdpSocket::bind(SocketAddr::new(at.ip(), 0)).expect("a socket");
+        for n in 0..3 {
+            spoofer.send_to(&initial, server.addr()).expect("sent");
+            let incoming = within("the attempt", server.endpoint.accept())
+                .await
+                .expect("the endpoint is open");
+            let answer = within("the server's admission", server.end.admit(incoming)).await;
+            assert!(
+                matches!(answer, Err(NotAdmitted::Retried)),
+                "attempt {n} is answered with a Retry: {:?}",
+                answer.err()
+            );
+        }
+        // The one place is free: a real device is admitted.
+        let admission = server.admit_next();
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("an end");
+        let endpoint = device_endpoint(at);
+        within("the connect", end.connect(&endpoint, server.addr()))
+            .await
+            .expect("the device connects");
+        let admitted = within("the admission", admission).await.expect("ran");
+        assert!(admitted.is_ok(), "admitted: {:?}", admitted.err());
+    });
+}
+
+#[test]
+fn a_device_connects_through_the_retry_without_knowing() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::new(
+            at,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+        );
+        let (end_s, endpoint_s) = (server.end.clone(), server.endpoint.clone());
+        let admission =
+            tokio::spawn(async move { admit_through_retries(&end_s, &endpoint_s).await });
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("an end");
+        let endpoint = device_endpoint(at);
+        within("the connect", end.connect(&endpoint, server.addr()))
+            .await
+            .expect("the device connects");
+        let (retries, admitted) = within("the admission", admission).await.expect("ran");
+        assert_eq!(retries, 1, "the first attempt was answered with a Retry");
+        assert!(admitted.is_ok(), "then admitted: {:?}", admitted.err());
+    });
+}
+
+#[test]
+fn no_more_than_four_handshakes_are_in_progress_from_one_address() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::new(
+            at,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+        );
+        let mut stalled = Vec::new();
+        let mut admissions = Vec::new();
+        for _ in 0..4 {
+            admissions.push(server.admit_next());
+            let mut one = foreign::Stalled::start(server.addr());
+            one.stalls().await;
+            stalled.push(one);
+        }
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("an end");
+        let endpoint = device_endpoint(at);
+        let admission = server.admit_next();
+        let connect = within("the fifth connect", end.connect(&endpoint, server.addr())).await;
+        assert!(
+            matches!(connect, Err(ConnectFailed::Busy)),
+            "the fifth from one address is told busy: {:?}",
+            connect.err()
+        );
+        let refused = refusal(admission).await;
+        assert!(matches!(refused, NotAdmitted::Busy), "{refused:?}");
+
+        stalled[0].release();
+        let _ = within("the released one's admission", admissions.remove(0)).await;
+        let admission = server.admit_next();
+        within("the connect", end.connect(&endpoint, server.addr()))
+            .await
+            .expect("a place was given back");
+        let admitted = within("the admission", admission).await.expect("ran");
+        assert!(admitted.is_ok(), "admitted: {:?}", admitted.err());
+    });
+}
+
+#[test]
+fn a_place_is_given_back_after_a_handshake_timed_out_or_was_refused() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::bounded(
+            at,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+            |end| end.with_handshake_bounds(1, Duration::from_millis(300)),
+        );
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("an end");
+        let endpoint = device_endpoint(at);
+
+        let admission = server.admit_next();
+        let mut stalled = foreign::Stalled::start(server.addr());
+        stalled.stalls().await;
+        let refused = refusal(admission).await;
+        assert!(matches!(refused, NotAdmitted::TimedOut), "{refused:?}");
+        stalled.release();
+        admit_one(&server, &end, &endpoint).await;
+
+        let stranger = KeyPair::generate().expect("a key");
+        let stranger_end = DeviceEnd::new(&stranger, server.key, Protocol::Sync).expect("an end");
+        let admission = server.admit_next();
+        let _ = within(
+            "the stranger",
+            stranger_end.connect(&endpoint, server.addr()),
+        )
+        .await;
+        let refused = refusal(admission).await;
+        assert!(matches!(refused, NotAdmitted::Handshake), "{refused:?}");
+        admit_one(&server, &end, &endpoint).await;
+    });
+}
+
+/// Connects `end` and sees it admitted.
+async fn admit_one(server: &Server, end: &DeviceEnd, endpoint: &quinn::Endpoint) {
+    let admission = server.admit_next();
+    within("the connect", end.connect(endpoint, server.addr()))
+        .await
+        .expect("the device connects");
+    let admitted = within("the admission", admission).await.expect("ran");
+    assert!(admitted.is_ok(), "admitted: {:?}", admitted.err());
+}
+
+#[test]
+fn handshake_bounds_only_tighten_and_never_reach_zero() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::bounded(
+            at,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+            |end| end.with_handshake_bounds(0, Duration::ZERO),
+        );
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("an end");
+        let endpoint = device_endpoint(at);
+        admit_one(&server, &end, &endpoint).await;
     });
 }
 

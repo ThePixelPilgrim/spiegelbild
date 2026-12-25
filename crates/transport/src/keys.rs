@@ -84,6 +84,38 @@ fn part_writer(name: &std::ffi::OsStr, key: &std::ffi::OsStr) -> Option<u32> {
     pid.parse().ok()
 }
 
+/// A new part file beside the key at `path`, made by this call: a name of
+/// this writer's own (`<key>.<pid>.<n>.part`), so that two writers never
+/// share one. A file of that name already there (a part left by an earlier
+/// process with the same id, as pid 1 in a container) is not touched: the
+/// next number is taken, a few times.
+fn new_part(path: &Path) -> io::Result<(PathBuf, File)> {
+    const TRIES: usize = 16;
+    let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
+    for _ in 0..TRIES {
+        let mut part = path.as_os_str().to_owned();
+        part.push(format!(
+            ".{}.{}.part",
+            std::process::id(),
+            PART_NUMBER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let part = PathBuf::from(part);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&part)
+        {
+            Ok(file) => return Ok((part, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(format!(
+        "{TRIES} part files of this process's id are already there: {last}"
+    )))
+}
+
 /// Gives a written part file the key's name.
 type Link = fn(&Path, &Path) -> io::Result<()>;
 
@@ -198,10 +230,18 @@ impl KeyPair {
     /// and of two writers at once the second is told [`KeyError::Exists`]:
     /// across processes where a hard link may be made (the server), and
     /// within one process where it may not (Android forbids apps to make
-    /// one; the part is then renamed under a lock of this process).
-    /// If only the directory's flush fails afterwards, the key is in place
-    /// and [`KeyError::NotFlushed`] says so. Parts other writers left are
-    /// not touched.
+    /// one; the part is then renamed under a lock of this process). On a
+    /// file system without hard links the guarantee across processes does
+    /// not hold. If only the directory's flush fails afterwards, the key is
+    /// in place and [`KeyError::NotFlushed`] says so.
+    ///
+    /// **Parts beside the key.** The part this call makes is removed however
+    /// it ends; a file this call did not make is never removed by it, except
+    /// by this rule: a part `<key>.<pid>.<n>.part` whose process id is not
+    /// this process's and has no entry in `/proc` is a writer's that is gone,
+    /// and is removed (nothing is removed where `/proc` cannot be seen). A
+    /// part carrying this process's own id is left, as another thread's may
+    /// be in progress; the next part number is taken instead.
     pub fn write_new(&self, path: &Path) -> Result<(), KeyError> {
         self.write_new_with(path, |part, key| fs::hard_link(part, key))
     }
@@ -223,21 +263,8 @@ impl KeyPair {
             .create(dir)
             .map_err(io_error)?;
         remove_gone_parts(path);
-        // A part name of this writer's own, so that two writers never share
-        // one, and a part another writer left is not touched.
-        let mut part = path.as_os_str().to_owned();
-        part.push(format!(
-            ".{}.{}.part",
-            std::process::id(),
-            PART_NUMBER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let part = PathBuf::from(part);
+        let (part, mut file) = new_part(path).map_err(io_error)?;
         let written = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&part)?;
             file.write_all(&self.pkcs8)?;
             file.sync_all()?;
             drop(file);
@@ -255,11 +282,13 @@ impl KeyPair {
                 linked => linked,
             }
         })();
-        // The part is let go in every case; one that cannot be removed holds
-        // a copy of the key beside it, in a file of the same mode.
+        // The part this call made is let go in every case; one that cannot
+        // be removed holds a copy of the key beside it, in a file of the
+        // same mode.
         let _ = fs::remove_file(&part);
         match written {
             Ok(()) => {}
+            // Only the link or the rename says "exists" here: a key is there.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(KeyError::Exists {
                     path: path.to_path_buf(),

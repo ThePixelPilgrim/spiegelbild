@@ -18,11 +18,11 @@
 //! stream's credit back when it is freed, so the one bidirectional stream
 //! of either protocol is one at a time, not one in all.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
@@ -53,6 +53,13 @@ const MOST_UPLOADS: usize = 512;
 const MOST_HANDSHAKES: usize = 64;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 
+/// The most handshakes in progress from one IPv4 address or IPv6 /64, so
+/// that one peer cannot take every place.
+const MOST_PER_PREFIX: usize = 4;
+
+/// The shortest deadline tests may set.
+const LEAST_DEADLINE: Duration = Duration::from_millis(200);
+
 /// The connection's receive window before admission and under pairing.
 const SMALL_WINDOW: u64 = 4 * 1024;
 
@@ -72,7 +79,7 @@ pub struct ServerEnd {
     judge: Arc<dyn Judge>,
     limits: Limits,
     /// Handshakes in progress, shared by every clone of this end.
-    in_progress: Arc<AtomicUsize>,
+    in_progress: Arc<Mutex<InProgress>>,
     most_handshakes: usize,
     deadline: Duration,
 }
@@ -111,17 +118,20 @@ impl ServerEnd {
             config,
             judge,
             limits: *limits,
-            in_progress: Arc::new(AtomicUsize::new(0)),
+            in_progress: Arc::new(Mutex::new(InProgress::default())),
             most_handshakes: MOST_HANDSHAKES,
             deadline: HANDSHAKE_DEADLINE,
         })
     }
 
     /// This end with at most `most` handshakes in progress at once, each
-    /// given up after `deadline`.
+    /// given up after `deadline`; for tests. The bounds only tighten: each
+    /// is held between its least (1 handshake, 200 ms) and its default (64,
+    /// 10 seconds).
+    #[doc(hidden)]
     pub fn with_handshake_bounds(mut self, most: usize, deadline: Duration) -> ServerEnd {
-        self.most_handshakes = most;
-        self.deadline = deadline;
+        self.most_handshakes = most.clamp(1, MOST_HANDSHAKES);
+        self.deadline = deadline.clamp(LEAST_DEADLINE, HANDSHAKE_DEADLINE);
         self
     }
 
@@ -148,7 +158,20 @@ impl ServerEnd {
     /// quinn's own calls), so that a peer must show it receives at its
     /// address before the server does the handshake's cryptography.
     pub async fn admit(&self, incoming: quinn::Incoming) -> Result<Admitted, NotAdmitted> {
-        let Some(_place) = Place::take(&self.in_progress, self.most_handshakes) else {
+        // An attempt from an address not yet proven is answered with a
+        // Retry and takes no place: a peer that cannot receive at the
+        // address it names holds nothing. A device follows the Retry by
+        // itself, and its next attempt is proven. (quinn issues no tokens
+        // that would prove an address ahead here: without its `bloom`
+        // feature it sends none, so every first attempt is retried.)
+        if !incoming.remote_address_validated() {
+            if let Err(cannot) = incoming.retry() {
+                cannot.into_incoming().ignore();
+            }
+            return Err(NotAdmitted::Retried);
+        }
+        let prefix = Prefix::of(incoming.remote_address().ip());
+        let Some(_place) = Place::take(&self.in_progress, prefix, self.most_handshakes) else {
             incoming.refuse();
             return Err(NotAdmitted::Busy);
         };
@@ -176,24 +199,77 @@ impl ServerEnd {
     }
 }
 
+/// The handshakes in progress: in all, and per address prefix.
+#[derive(Default)]
+struct InProgress {
+    total: usize,
+    per_prefix: HashMap<Prefix, usize>,
+}
+
+/// An IPv4 address, or the /64 an IPv6 address is in: what one peer can
+/// be taken to hold.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Prefix {
+    V4([u8; 4]),
+    V6([u8; 8]),
+}
+
+impl Prefix {
+    fn of(ip: IpAddr) -> Prefix {
+        match ip {
+            IpAddr::V4(v4) => Prefix::V4(v4.octets()),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Prefix::V4(v4.octets()),
+                None => {
+                    let mut net = [0u8; 8];
+                    net.copy_from_slice(&v6.octets()[..8]);
+                    Prefix::V6(net)
+                }
+            },
+        }
+    }
+}
+
 /// One of the places for handshakes in progress, given back however
 /// `admit` ends.
-struct Place<'a>(&'a AtomicUsize);
+struct Place<'a> {
+    in_progress: &'a Mutex<InProgress>,
+    prefix: Prefix,
+}
 
 impl<'a> Place<'a> {
-    fn take(in_progress: &'a AtomicUsize, most: usize) -> Option<Place<'a>> {
-        in_progress
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
-                (taken < most).then_some(taken + 1)
-            })
-            .ok()
-            .map(|_| Place(in_progress))
+    /// A place, if fewer than `most` handshakes are in progress in all and
+    /// fewer than `MOST_PER_PREFIX` from `prefix`.
+    fn take(in_progress: &'a Mutex<InProgress>, prefix: Prefix, most: usize) -> Option<Place<'a>> {
+        let mut now = in_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let from_prefix = now.per_prefix.get(&prefix).copied().unwrap_or(0);
+        if now.total >= most || from_prefix >= MOST_PER_PREFIX {
+            return None;
+        }
+        now.total += 1;
+        now.per_prefix.insert(prefix, from_prefix + 1);
+        Some(Place {
+            in_progress,
+            prefix,
+        })
     }
 }
 
 impl Drop for Place<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut now = self
+            .in_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        now.total = now.total.saturating_sub(1);
+        if let Some(count) = now.per_prefix.get_mut(&self.prefix) {
+            *count -= 1;
+            if *count == 0 {
+                now.per_prefix.remove(&self.prefix);
+            }
+        }
     }
 }
 
@@ -237,6 +313,10 @@ pub enum NotAdmitted {
     /// The handshake did not finish by the deadline; the attempt is
     /// dropped.
     TimedOut,
+    /// The attempt came from an address not yet proven; it was answered
+    /// with a Retry, which a device follows by itself as a new attempt.
+    /// Nothing to report.
+    Retried,
 }
 
 impl fmt::Display for NotAdmitted {
@@ -246,6 +326,7 @@ impl fmt::Display for NotAdmitted {
             NotAdmitted::Refused => write!(f, "the key does not fit the protocol asked for"),
             NotAdmitted::Busy => write!(f, "too many handshakes are in progress"),
             NotAdmitted::TimedOut => write!(f, "the handshake did not finish in time"),
+            NotAdmitted::Retried => write!(f, "the attempt was answered with a retry"),
         }
     }
 }
@@ -310,6 +391,9 @@ pub enum ConnectFailed {
     Refused,
     /// The peer did not prove the server key this device knows.
     NotTheServer,
+    /// The server refused the attempt because too many are in progress at
+    /// once; trying again shortly may succeed.
+    Busy,
     /// The connection could not be made or was lost, for another reason.
     Lost(String),
 }
@@ -332,6 +416,13 @@ impl From<ConnectionError> for ConnectFailed {
             ConnectionError::ConnectionClosed(ref close) if is_tls_alert(close.error_code) => {
                 ConnectFailed::Refused
             }
+            // The server refused the attempt before its handshake: too many
+            // are in progress.
+            ConnectionError::ConnectionClosed(ref close)
+                if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED =>
+            {
+                ConnectFailed::Busy
+            }
             ConnectionError::ApplicationClosed(ref close) if close.error_code == REFUSED => {
                 ConnectFailed::Refused
             }
@@ -344,6 +435,10 @@ impl fmt::Display for ConnectFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConnectFailed::Refused => write!(f, "the server refused this device"),
+            ConnectFailed::Busy => write!(
+                f,
+                "the server is busy with too many connections at once; try again shortly"
+            ),
             ConnectFailed::NotTheServer => write!(
                 f,
                 "the peer did not prove the server's key; it is not the server this device was paired with"

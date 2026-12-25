@@ -126,10 +126,7 @@ pub(crate) fn start(
                     )
                 }));
                 if ran.is_err() {
-                    connection.close(
-                        VarInt::from_u32(close::SERVER_FAULT),
-                        b"the server failed on this connection",
-                    );
+                    close_as_fault(&connection);
                 }
                 drop(keep);
                 let _ = catch_unwind(AssertUnwindSafe(|| sink(Note::Ended { device })));
@@ -370,6 +367,24 @@ struct Driver<'a> {
     lanes: BTreeMap<u64, Lane>,
 }
 
+/// Closes the connection as a fault of the server if dropped in a panic.
+struct CloseOnPanic<'a>(&'a quinn::Connection);
+
+impl Drop for CloseOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            close_as_fault(self.0);
+        }
+    }
+}
+
+fn close_as_fault(connection: &quinn::Connection) {
+    connection.close(
+        VarInt::from_u32(close::SERVER_FAULT),
+        b"the server failed on this connection",
+    );
+}
+
 fn run(
     mut received: UnboundedReceiver<Input>,
     connection: &quinn::Connection,
@@ -399,6 +414,9 @@ fn run(
         control_go: None,
         lanes: BTreeMap::new(),
     };
+    // Dropped before the driver: a panic closes the connection before the
+    // control writer is let go, which would end the stream as if done.
+    let _fault = CloseOnPanic(connection);
     loop {
         // All senders gone: the runtime is gone, and so is the connection.
         let input = received.blocking_recv().unwrap_or(Input::Gone);

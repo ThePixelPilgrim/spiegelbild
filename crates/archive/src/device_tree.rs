@@ -62,12 +62,15 @@ pub fn link_device_entry(
         .expect("an entry is named from UTF-8");
     let noted = noted.unwrap_or(DeviceNote {
         lines: Vec::new(),
-        ended: true,
+        tail: Vec::new(),
     });
     let mut text = String::new();
-    if !noted.lines.iter().any(|noted| noted == line) {
-        // A torn tail stays a line of its own, also when it equals this one.
-        if !noted.ended {
+    if noted.tail == line.as_bytes() {
+        // The torn tail is this line without its break: only the break.
+        text.push('\n');
+    } else if !noted.lines.iter().any(|noted| noted == line) {
+        // Any other torn tail stays a line of its own.
+        if !noted.tail.is_empty() {
             text.push('\n');
         }
         text.push_str(line);
@@ -126,11 +129,11 @@ pub fn device_entries(layout: &Layout, hash: &ContentHash) -> io::Result<Vec<Pat
 }
 
 /// The lines of a note of device entries: the part up to its last line
-/// break. What follows it is a torn line, a line a crash cut short: it is
-/// neither read nor compared, and `ended` is false.
+/// break. What follows it is `tail`, a torn line a crash cut short: it is
+/// never read as a place, and empty when the note ends in a line break.
 struct DeviceNote {
     lines: Vec<String>,
-    ended: bool,
+    tail: Vec<u8>,
 }
 
 /// The note of device entries. No note is `None`; a note that cannot be read,
@@ -167,6 +170,6 @@ fn read_device_note(note: &Path) -> io::Result<Option<DeviceNote>> {
     }
     Ok(Some(DeviceNote {
         lines,
-        ended: whole == bytes.len(),
+        tail: bytes[whole..].to_vec(),
     }))
 }

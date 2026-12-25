@@ -497,7 +497,7 @@ fn a_line_a_crash_cut_inside_a_character_is_a_torn_line_and_no_error() {
 }
 
 #[test]
-fn a_torn_line_equal_to_the_wanted_line_is_followed_by_the_whole_line() {
+fn a_torn_line_equal_to_the_wanted_line_is_ended_and_noted_once() {
     let root = common::fresh_dir("device-note-torn-same");
     let layout = Layout::open(&root).unwrap();
     let hash = store(&layout, b"a picture");
@@ -517,10 +517,13 @@ fn a_torn_line_equal_to_the_wanted_line_is_followed_by_the_whole_line() {
     )
     .unwrap();
 
-    let lines = common::device_note_lines(&layout, &hash);
     assert_eq!(
-        lines.last().map(String::as_str),
-        Some("christoph/pixel-9/Camera/IMG_1.jpg")
+        common::device_note_lines(&layout, &hash),
+        ["christoph/pixel-9/Camera/IMG_1.jpg"]
+    );
+    assert_eq!(
+        device_entries(&layout, &hash).unwrap(),
+        [PathBuf::from("christoph/pixel-9/Camera/IMG_1.jpg")]
     );
 }
 

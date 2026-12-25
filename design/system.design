@@ -57,6 +57,11 @@ rule one_wire_code
   binds Pairing, ServerLink, Uploader, SyncLedger, DeviceRegistry, Gate, Reception, Receiver, Confirmation
   see ARCH_D10, ARCH_P1
 
+rule talk_without_io
+  "what the two ends say to each other and what each does with what it hears is decided by code that reads no socket, no file and no clock; the connection, the disk and the media store are reached by a driver that carries out what that code asks for and decides nothing"
+  binds Uploader, SyncLedger, Reception, Receiver, Confirmation
+  see ARCH_D14
+
 rule one_connection
   "a device and the server talk over one encrypted connection per run, which carries the offers, the answers, the bytes of many contents side by side and the receipts"
   binds ServerLink, Uploader, Gate, Reception, Receiver, Confirmation

@@ -43,6 +43,9 @@ decision ARCH_D12 @origin("user") "it works out of the box: installing and start
 decision ARCH_D13 @origin("user") "the places of a content's entries are noted beside the stored content from the start, so that a later use that needs them all reads no whole tree"
   see "docs/decisions.md#ARCH_D13"
 
+decision ARCH_D14 @origin("user") "what the two ends say to each other is decided by code that does no input or output, so that every exchange is verified by tests without a network"
+  see "docs/decisions.md#ARCH_D14"
+
 decision ARCH_P1 @origin("proposal") @agreed("2026-12-24") "one QUIC connection with a binary framing of our own, both ends proven by keys fixed at pairing, ended by the server itself"
   see "docs/decisions.md#ARCH_P1"
 

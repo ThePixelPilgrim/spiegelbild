@@ -170,6 +170,24 @@ stay the truth; a noted place counts only where the tree holds this
 content there, and lost notes are built from the trees again. No use
 reads the notes yet; the archive still only grows (ARCH_D2).
 
+## ARCH_D14
+
+**The communication is verified without input or output.** What the phone
+and the server say to each other, and what each does with what it hears,
+is decided by code that reads no socket, no file and no clock: it is
+given what arrived and says what is to be sent and done. Tests then run
+whole exchanges in memory, also the broken ones (a connection cut at any
+byte, a lost receipt, two devices with one content), without a network.
+
+Source: user, 2026-12-25: "Abstract it enough such that sans io tests can
+be written that verify the communication"
+
+Reading of the session: both ends of the protocol are state machines in
+the one wire crate (ARCH_D10, rule `one_wire_code`). The connection, the
+disk and the media store are reached by a thin driver around each machine
+that carries out what the machine asks for and reports the result; the
+driver decides nothing. QUIC (ARCH_P1) is such a driver.
+
 ## ARCH_P1
 
 **Proposal: one QUIC connection with a binary framing of our own, both ends

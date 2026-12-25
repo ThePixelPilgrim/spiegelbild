@@ -450,37 +450,84 @@ fn a_command_run_as_another_user_than_the_archive_s_is_refused_with_who_owns_it(
     let root = dir.join("archive");
     Layout::open(&root).unwrap();
     let (uid, name) = own_user();
-    // The program is told it runs as another user (a seam for tests).
+    // The program is told the files it makes get another owner than the
+    // archive's (a seam for tests: the owner its probe is taken to have).
     let other = (uid + 1).to_string();
     let env = [("SPIEGELBILD_TEST_UID", other.as_str())];
     let before = listing(&root);
     let root = path(&root);
+    // Each command that writes; `devices` writes nothing and compares
+    // nothing.
     for args in [
         vec!["serve", root, "--listen", "127.0.0.1:0"],
         vec!["enrol", root, "anna", "phone", "--address", "192.0.2.7"],
-        vec!["devices", root],
         vec!["revoke", root, "anna", "phone"],
     ] {
         let ran = run_with(&args, &env);
         let sentence = one_sentence(&ran, &args);
+        let shown = name.clone().unwrap_or_else(|| format!("uid {uid}"));
         assert!(
-            sentence.starts_with(&format!("This archive belongs to another user (uid {uid})")),
+            sentence.starts_with(&format!("This archive belongs to another user ({shown})")),
             "{sentence}"
         );
-        let user = name.clone().unwrap_or_else(|| format!("#{uid}"));
+        let user = name.clone().unwrap_or_else(|| format!("'#{uid}'"));
         assert!(
-            sentence.contains(&format!("sudo -u {user} spiegelbild {}", args[0])),
+            sentence.contains(&format!(
+                "for example: sudo -u {user} spiegelbild {}",
+                args[0]
+            )),
             "{sentence}"
         );
     }
     assert_eq!(listing(Path::new(root)), before, "a refused command wrote");
-    // As its own user, the same command goes on.
+    let ran = run_with(&["devices", root], &env);
+    assert!(ran.status.success(), "{:?}", ran.err);
+    // As the archive's own user, a command that writes goes on.
     let own = uid.to_string();
     let ran = run_with(
-        &["devices", root],
+        &["enrol", root, "anna", "phone", "--address", "192.0.2.7"],
         &[("SPIEGELBILD_TEST_UID", own.as_str())],
     );
     assert!(ran.status.success(), "{:?}", ran.err);
+}
+
+#[test]
+fn an_archive_this_user_may_not_look_into_is_told_as_another_user_s() {
+    let dir = fresh_dir("not-looked-into");
+    let root = dir.join("archive");
+    Layout::open(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&root).is_ok() {
+        // This user looks into a directory of mode 000 (root).
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: a directory of mode 000 can still be read by this user");
+        return;
+    }
+    let at = path(&root);
+    let runs: Vec<(Vec<&str>, Ran)> = [
+        vec!["serve", at, "--listen", "127.0.0.1:0"],
+        vec!["enrol", at, "anna", "phone", "--address", "192.0.2.7"],
+        vec!["devices", at],
+        vec!["revoke", at, "anna", "phone"],
+    ]
+    .into_iter()
+    .map(|args| {
+        let ran = run(&args);
+        (args, ran)
+    })
+    .collect();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    for (args, ran) in &runs {
+        let sentence = one_sentence(ran, args);
+        assert!(
+            sentence.starts_with("This archive belongs to another user ("),
+            "{args:?}: {sentence}"
+        );
+        assert!(
+            sentence.contains(&format!("spiegelbild {}", args[0])),
+            "{sentence}"
+        );
+    }
 }
 
 #[test]

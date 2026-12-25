@@ -38,7 +38,7 @@ use std::fs;
 use std::future::poll_fn;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -346,7 +346,7 @@ fn serve(args: &[OsString]) -> Result<(), Exit> {
             ))));
         }
     };
-    same_user(&root, "serve")?;
+    same_owner(&root, "serve")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -620,7 +620,7 @@ fn enrol(args: &[OsString]) -> Result<(), Exit> {
         .iter()
         .map(|text| address(text, false).and_then(|at| reachable(text, at)))
         .collect::<Result<Vec<_>, _>>()?;
-    same_user(directory(&root)?, "enrol")?;
+    same_owner(directory(&root)?, "enrol")?;
     let layout = Layout::open(&root).map_err(failed)?;
     // The key `serve` makes at its first start, made here if this runs
     // first: of two processes that make it at once, both end with the one
@@ -651,7 +651,7 @@ fn enrol(args: &[OsString]) -> Result<(), Exit> {
 
 fn devices(args: &[OsString]) -> Result<(), Exit> {
     let parsed = parse("devices", DEVICES, args, &["<archive directory>"], &[])?;
-    let layout = existing(&PathBuf::from(&parsed.places[0]), "devices")?;
+    let layout = existing(&PathBuf::from(&parsed.places[0]), "devices", false)?;
     let (mut devices, bad) = spiegelbild_server::list_readable(&layout).map_err(failed)?;
     devices.sort_by(|a, b| (a.id.person(), a.id.device()).cmp(&(b.id.person(), b.id.device())));
     if devices.is_empty() && bad.is_empty() {
@@ -689,7 +689,7 @@ fn revoke(args: &[OsString]) -> Result<(), Exit> {
         &["<archive directory>", "<person>", "<device>"],
         &[],
     )?;
-    let layout = existing(&PathBuf::from(&parsed.places[0]), "revoke")?;
+    let layout = existing(&PathBuf::from(&parsed.places[0]), "revoke", true)?;
     let person = parsed.name(1, "person")?;
     let device = parsed.name(2, "device")?;
     // Only read here, to say so: revoking again changes nothing.
@@ -725,69 +725,135 @@ fn directory(root: &Path) -> Result<&Path, Exit> {
 
 /// The archive at `root`, which must be one already: a command that only
 /// reads or changes the registry looks before it opens anything, so that
-/// it writes nothing into a directory that holds no archive.
-fn existing(root: &Path, command: &str) -> Result<Layout, Exit> {
-    if !directory(root)?.join(".spiegelbild").is_dir() {
-        return Err(failed(format!(
-            "the directory {} holds no archive (no .spiegelbild in it); give the directory \
-             the server serves",
-            root.display()
-        )));
+/// it writes nothing into a directory that holds no archive. A command
+/// that `writes` has its owner checked first ([`same_owner`]); one that
+/// does not is told only when it may not look into the archive.
+fn existing(root: &Path, command: &str, writes: bool) -> Result<Layout, Exit> {
+    let hidden = directory(root)?.join(".spiegelbild");
+    match fs::read_dir(&hidden) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(failed(another_user(owner_of(&hidden), command)));
+        }
+        Err(_) => {
+            return Err(failed(format!(
+                "the directory {} holds no archive (no .spiegelbild in it); give the directory \
+                 the server serves",
+                root.display()
+            )));
+        }
     }
-    same_user(root, command)?;
+    if writes {
+        same_owner(root, command)?;
+    }
     Layout::open(root).map_err(failed)
 }
 
-/// Refuses an archive at `root` whose hidden directory belongs to another
-/// user than the one this runs as: what one writes there, the other may
+/// Refuses an archive at `root` that belongs to another user than the one
+/// whose files this program makes: what one writes there, the other may
 /// not read (an offer the server cannot see, a tree `serve` cannot write).
-/// An archive not made yet, or a user that cannot be told, passes.
-fn same_user(root: &Path, command: &str) -> Result<(), Exit> {
-    let Ok(hidden) = fs::metadata(root.join(".spiegelbild")) else {
-        return Ok(());
-    };
-    let owner = hidden.uid();
-    match own_uid() {
-        Some(own) if own != owner => {
-            let user = user_name(owner).unwrap_or_else(|| format!("#{owner}"));
-            Err(failed(format!(
-                "This archive belongs to another user (uid {owner}), and this runs as uid \
-                 {own}; run spiegelbild as that user, for example with sudo -u {user} \
-                 spiegelbild {command}"
-            )))
+/// Called by each command that writes, before it writes anything else.
+///
+/// No uid is compared: a probe file is made in `<root>/.spiegelbild` (in
+/// `<root>` before that exists), and its owner compared with the owner of
+/// the directory it lies in; so a share that maps owners to others is seen
+/// as the program sees it. Refused too when the directory cannot be looked
+/// at, or the probe not made in a directory its owner may write, because
+/// permission is denied. A directory not there yet, or one that not even
+/// its owner may write (the archive's own sentence says so), passes.
+fn same_owner(root: &Path, command: &str) -> Result<(), Exit> {
+    let hidden = root.join(".spiegelbild");
+    let dir = match fs::symlink_metadata(&hidden) {
+        Ok(_) => hidden,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => root.to_path_buf(),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(failed(another_user(owner_of(&hidden), command)));
         }
-        _ => Ok(()),
+        Err(_) => return Ok(()),
+    };
+    let looked = match fs::metadata(&dir) {
+        Ok(looked) => looked,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(failed(another_user(owner_of(&dir), command)));
+        }
+        Err(_) => return Ok(()),
+    };
+    let owner = Some(looked.uid());
+    match probe_owner(&dir) {
+        Ok(probe) if probe == looked.uid() => Ok(()),
+        Ok(_) => Err(failed(another_user(owner, command))),
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied && looked.mode() & 0o200 != 0 =>
+        {
+            Err(failed(another_user(owner, command)))
+        }
+        Err(_) => Ok(()),
     }
 }
 
-/// The user this program runs as: the effective uid of `/proc/self/status`
-/// (the owner of the files it makes), else the owner of a file made for a
-/// moment in the system's temporary directory. `SPIEGELBILD_TEST_UID`
-/// stands in for it, for the tests (not documented for operators: it only
-/// makes the check refuse or pass, and the files' own modes still decide
-/// what may be read and written).
-fn own_uid() -> Option<u32> {
-    if let Some(uid) = std::env::var("SPIEGELBILD_TEST_UID")
+/// The owner of `path`, or of the nearest directory above it that can be
+/// looked at.
+fn owner_of(path: &Path) -> Option<u32> {
+    path.ancestors()
+        .find_map(|path| fs::metadata(path).ok())
+        .map(|meta| meta.uid())
+}
+
+/// The name of the probe a command makes in `dir` to learn the owner its
+/// files get.
+fn probe_path(dir: &Path) -> PathBuf {
+    dir.join(format!(".spiegelbild-probe-{}", std::process::id()))
+}
+
+/// The owner a file made in `dir` gets: a probe made there anew
+/// (`create_new`, which follows no link) and removed. A file already at
+/// its name (a probe a killed run left, or a link planted there) is
+/// removed first, never opened. `SPIEGELBILD_TEST_UID` stands in for the
+/// owner it is taken to have, for the tests.
+fn probe_owner(dir: &Path) -> io::Result<u32> {
+    let probe = probe_path(dir);
+    let make = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&probe)
+    };
+    let file = match make() {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(&probe)?;
+            make()?
+        }
+        made => made?,
+    };
+    let owner = file.metadata().map(|meta| meta.uid());
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    let owner = owner?;
+    Ok(std::env::var("SPIEGELBILD_TEST_UID")
         .ok()
         .and_then(|uid| uid.parse().ok())
-    {
-        return Some(uid);
-    }
-    let from_proc = fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("Uid:"))
-                .and_then(|ids| ids.split_whitespace().nth(1))
-                .and_then(|uid| uid.parse().ok())
-        });
-    from_proc.or_else(|| {
-        let probe = std::env::temp_dir().join(format!(".spiegelbild-uid-{}", std::process::id()));
-        let made = fs::File::create(&probe).and_then(|file| file.metadata());
-        let _ = fs::remove_file(&probe);
-        made.ok().map(|meta| meta.uid())
-    })
+        .unwrap_or(owner))
+}
+
+/// The sentence for an archive of user `owner` (`None`: who it is cannot
+/// be seen), for `command`. A user without a name is given by its uid in
+/// the form `sudo` takes, quoted for the shell, which would cut `#…` off.
+fn another_user(owner: Option<u32>, command: &str) -> String {
+    let Some(owner) = owner else {
+        return format!(
+            "This archive belongs to another user; run spiegelbild as that user, for \
+             example: sudo -u <that user> spiegelbild {command}"
+        );
+    };
+    let (shown, user) = match user_name(owner) {
+        Some(name) => (name.clone(), name),
+        None => (format!("uid {owner}"), format!("'#{owner}'")),
+    };
+    format!(
+        "This archive belongs to another user ({shown}); run spiegelbild as that user, for \
+         example: sudo -u {user} spiegelbild {command}"
+    )
 }
 
 /// The name of user `uid` in `/etc/passwd`, if it has one there.
@@ -862,6 +928,48 @@ fn utc(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty directory below the build directory, never under /tmp.
+    fn fresh_dir(name: &str) -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().join("unit-tmp").join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_probe_follows_no_link_planted_where_it_goes_and_leaves_nothing() {
+        let dir = fresh_dir("probe-planted-link");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"precious").unwrap();
+        std::os::unix::fs::symlink(&victim, probe_path(&dir)).unwrap();
+        fs::write(dir.join("mine"), b"").unwrap();
+        let own = fs::metadata(dir.join("mine")).unwrap().uid();
+        assert_eq!(probe_owner(&dir).unwrap(), own);
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"precious",
+            "the link was followed"
+        );
+        assert!(
+            fs::symlink_metadata(probe_path(&dir)).is_err(),
+            "the probe was left"
+        );
+    }
+
+    #[test]
+    fn the_owner_sentence_names_a_user_without_a_name_by_a_uid_the_shell_keeps() {
+        // No user of /etc/passwd has this uid.
+        let uid = 4_000_000_000;
+        assert_eq!(user_name(uid), None);
+        let sentence = another_user(Some(uid), "serve");
+        assert!(sentence.contains("(uid 4000000000)"), "{sentence}");
+        assert!(
+            sentence.contains("for example: sudo -u '#4000000000' spiegelbild serve"),
+            "{sentence}"
+        );
+    }
 
     #[test]
     fn utc_is_the_date_and_minute_of_the_seconds_since_1970() {

@@ -15,10 +15,10 @@ component Pairing @core
   promises restart_keeps(pairing_record)
   promises "the private part of the device key is made on the phone and leaves it in no message, no backup and no log"
     at "crates/client/src/identity.rs#Identity::load_or_make", "crates/client/src/pairing.rs#pair"
-  promises "a pairing that fails leaves the phone unpaired, with the reason kept for the screen; a phone is paired with one archive at a time"
+  promises "a pairing the server refuses leaves the phone unpaired, with the reason kept for the screen; one whose outcome the phone did not learn stays pending and is not shown as paired; a phone is paired with one archive at a time"
     at "crates/client/src/pairing.rs#pair", "crates/client/src/pairing.rs#PairingFailed", "crates/client/src/pairing.rs#forget"
   promises "a pairing whose outcome the phone did not learn is settled before anything else, by asking the server it was meant for; a key that went out in a pairing request and was not confirmed is never used for another pairing"
-    at "crates/client/src/pairing.rs#settle", "crates/client/src/connection.rs#connect_paired"
+    at "crates/client/src/pairing.rs#settle", "crates/client/src/connection.rs#connect_paired", "crates/client/src/pairing.rs#pair", "crates/client/src/pairing.rs#forget"
   unsaid   how the code is read (camera or typed), where the key is kept, the key's algorithm
 
 component ServerLink @core

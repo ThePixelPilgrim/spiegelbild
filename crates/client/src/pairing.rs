@@ -74,17 +74,17 @@
 //! before the pending record was written) pairs anew with the same key.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use spiegelbild_transport::quinn::{self, ConnectionError, ReadError, VarInt};
-use spiegelbild_transport::{ConnectFailed, DeviceEnd, Protocol, PublicKey};
+use spiegelbild_transport::{ConnectFailed, DeviceEnd, KeyError, Protocol, PublicKey};
 use spiegelbild_wire::{CodeError, DevicePairing, Handle, PairingCode, PairingOutcome, close};
 
 use crate::connection::{Closed, Connection, Event, Settings, Source, connect};
@@ -247,16 +247,28 @@ impl Record {
     }
 
     /// Writes the record into `dir` whole or not at all, beside it under a
-    /// name of this write's own, made anew with mode `0600`.
+    /// name of this write's own, made anew with mode `0600`; a file a dead
+    /// writer left under that name is removed first.
     fn write(&self, dir: &Path) -> io::Result<()> {
         let number = PART_NUMBER.fetch_add(1, Ordering::Relaxed);
         let (start, end) = RECORD_PART;
         let part = dir.join(format!("{start}{}.{number}{end}", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&part)?;
+        let make = || {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&part)
+        };
+        let mut file = match make() {
+            // Left by a writer that died, in a process that had this one's
+            // number: no writer of this process has the name.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                remove_if_there(&part)?;
+                make()?
+            }
+            other => other?,
+        };
         file.write_all(self.text().as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -291,6 +303,63 @@ fn remove_record(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+/// The name of the file in the device's directory that is locked while a
+/// pairing, a settlement or a `forget` is under way there. It is never
+/// removed: a second locker would then lock another file of that name.
+const LOCK_FILE: &str = "pairing.lock";
+
+/// How often a call that waits for the directory looks again.
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
+/// The device's directory, held: no other pairing, settlement or `forget`
+/// runs there, in this process or another, until it is dropped.
+///
+/// It is the exclusive lock of [`LOCK_FILE`] by [`File::try_lock`], which
+/// is `flock` on Unix (Android included) and `LockFileEx` on Windows. Both
+/// lock for the open file, not the process: every holder opens the file
+/// anew, so two threads or tasks of one process exclude each other as two
+/// processes do, and no lock of the process's own is needed beside it. A
+/// holder that dies lets go with its process. It is never waited for on a
+/// thread: a call that finds it held looks again every [`LOOK_AGAIN`],
+/// awaiting between, so that a holder on the same runtime goes on.
+pub(crate) struct Held {
+    _file: File,
+}
+
+impl Held {
+    fn open(dir: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join(LOCK_FILE))
+    }
+
+    /// Holds `dir`, waiting while another holds it.
+    pub(crate) async fn wait(dir: &Path) -> io::Result<Held> {
+        let file = Held::open(dir)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Held { _file: file }),
+                Err(TryLockError::WouldBlock) => tokio::time::sleep(LOOK_AGAIN).await,
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+
+    /// Holds `dir` if no other holds it.
+    pub(crate) fn try_now(dir: &Path) -> io::Result<Option<Held>> {
+        let file = Held::open(dir)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Held { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
 /// Whether the device's key is in `dir`.
 pub(crate) fn has_key(dir: &Path) -> io::Result<bool> {
     dir.join(identity::KEY_FILE).try_exists()
@@ -302,7 +371,19 @@ pub(crate) fn has_key(dir: &Path) -> io::Result<bool> {
 /// the same one (where the operator may revoke the old device). Run again
 /// after a crash between the two, it finishes; a record left without its
 /// key is removed when it is next read.
-pub fn forget(dir: &Path) -> io::Result<()> {
+///
+/// It waits while a pairing or a settlement is under way in `dir` (see
+/// [`pair`]), and holds the directory while it removes.
+pub async fn forget(dir: &Path) -> io::Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    let _held = Held::wait(dir).await?;
+    discard(dir)
+}
+
+/// [`forget`], by a caller that holds the directory.
+pub(crate) fn discard(dir: &Path) -> io::Result<()> {
     if !dir.try_exists()? {
         return Ok(());
     }
@@ -358,6 +439,9 @@ pub enum PairingFailed {
     Unsettled(Closed),
     /// The record on the phone is no pairing record.
     BadRecord,
+    /// The key kept on the phone cannot be used: it does not hold a whole
+    /// key, others than the app may read it, or the app may not read it.
+    BadKey(String),
 }
 
 impl fmt::Display for PairingFailed {
@@ -409,6 +493,11 @@ impl fmt::Display for PairingFailed {
             PairingFailed::Unworkable(why) => {
                 write!(f, "This app cannot pair on this phone: {why}.")
             }
+            PairingFailed::Unsettled(Closed::NotTheServer) => f.write_str(
+                "An earlier pairing is not settled yet: another server answers at that \
+                 archive's address now. If the archive was set up anew, remove the pairing in \
+                 the app and pair again with a new code.",
+            ),
             PairingFailed::Unsettled(why) => {
                 let cause = match why {
                     Closed::Busy => "the archive was busy",
@@ -422,6 +511,10 @@ impl fmt::Display for PairingFailed {
                      the app and pair again with a new code."
                 )
             }
+            PairingFailed::BadKey(_) => f.write_str(
+                "The key this app keeps on the phone is damaged, or open to other apps, so it \
+                 is not used. Remove the pairing in the app, then pair again with a new code.",
+            ),
             PairingFailed::BadRecord => f.write_str(
                 "The pairing kept on this phone cannot be read. Remove the pairing in the \
                  app, then pair again with a new code.",
@@ -433,6 +526,7 @@ impl fmt::Display for PairingFailed {
 impl std::error::Error for PairingFailed {}
 
 /// What a pairing came to.
+#[must_use = "an earlier pairing completed instead must be told to the person"]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Paired {
     /// Paired with the code given.
@@ -443,15 +537,6 @@ pub enum Paired {
     /// person so: the phone is paired with the archive of that earlier
     /// code, and the record has no names.
     Earlier(Record),
-}
-
-impl Paired {
-    /// The record written.
-    pub fn record(&self) -> &Record {
-        match self {
-            Paired::New(record) | Paired::Earlier(record) => record,
-        }
-    }
 }
 
 /// How a pending record was settled.
@@ -482,7 +567,7 @@ pub(crate) async fn settle(
             let written = settled.write(dir).map(|()| settled);
             Settled::Paired(connection, written)
         }
-        Err(Closed::Refused) => Settled::NotPaired(forget(dir)),
+        Err(Closed::Refused) => Settled::NotPaired(discard(dir)),
         Err(other) => Settled::Unsettled(other),
     }
 }
@@ -539,16 +624,56 @@ async fn close_quietly(mut connection: Connection) {
 /// the device, or [`Paired::Earlier`], without names, when an earlier
 /// pairing whose outcome the phone had not learned was completed instead;
 /// the code is not used then, and the app should tell the person.
+///
+/// It holds the directory from start to end, so that a second `pair`, a
+/// [`connect_paired`](crate::connect_paired) or a [`forget`] cannot act on
+/// a record or a key while a request with that key may be under way. A
+/// second `pair` waits for the first and then finds it paired, or settles
+/// what it left; `forget` waits too. The wait is bounded by the first
+/// call's own bound: with `n` addresses, settling at most `n` ×
+/// `connect_within`, and pairing at most `n` × `connect_within` plus one
+/// exchange within `connect_within` (8 addresses by default: 4 minutes
+/// each, 8.5 minutes in all). Only a holder in another process that hangs
+/// without dying (its lock dies with it) can hold it without bound.
 pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Paired, PairingFailed> {
     let code: PairingCode = code.parse().map_err(PairingFailed::BadCode)?;
+    let storage = |error: io::Error| PairingFailed::Storage(error.to_string());
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(storage)?;
+    let _held = Held::wait(dir).await.map_err(storage)?;
+    pair_held(code, dir, settings).await
+}
+
+/// The key of `dir`, loaded or made; one that cannot be used is
+/// [`PairingFailed::BadKey`].
+fn identity_of(dir: &Path) -> Result<Identity, PairingFailed> {
+    Identity::load_or_make(dir).map_err(|error| match error {
+        KeyError::OthersCanRead { .. } | KeyError::NotAKey { .. } => {
+            PairingFailed::BadKey(error.to_string())
+        }
+        KeyError::Io { ref error, .. } if error.kind() == io::ErrorKind::PermissionDenied => {
+            PairingFailed::BadKey(error.to_string())
+        }
+        other => PairingFailed::Storage(other.to_string()),
+    })
+}
+
+/// [`pair`], by a caller that holds `dir`.
+async fn pair_held(
+    code: PairingCode,
+    dir: &Path,
+    settings: Settings,
+) -> Result<Paired, PairingFailed> {
     let storage = |error: io::Error| PairingFailed::Storage(error.to_string());
     match Record::load(dir) {
         Ok(None) => {}
         // A record whose key is gone: a crash inside `forget`.
-        Ok(Some(_)) if !has_key(dir).map_err(storage)? => forget(dir).map_err(storage)?,
+        Ok(Some(_)) if !has_key(dir).map_err(storage)? => discard(dir).map_err(storage)?,
         Ok(Some(record)) if record.is_pending() => {
-            let identity = Identity::load_or_make(dir)
-                .map_err(|error| PairingFailed::Storage(error.to_string()))?;
+            let identity = identity_of(dir)?;
             match settle(&identity, &record, dir, Arc::new(Nothing), settings).await {
                 Settled::Paired(connection, written) => {
                     close_quietly(connection).await;
@@ -562,8 +687,7 @@ pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Paired, 
         Err(error) if error.is_not_a_record() => return Err(PairingFailed::BadRecord),
         Err(error) => return Err(PairingFailed::Storage(error.to_string())),
     }
-    let identity =
-        Identity::load_or_make(dir).map_err(|error| PairingFailed::Storage(error.to_string()))?;
+    let identity = identity_of(dir)?;
     let server = PublicKey::from_bytes(*code.server_key());
     let end = DeviceEnd::new(identity.keys(), server, Protocol::Pairing)
         .map_err(|error| PairingFailed::Unworkable(error.to_string()))?;
@@ -601,7 +725,7 @@ pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Paired, 
                     // A definite "not paired" after the request went out:
                     // the key goes with the record, never to be sent again.
                     Err(PairingFailed::NoSuchOffer) => {
-                        forget(dir).map_err(storage)?;
+                        discard(dir).map_err(storage)?;
                         Err(PairingFailed::NoSuchOffer)
                     }
                     // The server may have paired the key: it stays pending.
@@ -771,6 +895,19 @@ mod tests {
             names: Some(("anna".into(), "phone".into())),
             pending: false,
         }
+    }
+
+    #[test]
+    fn a_part_file_a_dead_writer_left_under_this_name_is_replaced() {
+        let dir = fresh_dir("pairing-dead-writer-part");
+        let (start, end) = RECORD_PART;
+        let next = PART_NUMBER.load(Ordering::Relaxed);
+        for number in next..next + 1000 {
+            let name = format!("{start}{}.{number}{end}", std::process::id());
+            fs::write(dir.join(name), b"half a record").unwrap();
+        }
+        record(3000).write(&dir).expect("written");
+        assert_eq!(Record::load(&dir).unwrap().unwrap(), record(3000));
     }
 
     #[test]

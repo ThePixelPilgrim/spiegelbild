@@ -715,7 +715,9 @@ fn a_device_pairs_with_the_printed_code_syncs_is_listed_and_once_revoked_is_refu
             .await
             .expect("paired");
         assert!(matches!(paired, Paired::New(_)), "{paired:?}");
-        let record = paired.record();
+        let Paired::New(record) = &paired else {
+            unreachable!()
+        };
         assert_eq!(
             (record.person(), record.device()),
             (Some("anna"), Some("phone"))
@@ -853,9 +855,12 @@ fn the_key_file_is_private_and_a_second_start_proves_the_same_key() {
     let mode = fs::metadata(keys).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700, "{keys:?}");
     on_runtime(async {
-        within("the pairing", pair(&code, &phone, Settings::default()))
+        let Paired::New(_) = within("the pairing", pair(&code, &phone, Settings::default()))
             .await
-            .expect("paired with the key enrol made");
+            .expect("paired with the key enrol made")
+        else {
+            panic!("an earlier pairing was settled instead")
+        };
         syncs(&phone, &root, 1).await;
     });
     stops_on(server, "TERM");
@@ -886,9 +891,12 @@ fn serve_on_all_ipv6_addresses_takes_ipv4_too_where_the_system_allows() {
     assert!(enrolled.status.success(), "{:?}", enrolled.err);
     let code = code_in(&enrolled.out);
     on_runtime(async {
-        within("the pairing", pair(&code, &phone, Settings::default()))
+        let Paired::New(_) = within("the pairing", pair(&code, &phone, Settings::default()))
             .await
-            .expect("paired over IPv4");
+            .expect("paired over IPv4")
+        else {
+            panic!("an earlier pairing was settled instead")
+        };
         syncs(&phone, &root, 1).await;
     });
     stops_on(server, "TERM");

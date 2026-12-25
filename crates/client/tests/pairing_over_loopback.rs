@@ -628,7 +628,7 @@ fn forget_then_pair_makes_a_new_key_and_pairs_as_a_new_device() {
         let dir = test.phone_dir("phone");
         pairs(&test.code(&phone), &dir).await.expect("paired");
         let old = Identity::load_or_make(&dir).unwrap().public();
-        forget(&dir).unwrap();
+        forget(&dir).await.unwrap();
         assert!(Record::load(&dir).unwrap().is_none());
         assert!(!dir.join("device.key").exists());
         let record = pairs(&test.code(&tablet), &dir).await.expect("paired anew");
@@ -778,7 +778,10 @@ fn look_ups_that_outlive_their_connections_keep_their_places() {
         })
         .await
         .expect("paired");
-        assert_eq!(record.record().device(), Some("phone"));
+        let Paired::New(record) = record else {
+            panic!("an earlier pairing settled: {record:?}")
+        };
+        assert_eq!(record.device(), Some("phone"));
         test.stop().await;
     });
 }
@@ -983,10 +986,13 @@ fn forget_removes_the_part_files_of_the_key_and_the_record() {
     fs::write(&key_part, b"half a key").unwrap();
     fs::write(&record_part, b"half a record").unwrap();
     fs::write(dir.join(".pairing.part"), b"an old part").unwrap();
-    forget(&dir).unwrap();
+    run(async { forget(&dir).await.unwrap() });
+    // The directory's lock file stays: removing it would let a second
+    // locker lock another file of the same name.
     let left: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != "pairing.lock")
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
@@ -1070,6 +1076,185 @@ fn a_pairings_per_address_of_none_is_held_at_one() {
         let record = pairs(&test.code(&secret), &test.phone_dir("phone"))
             .await
             .expect("paired");
+        assert_eq!(record.device(), Some("phone"));
+        test.stop().await;
+    });
+}
+
+// ---- after the third review ----------------------------------------------
+
+#[test]
+fn two_pairings_at_once_with_one_code_pair_one_device_and_the_other_is_told_already_paired() {
+    run(async {
+        let mut test = Test::new("pairing-double-tap");
+        let secret = test.offer("anna", "phone");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        let code = test.code(&secret);
+        // Two taps: two tasks on the one runtime, the second started while
+        // the first is in flight.
+        let tap = || {
+            let (code, dir) = (code.clone(), dir.clone());
+            tokio::spawn(async move { pair(&code, &dir, Settings::default()).await })
+        };
+        let (first, second) = (tap(), tap());
+        let first = within("the first pairing", first).await.unwrap();
+        let second = within("the second pairing", second).await.unwrap();
+        let mut outcomes = [first, second];
+        outcomes.sort_by_key(|outcome| outcome.is_err());
+        let [paired, other] = outcomes;
+        assert!(matches!(paired, Ok(Paired::New(_))), "{paired:?}");
+        assert_eq!(other, Err(PairingFailed::AlreadyPaired));
+        assert_eq!(spiegelbild_server::list(&test.layout).unwrap().len(), 1);
+        let key = key_in(&dir).expect("a key");
+        assert_eq!(
+            on_the_disk(&test, &key).await,
+            DeviceId::new("anna", "phone")
+        );
+        assert!(!Record::load(&dir).unwrap().unwrap().is_pending());
+        syncs(&test, &dir, 40, &DeviceId::new("anna", "phone")).await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_sync_connection_started_while_a_pairing_is_in_flight_leaves_its_key_and_syncs_after() {
+    run(async {
+        let mut test = Test::new("pairing-sync-beside");
+        let secret = test.offer("anna", "phone");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        let lock = hold_registry(&test);
+        let pairing = tokio::spawn({
+            let code = test.code(&secret);
+            let dir = dir.clone();
+            async move { pair(&code, &dir, Settings::default()).await }
+        });
+        // The request is in: its look-up waits for the registry's lock.
+        within("the pairing connection", async {
+            while test.server().pairings() < 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let sent = key_in(&dir).expect("the key that went out");
+        let beside = within(
+            "the connection beside",
+            connect_paired(&dir, Files::new(&[]), Settings::default()),
+        )
+        .await;
+        assert_eq!(beside.err(), Some(Closed::PairingUnderWay));
+        assert_eq!(key_in(&dir), Some(sent), "the key that went out stays");
+        drop(lock);
+        let paired = within("the pairing", pairing).await.unwrap();
+        assert!(matches!(paired, Ok(Paired::New(_))), "{paired:?}");
+        assert_eq!(key_in(&dir), Some(sent));
+        syncs(&test, &dir, 41, &DeviceId::new("anna", "phone")).await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn settling_where_another_server_answers_now_says_so() {
+    run(async {
+        let mut test = Test::new("pairing-settle-other-server");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        let old_server = KeyPair::generate().unwrap().public();
+        pending_by_hand(&dir, &old_server, test.server().addr());
+        let paired = pairs(&any_code(), &dir).await;
+        let failed = paired.err().unwrap();
+        assert_eq!(failed, PairingFailed::Unsettled(Closed::NotTheServer));
+        let sentence = failed.to_string();
+        assert!(sentence.contains("another server answers"), "{sentence}");
+        assert!(sentence.contains("remove the pairing"), "{sentence}");
+        assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_key_file_that_cannot_be_used_has_its_own_reason() {
+    run(async {
+        // One that holds no whole key.
+        let cut = fresh_dir("pairing-bad-key-cut");
+        fs::write(cut.join("device.key"), b"half a key").unwrap();
+        fs::set_permissions(cut.join("device.key"), fs::Permissions::from_mode(0o600)).unwrap();
+        // One that others may read.
+        let open = fresh_dir("pairing-bad-key-open");
+        Identity::load_or_make(&open).unwrap();
+        fs::set_permissions(open.join("device.key"), fs::Permissions::from_mode(0o644)).unwrap();
+        for dir in [cut, open] {
+            let paired = pairs(&any_code(), &dir).await;
+            let failed = paired.err().unwrap();
+            assert!(matches!(failed, PairingFailed::BadKey(_)), "{failed:?}");
+            let sentence = failed.to_string().to_lowercase();
+            assert!(sentence.contains("remove the pairing"), "{sentence}");
+            assert!(!sentence.contains("free some space"), "{sentence}");
+        }
+    });
+}
+
+#[test]
+fn a_pairings_per_address_above_the_places_is_held_at_four() {
+    // The four places in all bound it as well, so no mutation of the
+    // upper end of the hold can make this red: it guards that a large
+    // setting breaks nothing.
+    run(async {
+        let mut test = Test::new("pairing-per-address-many");
+        let secret = test.offer("anna", "phone");
+        test.serve_with(spiegelbild_server::Settings {
+            pairings_per_address: usize::MAX,
+            ..Default::default()
+        });
+        let lock = hold_registry(&test);
+        let mut held = Vec::new();
+        for n in 0..4u8 {
+            let keys = KeyPair::generate().unwrap();
+            let mut link = raw_pairing(&test, &keys).await.expect("admitted");
+            link.send.write_all(&request([0x60 + n; 16])).await.unwrap();
+            held.push(link);
+        }
+        within("the four look-ups", async {
+            while test.server().pairings() < 4 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let paired = pairs(&test.code(&secret), &test.phone_dir("phone")).await;
+        assert_eq!(paired.err(), Some(PairingFailed::Busy));
+        drop(lock);
+        drop(held);
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_full_record_without_its_key_is_removed_too() {
+    run(async {
+        let mut test = Test::new("pairing-full-record-without-key");
+        let secret = test.offer("anna", "phone");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("pairing"),
+            format!(
+                "server {}\naddress {}\nperson anna\ndevice phone\n",
+                test.server().key(),
+                test.server().addr()
+            ),
+        )
+        .unwrap();
+        let none = within(
+            "the connection",
+            connect_paired(&dir, Files::new(&[]), Settings::default()),
+        )
+        .await;
+        assert_eq!(none.err(), Some(Closed::NotPaired));
+        assert!(Record::load(&dir).unwrap().is_none(), "removed");
+        assert_eq!(key_in(&dir), None, "no key made");
+        let record = pairs(&test.code(&secret), &dir).await.expect("paired");
         assert_eq!(record.device(), Some("phone"));
         test.stop().await;
     });

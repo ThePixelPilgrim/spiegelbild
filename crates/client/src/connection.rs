@@ -33,7 +33,7 @@ use spiegelbild_wire::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::identity::Identity;
-use crate::pairing::{Record, Settled, connect_to, forget, has_key, settle};
+use crate::pairing::{Held, Record, Settled, connect_to, discard, has_key, settle};
 
 /// Where the contents of the pictures are read. Called on a thread that may
 /// block, for one picture at a time per upload. A read that fails or
@@ -142,6 +142,9 @@ pub enum Closed {
     NotPaired,
     /// The device's pairing record is no pairing record.
     BadRecord,
+    /// A pairing, a settlement or a `forget` is under way in the device's
+    /// directory; nothing was sent. Try again later.
+    PairingUnderWay,
 }
 
 impl fmt::Display for Closed {
@@ -167,6 +170,10 @@ impl fmt::Display for Closed {
                 write!(f, "the server says this device broke the protocol: {why}")
             }
             Closed::Unworkable(why) => write!(f, "the connection cannot work: {why}"),
+            Closed::PairingUnderWay => write!(
+                f,
+                "a pairing of this device is under way; nothing was sent: try again later"
+            ),
             Closed::BadRecord => write!(
                 f,
                 "the pairing record of this device is no pairing record: remove the pairing and pair again"
@@ -321,6 +328,15 @@ pub async fn connect(
 /// and no key is made then; a record whose key is gone (a crash inside
 /// [`forget`](crate::forget)) is removed, and is [`Closed::NotPaired`]
 /// too; a file that is no record is [`Closed::BadRecord`].
+///
+/// It holds the device's directory while it reads the record and settles
+/// a pending one (not for the life of the connection it then gives), so
+/// that it never acts on a record or a key while a
+/// [`pair`](crate::pair) may have a request with that key under way. It
+/// does not wait for the directory: a background sync worker had better
+/// try again later than stand behind a pairing that may take minutes, so a
+/// directory held by a pairing, a settlement or a `forget` is
+/// [`Closed::PairingUnderWay`] at once, with nothing sent.
 pub async fn connect_paired(
     dir: &Path,
     source: Arc<dyn Source>,
@@ -328,6 +344,12 @@ pub async fn connect_paired(
 ) -> Result<Connection, Closed> {
     settings.check()?;
     let unworkable = |error: io::Error| Closed::Unworkable(error.to_string());
+    if !dir.try_exists().map_err(unworkable)? {
+        return Err(Closed::NotPaired);
+    }
+    let Some(held) = Held::try_now(dir).map_err(unworkable)? else {
+        return Err(Closed::PairingUnderWay);
+    };
     let record = match Record::load(dir) {
         Ok(Some(record)) => record,
         Ok(None) => return Err(Closed::NotPaired),
@@ -335,12 +357,13 @@ pub async fn connect_paired(
         Err(error) => return Err(Closed::Unworkable(error.to_string())),
     };
     if !has_key(dir).map_err(unworkable)? {
-        forget(dir).map_err(unworkable)?;
+        discard(dir).map_err(unworkable)?;
         return Err(Closed::NotPaired);
     }
     let identity =
         Identity::load_or_make(dir).map_err(|error| Closed::Unworkable(error.to_string()))?;
     if !record.is_pending() {
+        drop(held);
         return connect_to(&identity, &record, source, settings).await;
     }
     match settle(&identity, &record, dir, source, settings).await {

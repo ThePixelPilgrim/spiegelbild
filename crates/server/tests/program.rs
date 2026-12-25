@@ -1084,12 +1084,30 @@ fn revoking_a_device_already_revoked_says_so_and_succeeds() {
 fn serve_ends_within_5_seconds_of_sigint_and_of_sigterm_with_status_0() {
     let dir = fresh_dir("signals");
     let root = dir.join("archive");
-    let (server, _, _) = serve(&root, "127.0.0.1:0");
+    // The first start makes the archive, and says so right after the start
+    // line: a mistyped path does not get a new archive without a word.
+    let (mut server, _, _) = serve(&root, "127.0.0.1:0");
+    let made = server.next_line("the line of the new archive");
+    let canonical = fs::canonicalize(&root).unwrap();
+    assert_eq!(
+        made,
+        format!(
+            "made a new archive in {}; if you meant an existing one, stop the server and \
+             check the path.",
+            canonical.display()
+        )
+    );
     let rest = stops_on(server, "INT");
     assert_eq!(rest.last().map(String::as_str), Some("stopped"), "{rest:?}");
     let (server, _, _) = serve(&root, "127.0.0.1:0");
     let rest = stops_on(server, "TERM");
     assert_eq!(rest.last().map(String::as_str), Some("stopped"), "{rest:?}");
+    assert!(
+        !rest
+            .iter()
+            .any(|line| line.starts_with("made a new archive")),
+        "said again on the second start: {rest:?}"
+    );
 }
 
 #[test]

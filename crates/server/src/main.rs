@@ -17,7 +17,10 @@
 //!
 //! **The start line** of `serve` is `listening on <address> (UDP, …); <n>
 //! devices paired`, the address its third word, with the port the system
-//! gave when `--listen` named port 0.
+//! gave when `--listen` named port 0. When `serve` made the archive anew
+//! (no `.spiegelbild` was there), the line after it says so, with the
+//! directory's whole path: a mistyped path does not get a new archive
+//! without a word.
 //!
 //! **The runtime** is tokio's current-thread runtime: the gate, the drivers
 //! and [`serve`] were built and tested on it, the network side of a
@@ -347,6 +350,9 @@ fn serve(args: &[OsString]) -> Result<(), Exit> {
         }
     };
     same_owner(&root, "serve")?;
+    // Said after the start line: a mistyped path makes an archive anew.
+    let made_new = fs::symlink_metadata(root.join(".spiegelbild"))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -356,6 +362,7 @@ fn serve(args: &[OsString]) -> Result<(), Exit> {
         &root,
         at,
         parsed.values("--listen").is_empty(),
+        made_new,
         stop,
     ));
     runtime.shutdown_timeout(SHUTDOWN_WITHIN);
@@ -435,6 +442,7 @@ async fn serving(
     root: &Path,
     at: SocketAddr,
     by_default: bool,
+    made_new: bool,
     stop: oneshot::Receiver<()>,
 ) -> Result<(), Exit> {
     let settings = Settings {
@@ -451,6 +459,14 @@ async fn serving(
     )
     .map_err(|error| serve_failed(error, by_default))?;
     say(&start_line(root, &server, by_default));
+    if made_new {
+        let at = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        say(&format!(
+            "made a new archive in {}; if you meant an existing one, stop the server and \
+             check the path.",
+            at.display()
+        ));
+    }
     // What the server told while it started comes after the start line.
     for line in lock(&HELD).take().unwrap_or_default() {
         say(&line);

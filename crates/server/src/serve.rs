@@ -23,8 +23,9 @@
 //! in progress is a task, bounded by the transport (64 at once, 4 per
 //! address). The admitted connections are bounded by
 //! [`Settings::most_connections`]: one more is closed with [`close::BUSY`]
-//! before its grant. One device has one connection: its newer one closes
-//! the older. The server besides has one thread that reads the registry
+//! before its grant. One device has one connection: its newer one takes
+//! the older one's place (the count may be one over the cap for a moment,
+//! at most once per device) and then closes the older. The server besides has one thread that reads the registry
 //! and a timer that looks at the snapshot's age.
 
 use std::fmt;
@@ -43,7 +44,7 @@ use spiegelbild_transport::{
 use spiegelbild_wire::{Limits, close};
 
 use crate::connection;
-use crate::gate::{self, Gate};
+use crate::gate::{self, Gate, Taken};
 use crate::registry::RegistryError;
 use crate::session::Fault;
 
@@ -67,6 +68,10 @@ pub enum Note {
     /// [`Server::stop`] returned with this many sessions still running;
     /// they end with their connections, which are closed.
     StillRunning { sessions: usize },
+    /// The registry was not read for longer than the gate trusts what it
+    /// read: every connection is ended as a fault of the server and none
+    /// is taken until it is read again. Told once each time it goes stale.
+    RegistryStale,
 }
 
 /// Where the server's notes go. Called on the sessions' threads and the
@@ -89,6 +94,11 @@ pub struct Settings {
     pub first_bytes_within: Duration,
     /// How long [`Server::stop`] waits for the sessions to end.
     pub stop_within: Duration,
+    /// For tests of a registry no longer read: the registry is read for
+    /// this long, then no more, as by a refresh thread that died. `None`
+    /// (the default): read for as long as the server runs.
+    #[doc(hidden)]
+    pub read_registry_for: Option<Duration>,
 }
 
 impl Default for Settings {
@@ -98,6 +108,7 @@ impl Default for Settings {
             most_connections: 64,
             first_bytes_within: Duration::from_secs(10),
             stop_within: Duration::from_secs(5),
+            read_registry_for: None,
         }
     }
 }
@@ -177,17 +188,28 @@ pub fn serve(
     let gate_thread = {
         let sink = sink.clone();
         let report = move |error| sink(Note::RegistryUnreadable(error));
-        gate::watch(gate.clone(), layout.clone(), report, stopped).map_err(ServeError::Thread)?
+        gate::watch(
+            gate.clone(),
+            layout.clone(),
+            report,
+            stopped,
+            settings.read_registry_for,
+        )
+        .map_err(ServeError::Thread)?
     };
     // A snapshot too old ends every open connection; the timer does no
-    // input or output.
+    // input or output, and tells the sink off the runtime's thread.
     let sweeping = {
         let gate = gate.clone();
+        let sink = sink.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(SWEEP);
             loop {
                 tick.tick().await;
-                gate.sweep_stale();
+                if gate.sweep_stale() {
+                    let sink = sink.clone();
+                    tokio::task::spawn_blocking(move || tell(&sink, Note::RegistryStale));
+                }
             }
         })
     };
@@ -229,13 +251,6 @@ impl Server {
     /// The server's public key, which a device pins.
     pub fn key(&self) -> PublicKey {
         self.key
-    }
-
-    /// Stops reading the registry, as a refresh thread that died would: for
-    /// tests of what an old snapshot does.
-    #[doc(hidden)]
-    pub fn stop_reading_the_registry(&self) {
-        drop(lock(&self.stop_gate).take());
     }
 
     /// Stops the server: the endpoint and every connection are closed, and
@@ -329,6 +344,14 @@ impl Drop for Running {
 struct Place(Arc<AtomicUsize>);
 
 impl Place {
+    /// The place of a device's older connection, taken over by its newer
+    /// one without the cap: for a moment, until the older ends, the count
+    /// may be one over it, at most once per device.
+    fn over(open: &Arc<AtomicUsize>) -> Place {
+        open.fetch_add(1, Ordering::AcqRel);
+        Place(open.clone())
+    }
+
     fn take(open: &Arc<AtomicUsize>, most: usize) -> Option<Place> {
         open.try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
             (taken < most).then_some(taken + 1)
@@ -368,17 +391,45 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
         // The pairing is not served yet; the gate refuses it before this.
         return refuse(b"no pairing is open");
     }
-    let Some((device, ticket)) = accepting.gate.take(&admitted.key, &connection) else {
-        return refuse(b"this device is not paired with the server, or was revoked");
+    let (device, ticket, replaces) = match accepting.gate.take(&admitted.key, &connection) {
+        Taken::In {
+            device,
+            ticket,
+            replaces,
+        } => (device, ticket, replaces),
+        Taken::Refused => {
+            return refuse(b"this device is not paired with the server, or was revoked");
+        }
+        Taken::Stale => {
+            // Closed before its grant, as a fault: the device is paired as
+            // far as the server last knew.
+            connection.close(
+                quinn::VarInt::from_u32(close::SERVER_FAULT),
+                b"the server cannot read its registry now; try again later",
+            );
+            return;
+        }
     };
-    let Some(place) = Place::take(&accepting.open, accepting.settings.most_connections) else {
-        // Closed before its grant: it never had a stream or the wide window.
-        connection.close(
-            quinn::VarInt::from_u32(close::BUSY),
-            b"the server has as many connections as it takes",
-        );
-        return;
+    // A device that reconnects (a phone that changed networks) takes its
+    // older connection's place; the older is closed only once the newer
+    // has it.
+    let place = if replaces {
+        Place::over(&accepting.open)
+    } else {
+        match Place::take(&accepting.open, accepting.settings.most_connections) {
+            Some(place) => place,
+            None => {
+                // Closed before its grant: it never had a stream or the
+                // wide window.
+                connection.close(
+                    quinn::VarInt::from_u32(close::BUSY),
+                    b"the server has as many connections as it takes",
+                );
+                return;
+            }
+        }
     };
+    ticket.close_older();
     // Taken: only now may the device open its streams.
     admitted.grant();
     let started = connection::start(

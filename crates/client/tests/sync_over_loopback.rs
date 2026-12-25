@@ -21,7 +21,9 @@ use spiegelbild_server::{Note, Pairing, Server, serve};
 use spiegelbild_transport::{
     Judge, KeyPair, Protocol, PublicKey, ServerEnd, Verdict, Verdicts, quinn,
 };
-use spiegelbild_wire::{Answer, Decoder, Message, VERSION, Want, Welcome, close};
+use spiegelbild_wire::{
+    Answer, Decoder, Hello, Message, Offer, Offered, UploadHeader, VERSION, Want, Welcome, close,
+};
 use tokio::sync::mpsc;
 
 /// How long a test waits for anything before it fails.
@@ -80,6 +82,9 @@ struct Test {
     server: Option<Server>,
     notes: mpsc::UnboundedReceiver<Note>,
     secrets: u8,
+    /// The endpoints of raw connections, kept while the test runs: an
+    /// endpoint dropped may lose a close still to be sent.
+    endpoints: Mutex<Vec<quinn::Endpoint>>,
 }
 
 impl Test {
@@ -96,6 +101,7 @@ impl Test {
             server: None,
             notes,
             secrets: 0,
+            endpoints: Mutex::new(Vec::new()),
         }
     }
 
@@ -984,6 +990,7 @@ async fn raw(test: &Test, device: &Identity, dir: &Path) -> spiegelbild_transpor
     let end =
         spiegelbild_transport::DeviceEnd::new(&keys, test.server().key(), Protocol::Sync).unwrap();
     let endpoint = quinn::Endpoint::client(loopback()).unwrap();
+    test.endpoints.lock().unwrap().push(endpoint.clone());
     within(
         "the raw connection",
         end.connect(&endpoint, test.server().addr()),
@@ -1051,34 +1058,70 @@ fn a_revocation_beside_a_stray_file_in_the_registry_still_ends_the_connection() 
 }
 
 #[test]
-fn a_snapshot_no_longer_read_refuses_new_connections_and_ends_the_open_ones() {
+fn a_snapshot_no_longer_read_ends_connections_as_a_fault_and_still_refuses_strangers() {
     run(async {
         let mut test = Test::new("stale-snapshot");
         let phone = test.device("anna", "phone");
         let tablet = test.device("anna", "tablet");
-        test.serve();
+        let stranger = test.unpaired("eve", "phone");
+        // The registry is read for a second, then no more, as by a refresh
+        // thread that died.
+        let reading = Duration::from_secs(1);
+        let started = Instant::now();
+        test.serve_with(spiegelbild_server::Settings {
+            read_registry_for: Some(reading),
+            ..Default::default()
+        });
         let photos = test.photos(&[(1, "a.jpg", bytes(810, 5_000))]);
         let mut connection = test.connect(&phone, Files::new(&photos)).await;
-        test.server().stop_reading_the_registry();
-        let stopped = Instant::now();
         let (why, _) = closed(&mut connection).await;
-        assert_eq!(why, Closed::Refused);
-        let took = stopped.elapsed();
-        // The bound is 5 seconds, looked at every second, from the last read.
-        assert!(took < Duration::from_secs(7), "took {took:?}");
-        let refused = within(
-            "the refusal",
-            connect(
-                &tablet,
-                test.server().key(),
-                test.server().addr(),
-                Files::new(&photos),
-                Settings::default(),
-            ),
-        )
-        .await;
-        assert_eq!(refused.err(), Some(Closed::Refused));
-        test.session_ended().await;
+        let took = started.elapsed().saturating_sub(reading);
+        // A fault of the server: nothing says the phone is not paired.
+        assert!(matches!(why, Closed::ServerFault(_)), "{why:?}");
+        // The bound is 5 seconds from the last read, looked at every second.
+        assert!(took >= Duration::from_secs(4), "too early: {took:?}");
+        assert!(took < Duration::from_secs(10), "too late: {took:?}");
+        // Told once to the sink, beside the session's end.
+        let mut notes = Vec::new();
+        for _ in 0..2 {
+            notes.push(within("a note", test.notes.recv()).await.expect("a note"));
+        }
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|note| matches!(note, Note::RegistryStale))
+                .count(),
+            1,
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().any(|note| matches!(note, Note::Ended { .. })),
+            "{notes:?}"
+        );
+        // A paired device is told the server failed; a stranger is refused.
+        for (device, paired) in [(&tablet, true), (&stranger, false)] {
+            let answer = within(
+                "the answer",
+                connect(
+                    device,
+                    test.server().key(),
+                    test.server().addr(),
+                    Files::new(&photos),
+                    Settings::default(),
+                ),
+            )
+            .await;
+            let why = answer.err();
+            if paired {
+                assert!(matches!(why, Some(Closed::ServerFault(_))), "{why:?}");
+            } else {
+                assert_eq!(why, Some(Closed::Refused));
+            }
+        }
+        assert!(
+            test.notes.try_recv().is_err(),
+            "the stale registry told once"
+        );
         test.stop().await;
     });
 }
@@ -1187,10 +1230,7 @@ fn a_session_that_panics_ends_its_connection_and_the_server_goes_on() {
         let mut connection = test.connect(&phone, Files::new(&photos)).await;
         offer(&connection, &photos).await;
         let (why, _) = closed(&mut connection).await;
-        assert!(
-            matches!(&why, Closed::Lost(text) if text.contains("the server failed")),
-            "{why:?}"
-        );
+        assert!(matches!(&why, Closed::ServerFault(_)), "{why:?}");
         test.session_ended().await;
         drop(partial);
         let mut again = test.connect(&phone, Files::new(&photos)).await;
@@ -1575,5 +1615,200 @@ fn a_reset_the_machine_orders_reaches_the_server() {
             matches!(read, Err(quinn::ReadError::Reset(_))),
             "the server sees the reset: {read:?}"
         );
+    });
+}
+
+// ---- after the second review ---------------------------------------------
+
+/// The Hello said and the Welcome heard, on a raw connection.
+async fn greet(link: &mut spiegelbild_transport::Connected, decoder: &mut Decoder) {
+    link.send
+        .write_all(&encoded(&Message::Hello(Hello { version: VERSION })))
+        .await
+        .unwrap();
+    let heard = Fake::messages(&mut link.recv, decoder, 1).await;
+    assert!(matches!(heard[..], [Message::Welcome(_)]), "{heard:?}");
+}
+
+#[test]
+fn a_device_that_reconnects_at_the_cap_takes_its_own_place_over() {
+    run(async {
+        let mut test = Test::new("reconnect-at-cap");
+        let phone = test.device("anna", "phone");
+        let tablet = test.device("anna", "tablet");
+        test.serve_with(spiegelbild_server::Settings {
+            most_connections: 1,
+            ..Default::default()
+        });
+        let dir = test.dir.join("phones").join("anna").join("phone");
+        let mut first = raw(&test, &phone, &dir).await;
+        greet(&mut first, &mut Decoder::new(Limits::default())).await;
+        // The phone changes networks: its second connection gets through.
+        let photos = test.photos(&[(1, "a.jpg", bytes(1500, 5_000))]);
+        let mut second = test.connect(&phone, Files::new(&photos)).await;
+        let saw = within("the first's close", first.connection.closed()).await;
+        assert_eq!(app_code(&saw), Some(close::DONE), "{saw:?}");
+        offer(&second, &photos).await;
+        all_archived(&endings(&mut second, 1).await);
+        test.session_ended().await;
+        // Another device is still refused at the cap.
+        let busy = within(
+            "the answer",
+            connect(
+                &tablet,
+                test.server().key(),
+                test.server().addr(),
+                Files::new(&[]),
+                Settings::default(),
+            ),
+        )
+        .await;
+        assert_eq!(busy.err(), Some(Closed::Busy));
+        close(second).await;
+        test.session_ended().await;
+        test.stop().await;
+    });
+}
+
+fn dummy(handle: u64) -> Picture {
+    Picture {
+        handle: Handle(handle),
+        hash: Hash([handle as u8; 32]),
+        size: 10,
+        reported: 0,
+        album: "Camera".into(),
+        name: format!("{handle}.jpg"),
+    }
+}
+
+#[test]
+fn every_offer_taken_ends_once_when_the_server_closes_while_offers_wait() {
+    run(async {
+        let dir = fresh_dir("offers-wait");
+        let phone = Identity::load_or_make(&dir).unwrap();
+        let fake = Fake::new();
+        for round in 0..30 {
+            let serving = async {
+                let (connection, mut send, mut recv) = fake.control().await;
+                let limits = Limits::default();
+                let mut decoder = Decoder::new(limits);
+                Fake::messages(&mut recv, &mut decoder, 1).await;
+                let welcome = Message::Welcome(Welcome {
+                    version: VERSION,
+                    limits,
+                });
+                send.write_all(&encoded(&welcome)).await.unwrap();
+                let offered = match &Fake::messages(&mut recv, &mut decoder, 1).await[..] {
+                    [Message::Offer(offer)] => offer.pictures.len(),
+                    other => panic!("{other:?}"),
+                };
+                let want = Message::Want(Want {
+                    first: 0,
+                    answers: vec![Answer::Busy; offered],
+                });
+                send.write_all(&encoded(&want)).await.unwrap();
+                // Closed right after the first want.
+                connection.close(quinn::VarInt::from_u32(close::DONE), b"done");
+                connection
+            };
+            let device = async {
+                let settings = Settings {
+                    waiting: 1,
+                    ..Settings::default()
+                };
+                let connection = connect_to_fake(&fake, &phone, Files::new(&[]), settings).await;
+                let (offering, mut events) = connection.split();
+                let offers = tokio::spawn(async move {
+                    let mut taken = Vec::new();
+                    for handle in 0.. {
+                        match offering.offer(dummy(handle)).await {
+                            Ok(()) => taken.push(Handle(handle)),
+                            Err(_) => break,
+                        }
+                    }
+                    taken
+                });
+                let mut ended = Vec::new();
+                loop {
+                    match within("an event", events.next()).await {
+                        Some(Event::Ended(handle, _)) => ended.push(handle),
+                        Some(Event::Closed(_)) => break,
+                        None => panic!("no Closed"),
+                    }
+                }
+                let taken = within("the offers", offers).await.unwrap();
+                (taken, ended)
+            };
+            let (_, (taken, mut ended)) = within("both", both(serving, device)).await;
+            ended.sort();
+            assert_eq!(taken, ended, "round {round}: every offer taken ends once");
+        }
+    });
+}
+
+#[test]
+fn a_stream_for_a_picture_already_received_is_stopped() {
+    run(async {
+        let mut test = Test::new("stopped-raw");
+        let phone = test.device("anna", "phone");
+        test.serve();
+        let dir = test.dir.join("phones").join("anna").join("phone");
+        let mut link = raw(&test, &phone, &dir).await;
+        let mut decoder = Decoder::new(Limits::default());
+        greet(&mut link, &mut decoder).await;
+        let content = bytes(1600, 100_000);
+        let offer = Message::Offer(Offer {
+            first: 0,
+            pictures: vec![Offered {
+                hash: Hash(*hash_of(&content).as_bytes()),
+                size: content.len() as u64,
+                reported: 0,
+                album: "Camera".into(),
+                name: "a.jpg".into(),
+            }],
+        });
+        link.send.write_all(&encoded(&offer)).await.unwrap();
+        let heard = Fake::messages(&mut link.recv, &mut decoder, 1).await;
+        assert!(
+            matches!(&heard[..], [Message::Want(want)] if want.answers == [Answer::Send { from: 0 }]),
+            "{heard:?}"
+        );
+        let header = |out: &mut Vec<u8>| {
+            UploadHeader {
+                picture: 0,
+                from: 0,
+            }
+            .encode(out)
+            .unwrap()
+        };
+        let mut upload = link.connection.open_uni().await.unwrap();
+        let mut bytes_out = Vec::new();
+        header(&mut bytes_out);
+        bytes_out.extend_from_slice(&content);
+        upload.write_all(&bytes_out).await.unwrap();
+        upload.finish().unwrap();
+        let heard = Fake::messages(&mut link.recv, &mut decoder, 1).await;
+        assert!(matches!(&heard[..], [Message::Receipt(_)]), "{heard:?}");
+        // A device that never resets sends the same picture again.
+        let mut again = link.connection.open_uni().await.unwrap();
+        let mut bytes_out = Vec::new();
+        header(&mut bytes_out);
+        again.write_all(&bytes_out).await.unwrap();
+        let written =
+            tokio::time::timeout(Duration::from_secs(5), again.write_all(&vec![0; 2 * MIB])).await;
+        assert!(
+            matches!(written, Ok(Err(quinn::WriteError::Stopped(_)))),
+            "the server stops the stream: {written:?}"
+        );
+        link.connection
+            .close(quinn::VarInt::from_u32(close::DONE), b"");
+        loop {
+            let note = within("a note", test.notes.recv()).await;
+            eprintln!("note {note:?}");
+            if matches!(note, Some(Note::Ended { .. })) {
+                break;
+            }
+        }
+        test.stop().await;
     });
 }

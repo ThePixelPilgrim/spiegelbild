@@ -17,14 +17,19 @@
 //!   stays bad.
 //! - **A snapshot older than [`MOST_AGE`]** admits nobody, and a timer on
 //!   the runtime that does no input or output ([`Gate::sweep_stale`])
-//!   closes every open connection with [`close::REFUSED`]: so a directory
+//!   closes every open connection with [`close::SERVER_FAULT`]: so a directory
 //!   of the devices that cannot be read, a read that hangs, or a refresh
-//!   thread that died cannot keep a revoked device admitted.
+//!   thread that died cannot keep a revoked device admitted. It is a fault of
+//!   the server, not a refusal: a key paired in the old snapshot passes the
+//!   handshake and is closed with [`close::SERVER_FAULT`] before its grant,
+//!   so that no device is told it is not paired; a key unknown to it is
+//!   refused as ever. Its going stale is told once to the sink.
 //! - **A revocation** reaches the open connections with the refresh: every
 //!   connection whose key the new snapshot no longer accepts is closed with
 //!   [`close::REFUSED`] at once; nothing waits for it to end.
 //! - **One connection per device** (rule `one_connection`): a new
-//!   connection of a device closes its older one with [`close::DONE`].
+//!   connection of a device takes the older one's place, and closes it with
+//!   [`close::DONE`] once it has that place.
 //! - **Pairing** is refused until the snapshot says an offer is open (it
 //!   never does yet: the pairing is not served).
 
@@ -94,14 +99,44 @@ impl Snapshot {
     }
 
     fn device(&self, key: &PublicKey) -> Option<&DeviceId> {
-        if !self.fresh() {
-            return None;
-        }
-        match self.devices.get(key.as_bytes()) {
-            Some(Known::Paired(id)) => Some(id),
+        match self.look(key) {
+            Look::Fresh(id) => Some(id),
             _ => None,
         }
     }
+
+    fn look(&self, key: &PublicKey) -> Look<'_> {
+        match self.devices.get(key.as_bytes()) {
+            Some(Known::Paired(id)) if self.fresh() => Look::Fresh(id),
+            Some(Known::Paired(_)) => Look::Stale,
+            _ => Look::No,
+        }
+    }
+}
+
+/// What a snapshot says of a key.
+enum Look<'a> {
+    /// Paired, in a snapshot fresh enough.
+    Fresh(&'a DeviceId),
+    /// Paired, in a snapshot too old to admit anyone.
+    Stale,
+    /// Not paired, or revoked.
+    No,
+}
+
+/// What the gate says to a sync connection after its handshake.
+pub(crate) enum Taken {
+    /// Taken in. `replaces`: the device has an older connection open, which
+    /// [`Ticket::close_older`] closes once this one has its place.
+    In {
+        device: DeviceId,
+        ticket: Ticket,
+        replaces: bool,
+    },
+    /// Paired in a snapshot too old: a fault of the server, not a refusal.
+    Stale,
+    /// Not paired, or revoked.
+    Refused,
 }
 
 struct Open {
@@ -120,6 +155,8 @@ struct State {
     /// the devices could not be read the last time.
     reported: BTreeSet<PathBuf>,
     unreadable: bool,
+    /// The snapshot's growing too old was told, and it was not read since.
+    stale_told: bool,
 }
 
 /// The gate of the server: see the module's doc.
@@ -163,6 +200,7 @@ impl Gate {
                 next: 0,
                 reported: BTreeSet::new(),
                 unreadable: false,
+                stale_told: false,
             }),
         })
     }
@@ -208,41 +246,46 @@ impl Gate {
             }
         }
         state.snapshot = Some(snapshot);
+        state.stale_told = false;
         new
     }
 
-    /// Closes every open connection when the snapshot is too old (or there
-    /// is none): no input or output, for a timer on the runtime.
-    pub(crate) fn sweep_stale(&self) {
-        let state = self.lock();
-        if state.snapshot.as_ref().is_some_and(Snapshot::fresh) {
-            return;
+    /// Closes every open connection as a fault of the server when the
+    /// snapshot is too old (or there is none): no input or output, for a
+    /// timer on the runtime. True the first time a snapshot is found too
+    /// old since it was read, for the caller to tell.
+    pub(crate) fn sweep_stale(&self) -> bool {
+        let mut state = self.lock();
+        let Some(snapshot) = state.snapshot.as_ref() else {
+            // Never read: told as unreadable, and nothing is open.
+            return false;
+        };
+        if snapshot.fresh() {
+            return false;
         }
         for open in state.open.values() {
-            refuse(&open.connection);
+            open.connection.close(
+                quinn::VarInt::from_u32(close::SERVER_FAULT),
+                b"the server cannot read its registry now; try again later",
+            );
         }
+        !std::mem::replace(&mut state.stale_told, true)
     }
 
     /// Takes a sync connection of `key` in: its device, and a ticket that
     /// keeps the connection known to the gate, so that a revocation ends
-    /// it. `None` when the key is not accepted now (the registry may have
-    /// changed since the handshake, or the snapshot grew too old). An older
-    /// connection of the same device is closed.
-    pub(crate) fn take(
-        self: &Arc<Gate>,
-        key: &PublicKey,
-        connection: &quinn::Connection,
-    ) -> Option<(DeviceId, Ticket)> {
+    /// it. The key is looked at again (the registry may have changed since
+    /// the handshake, or the snapshot grown too old). Nothing is closed
+    /// here: an older connection of the device is closed by
+    /// [`Ticket::close_older`].
+    pub(crate) fn take(self: &Arc<Gate>, key: &PublicKey, connection: &quinn::Connection) -> Taken {
         let mut state = self.lock();
-        let device = state.snapshot.as_ref()?.device(key)?.clone();
-        for open in state.open.values() {
-            if open.device == device {
-                open.connection.close(
-                    quinn::VarInt::from_u32(close::DONE),
-                    b"a newer connection of this device took its place",
-                );
-            }
-        }
+        let device = match state.snapshot.as_ref().map(|s| s.look(key)) {
+            Some(Look::Fresh(device)) => device.clone(),
+            Some(Look::Stale) => return Taken::Stale,
+            Some(Look::No) | None => return Taken::Refused,
+        };
+        let replaces = state.open.values().any(|open| open.device == device);
         let number = state.next;
         state.next += 1;
         state.open.insert(
@@ -253,22 +296,44 @@ impl Gate {
                 connection: connection.clone(),
             },
         );
-        Some((
+        Taken::In {
             device,
-            Ticket {
+            ticket: Ticket {
                 gate: self.clone(),
                 number,
             },
-        ))
+            replaces,
+        }
+    }
+}
+
+impl Ticket {
+    /// Closes the other open connections of this ticket's device, with
+    /// [`close::DONE`] (rule `one_connection`).
+    pub(crate) fn close_older(&self) {
+        let state = self.gate.lock();
+        let Some(this) = state.open.get(&self.number) else {
+            return;
+        };
+        for (number, open) in &state.open {
+            if *number != self.number && open.device == this.device {
+                open.connection.close(
+                    quinn::VarInt::from_u32(close::DONE),
+                    b"a newer connection of this device took its place",
+                );
+            }
+        }
     }
 }
 
 impl Judge for Gate {
     fn judge(&self, key: &PublicKey) -> Verdicts {
         let state = self.lock();
-        let sync = match state.snapshot.as_ref().and_then(|s| s.device(key)) {
-            Some(_) => Verdict::Accept,
-            None => Verdict::Refuse,
+        // A paired key in a snapshot too old passes the handshake, to be
+        // told of the server's fault before its grant, not refused.
+        let sync = match state.snapshot.as_ref().map(|s| s.look(key)) {
+            Some(Look::Fresh(_) | Look::Stale) => Verdict::Accept,
+            Some(Look::No) | None => Verdict::Refuse,
         };
         // The pairing is not served yet.
         Verdicts {
@@ -279,18 +344,24 @@ impl Judge for Gate {
 }
 
 /// The thread that reads the registry every [`REFRESH`] until `stop` is
-/// sent or dropped. What it cannot read is given to `report`, each once; a
-/// `report` that panics does not end the thread.
+/// sent or dropped, or, for tests, `read_for` has passed. What it cannot
+/// read is given to `report`, each once; a `report` that panics does not
+/// end the thread.
 pub(crate) fn watch(
     gate: Arc<Gate>,
     layout: Arc<Layout>,
     report: impl Fn(RegistryError) + Send + 'static,
     stop: mpsc::Receiver<()>,
+    read_for: Option<Duration>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
+    let started = Instant::now();
     thread::Builder::new()
         .name("spiegelbild-gate".into())
         .spawn(move || {
             while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(REFRESH) {
+                if read_for.is_some_and(|read_for| started.elapsed() > read_for) {
+                    return;
+                }
                 for error in gate.refresh(&layout) {
                     let _ = catch_unwind(AssertUnwindSafe(|| report(error)));
                 }
@@ -399,21 +470,51 @@ mod tests {
         );
     }
 
+    fn age(gate: &Gate) {
+        let old = Instant::now()
+            .checked_sub(MOST_AGE + Duration::from_millis(100))
+            .unwrap();
+        gate.lock().snapshot.as_mut().unwrap().read_at = old;
+    }
+
     #[test]
-    fn a_snapshot_too_old_admits_nobody() {
+    fn a_snapshot_too_old_lets_a_paired_key_through_the_handshake_only_to_be_told_of_the_fault() {
         let root = fresh_dir("gate-stale");
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
         let gate = Gate::new();
         assert!(gate.refresh(&layout).is_empty());
-        let old = Instant::now()
-            .checked_sub(MOST_AGE + Duration::from_millis(100))
-            .unwrap();
-        gate.lock().snapshot.as_mut().unwrap().read_at = old;
+        age(&gate);
+        // Through the handshake, so that it is not told "refused".
         assert_eq!(
             gate.judge(&PublicKey::from_bytes(KEY)).sync,
+            Verdict::Accept
+        );
+        // A key the old snapshot does not know is refused as ever.
+        assert_eq!(
+            gate.judge(&PublicKey::from_bytes(OTHER)).sync,
             Verdict::Refuse
         );
+    }
+
+    #[test]
+    fn a_snapshot_going_stale_is_told_once_until_it_is_read_again() {
+        let root = fresh_dir("gate-stale-told");
+        let layout = Layout::open(&root).unwrap();
+        let gate = Gate::new();
+        assert!(
+            !gate.sweep_stale(),
+            "never read: told as unreadable instead"
+        );
+        assert!(gate.refresh(&layout).is_empty());
+        assert!(!gate.sweep_stale(), "fresh");
+        age(&gate);
+        assert!(gate.sweep_stale(), "told the first time");
+        assert!(!gate.sweep_stale(), "not told again");
+        assert!(gate.refresh(&layout).is_empty());
+        assert!(!gate.sweep_stale(), "fresh again");
+        age(&gate);
+        assert!(gate.sweep_stale(), "told again after a read");
     }
 
     #[test]
@@ -428,7 +529,7 @@ mod tests {
             let _ = reported.send(error.to_string());
             panic!("a sink that panics");
         };
-        let thread = watch(gate.clone(), layout.clone(), report, stopped).unwrap();
+        let thread = watch(gate.clone(), layout.clone(), report, stopped, None).unwrap();
         let devices = layout.registry().join("devices").join("anna");
         fs::write(devices.join("stray-1"), b"x\n").unwrap();
         let wait = Duration::from_secs(10);

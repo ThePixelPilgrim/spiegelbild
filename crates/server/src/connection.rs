@@ -259,6 +259,9 @@ async fn write_control(
             Err(_) => return,
         }
     }
+    // The queue ended without a word: the session is gone without ending
+    // the stream. It is reset, never finished as if done.
+    let _ = send.reset(VarInt::from_u32(close::SERVER_FAULT));
 }
 
 async fn accept_uploads(

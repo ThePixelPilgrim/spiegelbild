@@ -212,6 +212,7 @@ fn closed_by(error: ConnectionError) -> Closed {
                 Ok(close::REFUSED) => Closed::Refused,
                 Ok(close::BUSY) => Closed::Busy,
                 Ok(close::PROTOCOL) => Closed::DeviceError(reason),
+                Ok(close::SERVER_FAULT) => Closed::Lost(format!("the server failed: {reason}")),
                 _ => Closed::Lost(error.to_string()),
             }
         }

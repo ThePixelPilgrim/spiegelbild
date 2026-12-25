@@ -742,14 +742,19 @@ fn a_server_stopped_while_a_device_is_connected_ends_its_connection_as_lost() {
         assert!(matches!(why, Closed::Lost(_)), "{why:?}");
         assert_eq!(ended, [(Handle(3), Ending::NotEnded)]);
         within("the server to stop", stopping).await.unwrap();
+        // `stop` joined the session's thread: its last note is in.
+        assert!(
+            matches!(test.notes.try_recv(), Ok(Note::Ended { .. })),
+            "the session ended before stop returned"
+        );
         held.release();
 
+        // The pictures archived before keep both entries; the one cut has
+        // none and is not stored.
         let anna = DeviceId::new("anna", "phone");
-        for photo in &photos {
-            let (device_entry, shared_entry) = entries(&test.layout, &anna, photo);
-            assert_eq!(device_entry, shared_entry, "half linked: {photo:?}");
-        }
         assert!(archived(&test.layout, &anna, &photos[0]));
+        assert!(archived(&test.layout, &anna, &photos[1]));
+        assert_eq!(entries(&test.layout, &anna, &photos[2]), (false, false));
         assert!(!test.layout.content_path(&photos[2].hash()).exists());
     });
 }
@@ -1102,5 +1107,128 @@ fn a_connection_that_says_nothing_is_ended_after_the_deadline() {
         assert_eq!(app_code(&saw), Some(close::PROTOCOL), "{saw:?}");
         test.session_ended().await;
         test.stop().await;
+    });
+}
+
+// ---- after review: the server's driver -----------------------------------
+
+/// Makes a directory unwritable until dropped.
+struct Unwritable(PathBuf);
+
+impl Unwritable {
+    fn new(dir: PathBuf) -> Unwritable {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        Unwritable(dir)
+    }
+}
+
+impl Drop for Unwritable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn an_error_of_the_disk_reaches_the_sink_and_the_picture_is_offered_again_later() {
+    run(async {
+        let mut test = Test::new("disk-error");
+        let phone = test.device("anna", "phone");
+        test.serve();
+        let photos = test.photos(&[(1, "a.jpg", bytes(900, 5_000))]);
+        let partial = Unwritable::new(test.root.join(".spiegelbild/partial"));
+        let mut connection = test.connect(&phone, Files::new(&photos)).await;
+        offer(&connection, &photos).await;
+        assert_eq!(
+            endings(&mut connection, 1).await,
+            [(Handle(1), Ending::OfferAgainLater)]
+        );
+        match within("the fault", test.notes.recv()).await {
+            Some(Note::Fault { device, .. }) => assert_eq!(device, DeviceId::new("anna", "phone")),
+            other => panic!("a fault for the log: {other:?}"),
+        }
+        drop(partial);
+        close(connection).await;
+        test.session_ended().await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_session_that_panics_ends_its_connection_and_the_server_goes_on() {
+    run(async {
+        let mut test = Test::new("session-panics");
+        let phone = test.device("anna", "phone");
+        // A sink that panics on a fault: it is called on the session's
+        // thread.
+        let (to_notes, notes) = mpsc::unbounded_channel();
+        let sink = Arc::new(move |note: Note| {
+            if let Note::Fault { .. } = note {
+                panic!("a sink that panics");
+            }
+            let _ = to_notes.send(note);
+        });
+        test.notes = notes;
+        test.server = Some(
+            serve(&test.root, loopback(), Default::default(), sink).expect("the server starts"),
+        );
+        let photos = test.photos(&[(1, "a.jpg", bytes(910, 5_000))]);
+        let partial = Unwritable::new(test.root.join(".spiegelbild/partial"));
+        let mut connection = test.connect(&phone, Files::new(&photos)).await;
+        offer(&connection, &photos).await;
+        let (why, _) = closed(&mut connection).await;
+        assert!(
+            matches!(&why, Closed::Lost(text) if text.contains("the server failed")),
+            "{why:?}"
+        );
+        test.session_ended().await;
+        drop(partial);
+        let mut again = test.connect(&phone, Files::new(&photos)).await;
+        offer(&again, &photos).await;
+        all_archived(&endings(&mut again, 1).await);
+        close(again).await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn stop_waits_for_the_sessions_until_its_deadline_and_reports_the_ones_left() {
+    run(async {
+        let mut test = Test::new("stop-deadline");
+        let phone = test.device("anna", "phone");
+        // A sink that holds the session's thread at its last note.
+        let (to_notes, notes) = mpsc::unbounded_channel();
+        let (release, held) = std_mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let sink = Arc::new(move |note: Note| {
+            let ended = matches!(note, Note::Ended { .. });
+            let _ = to_notes.send(note);
+            if ended {
+                let _ = held.lock().unwrap().recv_timeout(WAIT);
+            }
+        });
+        test.notes = notes;
+        let settings = spiegelbild_server::Settings {
+            stop_within: Duration::from_millis(300),
+            ..Default::default()
+        };
+        test.server = Some(serve(&test.root, loopback(), settings, sink).expect("the server"));
+        let photos = test.photos(&[]);
+        let mut connection = test.connect(&phone, Files::new(&photos)).await;
+        let started = Instant::now();
+        test.stop().await;
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(3), "took {took:?}");
+        let (why, _) = closed(&mut connection).await;
+        assert!(matches!(why, Closed::Lost(_)), "{why:?}");
+        let mut still = None;
+        while let Ok(note) = test.notes.try_recv() {
+            if let Note::StillRunning { sessions } = note {
+                still = Some(sessions);
+            }
+        }
+        assert_eq!(still, Some(1), "the session left running is reported");
+        drop(release);
     });
 }

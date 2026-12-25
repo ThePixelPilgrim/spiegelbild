@@ -16,3 +16,7 @@ pub const PROTOCOL: u32 = 2;
 /// The server has as many connections open as it takes; the device may try
 /// again shortly.
 pub const BUSY: u32 = 3;
+
+/// The server failed on this connection (a fault of its own, not of the
+/// device); the device may try again.
+pub const SERVER_FAULT: u32 = 4;

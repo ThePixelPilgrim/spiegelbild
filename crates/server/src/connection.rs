@@ -34,6 +34,7 @@
 
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,7 +48,7 @@ use spiegelbild_wire::{Limits, close};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::serve::Note;
+use crate::serve::{Note, Settings};
 use crate::session::{Order, Session};
 
 /// The most bytes of a stream read at once.
@@ -90,17 +91,19 @@ enum Go {
 }
 
 /// Starts the driver of an admitted sync connection of `device`. `keep` is
-/// dropped when the session's thread ends. `sink` is given the session's
+/// dropped when the session's thread ends, before [`Note::Ended`]; `last`
+/// is dropped after it, as the thread's very last step. `sink` is given the session's
 /// faults and, last, [`Note::Ended`].
 pub(crate) fn start(
     connection: quinn::Connection,
     device: DeviceId,
     layout: Arc<Layout>,
-    limits: Limits,
-    first_bytes_within: Duration,
+    settings: Settings,
     sink: Arc<dyn Fn(Note) + Send + Sync>,
     keep: impl Send + 'static,
+    last: impl Send + 'static,
 ) -> std::io::Result<thread::JoinHandle<()>> {
+    let (limits, first_bytes_within) = (settings.limits, settings.first_bytes_within);
     let (inputs, received) = mpsc::unbounded_channel();
     let (to_write, writes) = mpsc::unbounded_channel();
     let thread = {
@@ -108,17 +111,29 @@ pub(crate) fn start(
         thread::Builder::new()
             .name("spiegelbild-session".into())
             .spawn(move || {
-                run(
-                    received,
-                    &connection,
-                    &layout,
-                    device.clone(),
-                    limits,
-                    to_write,
-                    &*sink,
-                );
+                // A panic of the session (or of the sink, called here) ends
+                // the connection with a fault of the server; the server
+                // goes on.
+                let ran = catch_unwind(AssertUnwindSafe(|| {
+                    run(
+                        received,
+                        &connection,
+                        &layout,
+                        device.clone(),
+                        limits,
+                        to_write,
+                        &*sink,
+                    )
+                }));
+                if ran.is_err() {
+                    connection.close(
+                        VarInt::from_u32(close::SERVER_FAULT),
+                        b"the server failed on this connection",
+                    );
+                }
                 drop(keep);
-                sink(Note::Ended { device });
+                let _ = catch_unwind(AssertUnwindSafe(|| sink(Note::Ended { device })));
+                drop(last);
             })
     };
     let thread = match thread {
@@ -187,8 +202,11 @@ async fn accept_control(
         inputs.clone(),
     ));
     tokio::spawn(read_control(connection.clone(), recv, going, inputs, heard));
-    // The control stream is one, and quinn renews the credit of a freed
-    // stream: a second one ends the connection.
+    // The control stream is one. quinn renews the credit of a freed
+    // stream, so a second could come only once the first is freed, which
+    // needs its end or reset by the device, and each of those already ends
+    // the connection (`read_control`): this cannot be reached, and stays
+    // as a guard should that change.
     if connection.accept_bi().await.is_ok() {
         protocol_close(&connection, "a second control stream");
     }
@@ -493,7 +511,9 @@ impl Driver<'_> {
             if rest == 0 {
                 let _ = lane.go.try_send(Go::Next);
             } else {
-                lane.untaken = untaken[untaken.len() - rest..].to_vec();
+                let mut untaken = untaken;
+                untaken.drain(..untaken.len() - rest);
+                lane.untaken = untaken;
             }
         }
     }
@@ -513,7 +533,9 @@ impl Driver<'_> {
                 let _ = go.try_send(Go::Next);
             }
         } else {
-            self.control = untaken[untaken.len() - rest..].to_vec();
+            let mut untaken = untaken;
+            untaken.drain(..untaken.len() - rest);
+            self.control = untaken;
         }
     }
 }

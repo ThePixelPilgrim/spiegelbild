@@ -1,16 +1,31 @@
 //! The running server: the endpoint, the connections through the gate, the
 //! registry watched.
 //!
-//! **What a connection costs.** An admitted sync connection is one thread
-//! (its [`Session`](crate::Session), which does the disk work) and, on the
-//! runtime, a task that accepts its control stream, one that reads and one
-//! that writes it, one that accepts upload streams, one that waits for the
-//! connection's end, and one per upload stream open (at most twice
-//! `uploads`). A handshake in progress is a task, bounded by the transport
-//! (64 at once). The admitted connections are bounded by
-//! [`Settings::most_connections`]: one more is closed with
-//! [`close::BUSY`]. The server besides has one thread that reads the
-//! registry.
+//! **What a connection costs.** An admitted sync connection is:
+//! - one thread, its [`Session`](crate::Session), which does the disk
+//!   work;
+//! - on the runtime, a task that accepts its control stream, one that
+//!   reads and one that writes it, one that accepts upload streams, one
+//!   that waits for the connection's end, one for the deadline of its first
+//!   control bytes, and one per upload stream open (at most twice
+//!   `uploads`: 32 by default);
+//! - the driver's queues: at most one chunk of 64 KiB unconsumed per
+//!   stream, `(2 × uploads + 1) × 64 KiB`, 2.1 MiB by default, and the
+//!   control bytes the session gives while the earlier are not written
+//!   (at most 15 times a chunk and `22 × uploads` bytes, about 1 MiB);
+//! - quinn's buffers: what the device sent and the driver has not read, up
+//!   to the connection's window, `(2 × uploads + 1) × 1 MiB`, 33 MiB by
+//!   default, and its send window of 1 MiB.
+//!
+//! So at most about 37 MiB per connection with the default limits, and
+//! 2.4 GiB for 64 connections, all of paired devices: before the grant a
+//! connection may make the server hold 4 KiB of stream data. A handshake
+//! in progress is a task, bounded by the transport (64 at once, 4 per
+//! address). The admitted connections are bounded by
+//! [`Settings::most_connections`]: one more is closed with [`close::BUSY`]
+//! before its grant. One device has one connection: its newer one closes
+//! the older. The server besides has one thread that reads the registry
+//! and a timer that looks at the snapshot's age.
 
 use std::fmt;
 use std::io;
@@ -49,11 +64,17 @@ pub enum Note {
     /// A connection of `device` ended, and what its session held is let
     /// go.
     Ended { device: DeviceId },
+    /// [`Server::stop`] returned with this many sessions still running;
+    /// they end with their connections, which are closed.
+    StillRunning { sessions: usize },
 }
 
 /// Where the server's notes go. Called on the sessions' threads and the
-/// registry's thread, never on the runtime's; a sink that blocks holds up
-/// the connection whose note it is.
+/// registry's thread, and, for what [`serve`] reads at the start and what
+/// [`Server::stop`] leaves running, on the caller's. A sink that blocks
+/// holds up the connection whose note it is; one that panics ends that
+/// connection (on a session's thread) or loses the note (elsewhere), and
+/// the server goes on.
 pub type Sink = Arc<dyn Fn(Note) + Send + Sync>;
 
 /// How the server runs.
@@ -66,6 +87,8 @@ pub struct Settings {
     /// How long an admitted connection may take to send its first control
     /// bytes before it is ended.
     pub first_bytes_within: Duration,
+    /// How long [`Server::stop`] waits for the sessions to end.
+    pub stop_within: Duration,
 }
 
 impl Default for Settings {
@@ -74,6 +97,7 @@ impl Default for Settings {
             limits: Limits::default(),
             most_connections: 64,
             first_bytes_within: Duration::from_secs(10),
+            stop_within: Duration::from_secs(5),
         }
     }
 }
@@ -119,6 +143,9 @@ pub struct Server {
     stop_gate: Mutex<Option<mpsc::Sender<()>>>,
     sweeping: tokio::task::JoinHandle<()>,
     gate_thread: Option<thread::JoinHandle<()>>,
+    running: Arc<AtomicUsize>,
+    stop_within: Duration,
+    sink: Sink,
 }
 
 /// Serves the archive at `root` on `at`: the server's key is loaded, or
@@ -136,7 +163,7 @@ pub fn serve(
     let keys = KeyPair::load_or_make(layout.server_key()).map_err(ServeError::Key)?;
     let gate = Gate::new();
     for error in gate.refresh(&layout) {
-        sink(Note::RegistryUnreadable(error));
+        tell(&sink, Note::RegistryUnreadable(error));
     }
     let end =
         ServerEnd::new(&keys, gate.clone(), &settings.limits).map_err(ServeError::Transport)?;
@@ -165,7 +192,10 @@ pub fn serve(
         })
     };
     let threads = Arc::new(Mutex::new(Vec::new()));
+    let running = Arc::new(AtomicUsize::new(0));
+    let stop_sink = sink.clone();
     let accepting = tokio::spawn(accept(Accepting {
+        running: running.clone(),
         endpoint: endpoint.clone(),
         end,
         gate,
@@ -184,6 +214,9 @@ pub fn serve(
         stop_gate: Mutex::new(Some(stop_gate)),
         sweeping,
         gate_thread: Some(gate_thread),
+        running,
+        stop_within: settings.stop_within,
+        sink: stop_sink,
     })
 }
 
@@ -206,7 +239,10 @@ impl Server {
     }
 
     /// Stops the server: the endpoint and every connection are closed, and
-    /// the threads of the sessions and of the registry are joined.
+    /// the threads of the sessions and of the registry are joined, for at
+    /// most [`Settings::stop_within`]; the sessions still running then are
+    /// told to the sink ([`Note::StillRunning`]) and left to end with their
+    /// closed connections.
     pub async fn stop(mut self) {
         self.endpoint
             .close(quinn::VarInt::from_u32(close::DONE), b"the server stops");
@@ -217,15 +253,21 @@ impl Server {
         drop(lock(&self.stop_gate).take());
         self.sweeping.abort();
         let gate_thread = self.gate_thread.take();
-        let _ = tokio::task::spawn_blocking(move || {
+        let joining = tokio::task::spawn_blocking(move || {
             for thread in threads {
                 let _ = thread.join();
             }
             if let Some(thread) = gate_thread {
                 let _ = thread.join();
             }
-        })
-        .await;
+        });
+        if tokio::time::timeout(self.stop_within, joining)
+            .await
+            .is_err()
+        {
+            let sessions = self.running.load(Ordering::Acquire);
+            tell(&self.sink, Note::StillRunning { sessions });
+        }
         self.endpoint.wait_idle().await;
     }
 }
@@ -243,6 +285,11 @@ impl Drop for Server {
     }
 }
 
+/// Gives `note` to the sink; a sink that panics loses it.
+fn tell(sink: &Sink, note: Note) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(note)));
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
@@ -257,7 +304,24 @@ struct Accepting {
     settings: Settings,
     sink: Sink,
     open: Arc<AtomicUsize>,
+    running: Arc<AtomicUsize>,
     threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+}
+
+/// A session's thread counted as running, until it is dropped.
+struct Running(Arc<AtomicUsize>);
+
+impl Running {
+    fn start(running: &Arc<AtomicUsize>) -> Running {
+        running.fetch_add(1, Ordering::AcqRel);
+        Running(running.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// One of the places for connections open, given back when the
@@ -321,10 +385,10 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
         connection,
         device,
         accepting.layout.clone(),
-        accepting.settings.limits,
-        accepting.settings.first_bytes_within,
+        accepting.settings,
         accepting.sink.clone(),
         (ticket, place),
+        Running::start(&accepting.running),
     );
     if let Ok(thread) = started {
         let mut threads = lock(&accepting.threads);

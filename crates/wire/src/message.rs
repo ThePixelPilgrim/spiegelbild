@@ -12,7 +12,8 @@ pub struct Hash(pub [u8; 32]);
 pub enum ProtocolError {
     /// A field reaches past the end of its body.
     Truncated,
-    /// The stream ended inside a frame.
+    /// The stream ended inside a frame, or, on a pairing, before the one
+    /// message the receiver waits for.
     EndedInFrame,
     /// An integer is written in a longer form than it needs.
     NonMinimalInteger,
@@ -26,7 +27,8 @@ pub enum ProtocolError {
     CountExceedsBody,
     /// An answer of a Want other than 0, 1 or 2.
     UnknownAnswer(u8),
-    /// A reason of a Refusal other than 1 to 4.
+    /// A reason of a Refusal other than 1 to 4, or of a NotPaired other
+    /// than 1.
     UnknownReason(u8),
     /// A frame's body is longer than [`Limits::frame_body`].
     FrameTooLarge { len: u64, limit: usize },
@@ -203,24 +205,7 @@ impl Message {
     /// Appends the message's bytes (type, body length, body) to `out`.
     /// On an error `out` is left as it was.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        let start = out.len();
-        let result = self.encode_unchecked(out);
-        if result.is_err() {
-            out.truncate(start);
-        }
-        result
-    }
-
-    fn encode_unchecked(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        out.push(self.type_byte());
-        let length_at = out.len();
-        self.encode_body(out)?;
-        // The body is written; its length goes in front of it.
-        let body_len = out.len() - length_at;
-        varint::put(out, body_len as u64)?;
-        let length_len = out.len() - length_at - body_len;
-        out[length_at..].rotate_right(length_len);
-        Ok(())
+        encode_frame(out, self.type_byte(), |out| self.encode_body(out))
     }
 
     fn type_byte(&self) -> u8 {
@@ -306,6 +291,31 @@ impl Message {
         }
         decode_body(kind, body, limits)
     }
+}
+
+/// Appends a frame of type `kind` whose body `body` writes: type, body
+/// length, body. On an error `out` is left as it was.
+pub(crate) fn encode_frame(
+    out: &mut Vec<u8>,
+    kind: u8,
+    body: impl FnOnce(&mut Vec<u8>) -> Result<(), EncodeError>,
+) -> Result<(), EncodeError> {
+    let start = out.len();
+    let result = (|| {
+        out.push(kind);
+        let length_at = out.len();
+        body(out)?;
+        // The body is written; its length goes in front of it.
+        let body_len = out.len() - length_at;
+        varint::put(out, body_len as u64)?;
+        let length_len = out.len() - length_at - body_len;
+        out[length_at..].rotate_right(length_len);
+        Ok(())
+    })();
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
 }
 
 /// A frame's body length, refused if over the limit.

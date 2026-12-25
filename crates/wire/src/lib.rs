@@ -9,15 +9,20 @@ mod decoder;
 mod device;
 mod limits;
 mod message;
+mod pairing;
 mod server;
 mod varint;
 
-pub use decoder::{Decoder, UploadHeaderReader};
+pub use decoder::{Decoder, Messages, UploadHeaderReader};
 pub use device::{Action, DeviceSession, Ending, Handle, Picture, Transmit};
 pub use limits::Limits;
 pub use message::{
     Answer, EncodeError, GivenUp, Hash, Hello, Message, Offer, Offered, ProtocolError, Reason,
     Receipt, Refusal, UploadHeader, Want, Welcome,
+};
+pub use pairing::{
+    CodeError, DevicePairing, LookedUp, NotPairedReason, PairingCode, PairingCommand,
+    PairingMessage, PairingOutcome, Secret, ServerPairing,
 };
 pub use server::{Began, Command, Filed, Finished, Found, Outcome, ServerSession, Write, Wrote};
 

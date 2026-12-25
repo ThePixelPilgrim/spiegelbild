@@ -1,8 +1,37 @@
 //! Bytes in pieces of any size to messages, within limits.
 
+use std::marker::PhantomData;
+
 use crate::limits::Limits;
-use crate::message::{Message, ProtocolError, UploadHeader, decode_body, frame_len};
+use crate::message::{Message, ProtocolError, UploadHeader, frame_len};
+use crate::pairing::PairingMessage;
 use crate::varint::{self, Parsed};
+
+/// A set of message types a [`Decoder`] reads: [`Message`], those of a sync
+/// connection, or [`PairingMessage`], those of a pairing connection. A type
+/// of the other set is unknown to it.
+pub trait Messages: sealed::Body {}
+
+impl Messages for Message {}
+impl Messages for PairingMessage {}
+
+pub(crate) mod sealed {
+    use crate::limits::Limits;
+    use crate::message::ProtocolError;
+
+    pub trait Body: Sized {
+        /// Decodes the body of a message of type `kind`.
+        fn decode_body(kind: u8, body: &[u8], limits: &Limits) -> Result<Self, ProtocolError>;
+    }
+}
+
+use sealed::Body;
+
+impl Body for Message {
+    fn decode_body(kind: u8, body: &[u8], limits: &Limits) -> Result<Self, ProtocolError> {
+        crate::message::decode_body(kind, body, limits)
+    }
+}
 
 /// The most bytes of a frame's head: the type and an 8-byte length.
 const HEAD: usize = 9;
@@ -10,8 +39,12 @@ const HEAD: usize = 9;
 /// Reads control messages from the bytes of a stream, fed in pieces of any
 /// size. It holds at most one unfinished frame. After an error it gives that
 /// error again on every call.
+///
+/// Which messages it reads is chosen by who makes it: [`Decoder::new`] reads
+/// those of a sync connection, [`Decoder::pairing`] those of a pairing
+/// connection; each refuses the types of the other as unknown.
 #[derive(Debug)]
-pub struct Decoder {
+pub struct Decoder<M: Messages = Message> {
     limits: Limits,
     /// The bytes of a head not yet complete.
     head: [u8; HEAD],
@@ -21,10 +54,25 @@ pub struct Decoder {
     /// The bytes of that body so far.
     body: Vec<u8>,
     failed: Option<ProtocolError>,
+    messages: PhantomData<fn() -> M>,
 }
 
-impl Decoder {
+impl Decoder<Message> {
+    /// A decoder of the messages of a sync connection.
     pub fn new(limits: Limits) -> Self {
+        Decoder::of(limits)
+    }
+}
+
+impl Decoder<PairingMessage> {
+    /// A decoder of the messages of a pairing connection.
+    pub fn pairing(limits: Limits) -> Self {
+        Decoder::of(limits)
+    }
+}
+
+impl<M: Messages> Decoder<M> {
+    fn of(limits: Limits) -> Self {
         Decoder {
             limits,
             head: [0; HEAD],
@@ -32,6 +80,7 @@ impl Decoder {
             frame: None,
             body: Vec::new(),
             failed: None,
+            messages: PhantomData,
         }
     }
 
@@ -44,7 +93,7 @@ impl Decoder {
     /// Reads from `input` until one message is complete and returns it, with
     /// `input` advanced past its last byte. Returns `None` when all of
     /// `input` is taken and no message is complete; its bytes are kept.
-    pub fn next_message(&mut self, input: &mut &[u8]) -> Result<Option<Message>, ProtocolError> {
+    pub fn next_message(&mut self, input: &mut &[u8]) -> Result<Option<M>, ProtocolError> {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
@@ -55,7 +104,7 @@ impl Decoder {
         result
     }
 
-    fn step(&mut self, input: &mut &[u8]) -> Result<Option<Message>, ProtocolError> {
+    fn step(&mut self, input: &mut &[u8]) -> Result<Option<M>, ProtocolError> {
         loop {
             let Some((kind, len)) = self.frame else {
                 if input.is_empty() {
@@ -84,7 +133,7 @@ impl Decoder {
                 let (body, rest) = input.split_at(len);
                 *input = rest;
                 self.frame = None;
-                return decode_body(kind, body, &self.limits).map(Some);
+                return M::decode_body(kind, body, &self.limits).map(Some);
             }
             if self.body.is_empty() {
                 self.body.reserve_exact(len);
@@ -96,7 +145,7 @@ impl Decoder {
                 return Ok(None);
             }
             self.frame = None;
-            let message = decode_body(kind, &self.body, &self.limits);
+            let message = M::decode_body(kind, &self.body, &self.limits);
             self.body.clear();
             return message.map(Some);
         }

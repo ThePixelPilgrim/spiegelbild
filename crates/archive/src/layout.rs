@@ -31,18 +31,24 @@ pub enum LayoutError {
 }
 
 impl Layout {
-    /// Makes the roots below `root`, each flushed into its parent, and proves,
-    /// by hard-linking a probe file, that a partial upload can become a stored
-    /// content and a stored content can be linked into both trees.
-    pub fn open(root: &Path) -> Result<Self, LayoutError> {
-        let layout = Self {
+    /// The roots below `root` as they are, for a reader: nothing is made,
+    /// written or proven. What is not there is not there for the reader.
+    pub fn at(root: &Path) -> Self {
+        Self {
             contents: root.join(".spiegelbild").join("contents"),
             partial: root.join(".spiegelbild").join("partial"),
             devices: root.join("devices"),
             shared: root.join("shared"),
             registry: root.join(".spiegelbild").join("registry"),
             server_key: root.join(".spiegelbild").join("keys").join("server.key"),
-        };
+        }
+    }
+
+    /// Makes the roots below `root`, each flushed into its parent, and proves,
+    /// by hard-linking a probe file, that a partial upload can become a stored
+    /// content and a stored content can be linked into both trees.
+    pub fn open(root: &Path) -> Result<Self, LayoutError> {
+        let layout = Self::at(root);
         for dir in [
             &layout.contents,
             &layout.partial,

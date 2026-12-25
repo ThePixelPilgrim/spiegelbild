@@ -495,6 +495,94 @@ fn a_command_run_as_another_user_than_the_archive_s_is_refused_with_who_owns_it(
     assert!(ran.status.success(), "{:?}", ran.err);
 }
 
+/// Every path below `dir` with the time it was last changed, sorted: a
+/// file made and removed again changes its directory's time.
+fn listing_with_times(dir: &Path) -> Vec<(PathBuf, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut found: Vec<(PathBuf, i64, i64)> = std::iter::once(dir.to_path_buf())
+        .chain(listing(dir))
+        .map(|path| {
+            let meta = fs::symlink_metadata(&path).unwrap();
+            (path, meta.mtime(), meta.mtime_nsec())
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Makes `dir` and everything below it read-only, or writable again.
+fn read_only(dir: &Path, read_only: bool) {
+    for path in std::iter::once(dir.to_path_buf()).chain(listing(dir)) {
+        if path.is_dir() {
+            let mode = if read_only { 0o555 } else { 0o755 };
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn devices_writes_nothing_into_the_archive_and_reads_one_it_may_not_write() {
+    let dir = fresh_dir("devices-reads-only");
+    let root = dir.join("archive");
+    Layout::open(&root).unwrap();
+    let args = [
+        "enrol",
+        path(&root),
+        "anna",
+        "phone",
+        "--address",
+        "192.0.2.7",
+    ];
+    assert!(run(&args).status.success());
+    // Times kept apart from the time of the run, which is in whole
+    // seconds on some file systems.
+    thread::sleep(Duration::from_millis(1100));
+    let before = listing_with_times(&root);
+    let ran = run(&["devices", path(&root)]);
+    assert!(ran.status.success(), "{:?}", ran.err);
+    assert_eq!(listing_with_times(&root), before, "devices wrote");
+
+    // An archive of another user that may be read, not written, stands
+    // in as one this user may not write.
+    read_only(&root, true);
+    let ran = run(&["devices", path(&root)]);
+    read_only(&root, false);
+    assert!(ran.status.success(), "{:?}", ran.err);
+    assert_eq!(ran.out.trim(), "no device is paired yet");
+}
+
+#[test]
+fn devices_on_a_registry_it_may_not_read_says_it_is_another_user_s() {
+    let dir = fresh_dir("devices-registry-closed");
+    let root = dir.join("archive");
+    Layout::open(&root).unwrap();
+    let args = [
+        "enrol",
+        path(&root),
+        "anna",
+        "phone",
+        "--address",
+        "192.0.2.7",
+    ];
+    assert!(run(&args).status.success());
+    let registry = root.join(".spiegelbild").join("registry");
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&registry).is_ok() {
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: a directory of mode 000 can still be read by this user");
+        return;
+    }
+    let args = ["devices", path(&root)];
+    let ran = run(&args);
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
+    let sentence = one_sentence(&ran, &args);
+    assert!(
+        sentence.starts_with("This archive belongs to another user ("),
+        "{sentence}"
+    );
+    assert!(sentence.contains("spiegelbild devices"), "{sentence}");
+}
+
 #[test]
 fn an_archive_this_user_may_not_look_into_is_told_as_another_user_s() {
     let dir = fresh_dir("not-looked-into");

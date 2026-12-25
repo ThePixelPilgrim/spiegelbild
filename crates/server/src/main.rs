@@ -49,7 +49,7 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
-use spiegelbild_server::{Note, ServeError, Server, Settings, Step};
+use spiegelbild_server::{Note, RegistryError, ServeError, Server, Settings, Step};
 use spiegelbild_transport::{KeyPair, fill_random};
 use spiegelbild_wire::{PairingCode, Secret};
 use tokio::signal::unix::{SignalKind, signal};
@@ -678,7 +678,15 @@ fn enrol(args: &[OsString]) -> Result<(), Exit> {
 fn devices(args: &[OsString]) -> Result<(), Exit> {
     let parsed = parse("devices", DEVICES, args, &["<archive directory>"], &[])?;
     let layout = existing(&PathBuf::from(&parsed.places[0]), "devices", false)?;
-    let (mut devices, bad) = spiegelbild_server::list_readable(&layout).map_err(failed)?;
+    let (mut devices, bad) = match spiegelbild_server::list_readable(&layout) {
+        Ok(read) => read,
+        Err(RegistryError::Io { path, source })
+            if source.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            return Err(failed(another_user(owner_of(&path), "devices")));
+        }
+        Err(error) => return Err(failed(error)),
+    };
     devices.sort_by(|a, b| (a.id.person(), a.id.device()).cmp(&(b.id.person(), b.id.device())));
     if devices.is_empty() && bad.is_empty() {
         say("no device is paired yet");
@@ -752,8 +760,10 @@ fn directory(root: &Path) -> Result<&Path, Exit> {
 /// The archive at `root`, which must be one already: a command that only
 /// reads or changes the registry looks before it opens anything, so that
 /// it writes nothing into a directory that holds no archive. A command
-/// that `writes` has its owner checked first ([`same_owner`]); one that
-/// does not is told only when it may not look into the archive.
+/// that `writes` has its owner checked first ([`same_owner`]) and opens the
+/// archive; one that does not is told only when it may not look into the
+/// archive, and opens nothing: it reads the archive as it is
+/// ([`Layout::at`]) and writes nothing at all.
 fn existing(root: &Path, command: &str, writes: bool) -> Result<Layout, Exit> {
     let hidden = directory(root)?.join(".spiegelbild");
     match fs::read_dir(&hidden) {
@@ -769,9 +779,10 @@ fn existing(root: &Path, command: &str, writes: bool) -> Result<Layout, Exit> {
             )));
         }
     }
-    if writes {
-        same_owner(root, command)?;
+    if !writes {
+        return Ok(Layout::at(root));
     }
+    same_owner(root, command)?;
     Layout::open(root).map_err(failed)
 }
 

@@ -766,7 +766,7 @@ fn the_identity_is_kept_in_its_directory() {
 }
 
 #[test]
-fn a_connection_above_the_cap_is_told_the_server_is_busy() {
+fn a_connection_above_the_cap_is_refused_as_busy_and_a_freed_place_is_given_again() {
     run(async {
         let settings = spiegelbild_server::Settings {
             most_connections: 1,
@@ -777,13 +777,26 @@ fn a_connection_above_the_cap_is_told_the_server_is_busy() {
         let tablet = test.device("anna", "tablet");
         test.serve_with(settings);
         let photos = test.photos(&[(1, "a.jpg", bytes(700, 5_000))]);
-        let mut first = test.connect(&phone, Files::new(&photos)).await;
-        let mut second = test.connect(&tablet, Files::new(&photos)).await;
-        let (why, _) = closed(&mut second).await;
-        assert_eq!(why, Closed::Busy);
-        offer(&first, &photos).await;
-        all_archived(&endings(&mut first, 1).await);
+        let first = test.connect(&phone, Files::new(&photos)).await;
+        let second = within(
+            "the second connect",
+            connect(
+                &tablet,
+                test.server().key(),
+                test.server().addr(),
+                Files::new(&photos),
+                Settings::default(),
+            ),
+        )
+        .await;
+        assert_eq!(second.err(), Some(Closed::Busy));
         close(first).await;
+        test.session_ended().await;
+        // The place is free again.
+        let mut again = test.connect(&tablet, Files::new(&photos)).await;
+        offer(&again, &photos).await;
+        all_archived(&endings(&mut again, 1).await);
+        close(again).await;
         test.stop().await;
     });
 }
@@ -830,7 +843,10 @@ impl Fake {
         let admitted = loop {
             let incoming = self.endpoint.accept().await.expect("an attempt");
             match self.end.admit(incoming).await {
-                Ok(admitted) => break admitted,
+                Ok(admitted) => {
+                    admitted.grant();
+                    break admitted;
+                }
                 Err(spiegelbild_transport::NotAdmitted::Retried) => continue,
                 Err(other) => panic!("not admitted: {other}"),
             }

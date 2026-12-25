@@ -8,7 +8,8 @@
 //! the protocol agreed, and closes the connection when they do not fit.
 //! Until then the device may open no stream at all: the server's transport
 //! gives it no stream credit before admission, and the credit of its
-//! protocol after it. An unknown key costs the server a handshake; a key
+//! protocol only when the server takes the connection
+//! ([`Admitted::grant`]). An unknown key costs the server a handshake; a key
 //! that fits only the other protocol costs a handshake and a close, and
 //! neither can make it hold a byte of a stream. The connection's receive
 //! window is 4 KiB until a sync session is admitted, and stays so under
@@ -28,7 +29,7 @@ use std::time::Duration;
 use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
 use quinn::{ConnectionError, VarInt};
 use rustls::pki_types::CertificateDer;
-use spiegelbild_wire::Limits;
+use spiegelbild_wire::{Limits, close};
 
 use crate::keys::{KeyPair, PublicKey};
 use crate::tls::{self, Judge, Protocol, Verdict};
@@ -38,8 +39,9 @@ use crate::tls::{self, Judge, Protocol, Verdict};
 const SERVER_NAME: &str = "spiegelbild";
 
 /// The code the server closes a connection with whose key and protocol do
-/// not fit.
-const REFUSED: VarInt = VarInt::from_u32(1);
+/// not fit, and the code of a server that has no place for one more.
+const REFUSED: VarInt = VarInt::from_u32(close::REFUSED);
+const BUSY: VarInt = VarInt::from_u32(close::BUSY);
 
 /// The receive window of one stream.
 const STREAM_WINDOW: u64 = 1 << 20;
@@ -67,6 +69,15 @@ const SMALL_WINDOW: u64 = 4 * 1024;
 /// them up, and the bytes it buffers for each.
 const MOST_INCOMING: usize = 256;
 const INCOMING_BUFFER: u64 = 16 * 1024;
+
+/// The bytes either end holds written and not yet acknowledged, over all
+/// its streams (quinn's own default is 10 MB, much for a phone). One
+/// stream window: the device's machine keeps at most one read (64 KiB by
+/// default) per upload and its control bytes (at most an Offer, about
+/// 1 MiB) unwritten, and a write waits for the window rather than failing,
+/// so this bounds what is held without starving a stream. At 1 MiB a path
+/// with 100 ms round trip still carries about 10 MB/s.
+const SEND_WINDOW: u64 = STREAM_WINDOW;
 
 /// A connection ends after this long without a packet from the peer.
 const IDLE: Duration = Duration::from_secs(30);
@@ -192,14 +203,11 @@ impl ServerEnd {
             connection.close(REFUSED, b"");
             return Err(NotAdmitted::Refused);
         };
-        let granted = grant(protocol, &self.limits);
-        connection.set_receive_window(var_int(granted.connection_window));
-        connection.set_max_concurrent_uni_streams(var_int(granted.uni_streams));
-        connection.set_max_concurrent_bi_streams(var_int(granted.bidi_streams));
         Ok(Admitted {
             connection,
             key,
             protocol,
+            limits: self.limits,
         })
     }
 }
@@ -298,11 +306,30 @@ fn agreed_protocol(connection: &quinn::Connection) -> Option<Protocol> {
 }
 
 /// A connection the server admitted: the key the device proved and the
-/// protocol agreed.
+/// protocol agreed. It still has the window of before admission and no
+/// stream credit: the device can open nothing until [`grant`] is called,
+/// so a connection the server does not take (no place for it) costs no
+/// more than before. Closed without its grant, the device's connect ends
+/// with the reason of the close code ([`ConnectFailed`]).
+///
+/// [`grant`]: Admitted::grant
 pub struct Admitted {
     pub connection: quinn::Connection,
     pub key: PublicKey,
     pub protocol: Protocol,
+    limits: Limits,
+}
+
+impl Admitted {
+    /// Gives the device the streams and the window of its protocol: the
+    /// server takes the connection.
+    pub fn grant(&self) {
+        let granted = grant(self.protocol, &self.limits);
+        let connection = &self.connection;
+        connection.set_receive_window(var_int(granted.connection_window));
+        connection.set_max_concurrent_uni_streams(var_int(granted.uni_streams));
+        connection.set_max_concurrent_bi_streams(var_int(granted.bidi_streams));
+    }
 }
 
 /// Why a connection was not admitted.
@@ -432,6 +459,11 @@ impl From<ConnectionError> for ConnectFailed {
             ConnectionError::ApplicationClosed(ref close) if close.error_code == REFUSED => {
                 ConnectFailed::Refused
             }
+            // Admitted, but the server has no place for one more
+            // connection.
+            ConnectionError::ApplicationClosed(ref close) if close.error_code == BUSY => {
+                ConnectFailed::Busy
+            }
             other => ConnectFailed::Lost(other.to_string()),
         }
     }
@@ -485,6 +517,9 @@ struct Settings {
     bidi_streams: u64,
     stream_window: u64,
     connection_window: u64,
+    /// The most bytes written to the transport and not yet acknowledged by
+    /// the peer, over all streams: what the sending end holds.
+    send_window: u64,
     idle: Duration,
     keep_alive: Option<Duration>,
 }
@@ -539,6 +574,7 @@ fn server_settings() -> Settings {
         connection_window: SMALL_WINDOW,
         // A silent connection ends after 30 seconds; the device keeps a
         // quiet one alive.
+        send_window: SEND_WINDOW,
         idle: IDLE,
         keep_alive: None,
     }
@@ -587,6 +623,7 @@ fn device_settings() -> Settings {
         // `DeviceSession`), so one stream's window is room enough.
         stream_window: STREAM_WINDOW,
         connection_window: STREAM_WINDOW,
+        send_window: SEND_WINDOW,
         idle: IDLE,
         // Keep-alives at a third of the idle time, so that a quiet but
         // working connection is not ended by the server's idle timer.
@@ -607,6 +644,7 @@ impl Settings {
             .max_concurrent_bidi_streams(var_int(self.bidi_streams))
             .stream_receive_window(var_int(self.stream_window))
             .receive_window(var_int(self.connection_window))
+            .send_window(self.send_window)
             .max_idle_timeout(Some(quinn::IdleTimeout::from(var_int(idle_ms))))
             .keep_alive_interval(self.keep_alive)
             // Datagrams are not used by either protocol.
@@ -712,6 +750,12 @@ mod tests {
         assert_eq!(device.idle, Duration::from_secs(30));
         assert_eq!(server.keep_alive, None);
         assert_eq!(device.keep_alive, Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn each_end_holds_at_most_one_stream_window_of_bytes_unacknowledged() {
+        assert_eq!(device_settings().send_window, MIB);
+        assert_eq!(server_settings().send_window, MIB);
     }
 
     #[test]

@@ -419,8 +419,22 @@ impl Server {
         self.endpoint.local_addr().expect("the server's address")
     }
 
-    /// The admission of the next connection, run beside the test.
+    /// The admission of the next connection, run beside the test, and its
+    /// grant, as the server gives it to a connection it takes.
     fn admit_next(&self) -> tokio::task::JoinHandle<Result<Admitted, NotAdmitted>> {
+        let end = self.end.clone();
+        let endpoint = self.endpoint.clone();
+        tokio::spawn(async move {
+            let admitted = admit_through_retries(&end, &endpoint).await.1;
+            if let Ok(admitted) = &admitted {
+                admitted.grant();
+            }
+            admitted
+        })
+    }
+
+    /// The admission of the next connection without its grant.
+    fn admit_next_ungranted(&self) -> tokio::task::JoinHandle<Result<Admitted, NotAdmitted>> {
         let end = self.end.clone();
         let endpoint = self.endpoint.clone();
         tokio::spawn(async move { admit_through_retries(&end, &endpoint).await.1 })
@@ -747,6 +761,46 @@ fn a_server_that_shows_the_pinned_key_without_holding_it_is_not_taken() {
 }
 
 #[test]
+fn an_admitted_connection_gets_no_stream_before_its_grant_and_a_busy_close_is_busy() {
+    on_each_loopback(|at| async move {
+        let device = KeyPair::generate().expect("the device's key");
+        let server = Server::new(
+            at,
+            Devices::new(vec![device.public()], false),
+            &Limits::default(),
+        );
+        let admission = server.admit_next_ungranted();
+        let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("the device's end");
+        let endpoint = device_endpoint(at);
+        let addr = server.addr();
+        let connecting = tokio::spawn(async move { end.connect(&endpoint, addr).await });
+        let admitted = within("the admission", admission)
+            .await
+            .expect("the admission ran")
+            .expect("the device is admitted");
+        // The server has no place for it: closed as busy, without a grant.
+        admitted.connection.close(
+            quinn::VarInt::from_u32(spiegelbild_wire::close::BUSY),
+            b"no place",
+        );
+        let connect = within("the device's connect", connecting)
+            .await
+            .expect("the connect ran");
+        assert!(
+            matches!(connect, Err(ConnectFailed::Busy)),
+            "the device is told the server is busy: {:?}",
+            connect.err()
+        );
+        let sent = admitted.connection.stats().frame_tx;
+        assert_eq!(
+            (sent.max_streams_bidi, sent.max_streams_uni, sent.max_data),
+            (0, 0, 0),
+            "no stream credit and no wider window was sent"
+        );
+    });
+}
+
+#[test]
 fn a_device_opens_no_more_upload_streams_than_the_server_allows() {
     on_each_loopback(|at| async move {
         let device = KeyPair::generate().expect("the device's key");
@@ -1004,8 +1058,13 @@ fn a_device_connects_through_the_retry_without_knowing() {
             &Limits::default(),
         );
         let (end_s, endpoint_s) = (server.end.clone(), server.endpoint.clone());
-        let admission =
-            tokio::spawn(async move { admit_through_retries(&end_s, &endpoint_s).await });
+        let admission = tokio::spawn(async move {
+            let (retries, admitted) = admit_through_retries(&end_s, &endpoint_s).await;
+            if let Ok(admitted) = &admitted {
+                admitted.grant();
+            }
+            (retries, admitted)
+        });
         let end = DeviceEnd::new(&device, server.key, Protocol::Sync).expect("an end");
         let endpoint = device_endpoint(at);
         within("the connect", end.connect(&endpoint, server.addr()))

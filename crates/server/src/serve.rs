@@ -19,7 +19,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
 
 use spiegelbild_archive::{DeviceId, Layout, LayoutError};
 use spiegelbild_transport::{
@@ -31,10 +30,6 @@ use crate::connection;
 use crate::gate::{self, Gate};
 use crate::registry::RegistryError;
 use crate::session::Fault;
-
-/// How long a connection the server has no place for may take to open its
-/// control stream before it is closed.
-const BUSY_WAIT: Duration = Duration::from_secs(5);
 
 /// What the server tells its operator's log.
 #[derive(Debug)]
@@ -271,7 +266,7 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
         // per attempt.
         return;
     };
-    let connection = admitted.connection;
+    let connection = admitted.connection.clone();
     let refuse = |why: &[u8]| connection.close(quinn::VarInt::from_u32(close::REFUSED), why);
     if admitted.protocol != Protocol::Sync {
         // The pairing is not served yet; the gate refuses it before this.
@@ -281,8 +276,15 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
         return refuse(b"this device is not paired with the server, or was revoked");
     };
     let Some(place) = Place::take(&accepting.open, accepting.settings.most_connections) else {
-        return busy(connection).await;
+        // Closed before its grant: it never had a stream or the wide window.
+        connection.close(
+            quinn::VarInt::from_u32(close::BUSY),
+            b"the server has as many connections as it takes",
+        );
+        return;
     };
+    // Taken: only now may the device open its streams.
+    admitted.grant();
     let started = connection::start(
         connection,
         device,
@@ -296,16 +298,4 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
         threads.retain(|thread| !thread.is_finished());
         threads.push(thread);
     }
-}
-
-/// Ends a connection the server has no place for with [`close::BUSY`],
-/// once the device has opened its control stream (or after a short wait):
-/// the device's transport tells a close before that only as "lost", and
-/// once it opened the stream its driver reads the code.
-async fn busy(connection: quinn::Connection) {
-    let _ = tokio::time::timeout(BUSY_WAIT, connection.accept_bi()).await;
-    connection.close(
-        quinn::VarInt::from_u32(close::BUSY),
-        b"the server has as many connections as it takes",
-    );
 }

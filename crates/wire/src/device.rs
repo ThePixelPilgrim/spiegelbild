@@ -186,7 +186,10 @@ pub struct Transmit<'a> {
 /// Welcome, then the smaller of each of its own and the server's.
 ///
 /// Memory is bounded by the [`Limits`] and the bound of waiting pictures
-/// given at construction. Per picture that waits to be offered the machine
+/// given at construction. From the Welcome on it reads frames of the server
+/// up to the larger of [`Limits::frame_body`] and a Receipt of every
+/// unsettled picture (`9 + 8 × unsettled` bytes at most): a correct server
+/// may send one; what the device sends stays within `frame_body`. Per picture that waits to be offered the machine
 /// holds the picture; per picture offered and not ended, its handle, size
 /// and state (no strings). It does not remember ended numbers: a word of
 /// the server for a number it no longer follows (it gave the picture up and
@@ -539,6 +542,20 @@ impl DeviceSession {
             unsettled: own.unsettled.min(server.unsettled),
             uploads: own.uploads.min(server.uploads),
         };
+        // The device reads every frame the server may send under the agreed
+        // limits: a Receipt of all unsettled pictures may be larger than the
+        // device's own frame. What it sends keeps to the smaller frame.
+        let unsettled = self.limits.unsettled as u64;
+        let receipt =
+            (varint::shortest_len(unsettled) as u64).saturating_add(unsettled.saturating_mul(8));
+        let frame_body = self
+            .limits
+            .frame_body
+            .max(usize::try_from(receipt).unwrap_or(usize::MAX));
+        self.decoder.set_limits(Limits {
+            frame_body,
+            ..self.limits
+        });
         self.welcomed = true;
         for picture in std::mem::take(&mut self.waiting) {
             if self.fits(&picture) {

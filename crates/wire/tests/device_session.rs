@@ -260,6 +260,56 @@ fn a_welcome_with_a_limit_of_zero_or_with_limits_that_cannot_work_together_ends_
 }
 
 #[test]
+fn from_the_welcome_on_the_device_reads_frames_as_large_as_a_receipt_of_the_agreed_unsettled() {
+    // A frame of 100 bytes and 120 unsettled: a Receipt of the server may
+    // take 2 + 8 × 120 bytes.
+    let small = Limits {
+        frame_body: 100,
+        string: 16,
+        offer: 3,
+        unsettled: 120,
+        uploads: 2,
+    };
+    // A Receipt of 61 two-byte numbers, none offered: 123 bytes of body.
+    let large = receipt((1000..1061).collect());
+    assert!(large.len() > 100 + 2);
+    let mut both = welcome();
+    both.extend_from_slice(&large);
+    // The Welcome and the Receipt in one piece; and split inside the
+    // Receipt, its first bytes with the Welcome.
+    let welcome_len = welcome().len();
+    for cut in [
+        both.len(),
+        welcome_len + 1,
+        welcome_len + 3,
+        welcome_len + 60,
+    ] {
+        let mut dev = Dev::new(small);
+        dev.control(&both[..cut]);
+        dev.control(&both[cut..]);
+        assert_eq!(
+            dev.end(),
+            Some(ProtocolError::UnofferedPicture { picture: 1000 }),
+            "cut at {cut}"
+        );
+    }
+    // A frame beyond the larger of the two is still refused.
+    let mut dev = Dev::new(Limits {
+        unsettled: 5,
+        ..small
+    });
+    dev.control(&both);
+    assert!(
+        matches!(
+            dev.end(),
+            Some(ProtocolError::FrameTooLarge { limit: 100, .. })
+        ),
+        "{:?}",
+        dev.end()
+    );
+}
+
+#[test]
 fn from_the_welcome_on_the_device_keeps_to_the_smaller_of_each_limit() {
     // The server's limits are smaller than the device's.
     let server = Limits {

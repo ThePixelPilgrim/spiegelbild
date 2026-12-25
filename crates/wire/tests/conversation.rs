@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use common::{
-    Archive, Carriage, Event, Link, Logged, Photo, Stopped, converse, converse_between, encode,
-    replay,
+    Archive, Carriage, Event, Kind, Link, Logged, Photo, Stopped, converse, converse_between,
+    encode, replay,
 };
 use spiegelbild_wire::{
     Action, Answer, Began, Command, Decoder, DeviceSession, Ending, Handle, Hash, Limits, Message,
@@ -773,4 +773,59 @@ fn a_device_handed_a_hundred_thousand_pictures_takes_only_up_to_its_bound_and_lo
     assert!(round.endings.values().all(|e| *e == Ending::Archived));
     assert_eq!(talk.archive.entries.len(), photos.len());
     timed("a hundred thousand", start);
+}
+
+#[test]
+fn a_device_with_a_small_frame_takes_a_receipt_as_large_as_the_agreed_unsettled_allow() {
+    let start = Instant::now();
+    // A re-sync: every picture stored already. The archive's answers are
+    // held back and given together, so that one Receipt of a few thousand
+    // numbers, most of them two bytes, comes back: larger than the
+    // device's frame.
+    const PICTURES: u64 = 3000;
+    let device = Limits {
+        frame_body: 2048,
+        string: 32,
+        offer: 64,
+        unsettled: 4096,
+        uploads: 16,
+    };
+    let photos: Vec<Photo> = (0..PICTURES).map(|n| photo(n, 1)).collect();
+    let mut archive = expecting(&photos);
+    for photo in &photos {
+        archive.store(photo.picture.hash, &photo.content);
+    }
+    let carriage = Carriage {
+        waiting: 4096,
+        ..Carriage::whole()
+    };
+    let mut link = Link::between(Limits::default(), device, archive, &photos, carriage);
+    link.server.hold.insert(Kind::Archive);
+    while link.server.held() < PICTURES as usize {
+        assert_eq!(
+            link.step(),
+            None,
+            "quiet before every archive command is held"
+        );
+    }
+    link.server.release_all_at_once();
+    let largest = link
+        .server
+        .messages()
+        .iter()
+        .filter_map(|m| match m {
+            Message::Receipt(_) => Some(encode(m).len()),
+            _ => None,
+        })
+        .max();
+    assert!(
+        largest.is_some_and(|len| len > device.frame_body),
+        "no Receipt larger than the device's frame: {largest:?}"
+    );
+    assert_eq!(link.run(), Stopped::Quiet);
+    let endings = link.endings();
+    assert_eq!(endings.len(), photos.len());
+    assert!(endings.values().all(|e| *e == Ending::Archived));
+    link.hang_up();
+    timed("small frame, large receipt", start);
 }

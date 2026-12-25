@@ -36,7 +36,7 @@
 | `0x13` | Refusal | server → device | the picture's number, one byte reason |
 | `0x14` | GivenUp | device → server | the picture's number |
 
-**Limits.** The server's limits bind the connection; the device learns them from Welcome and keeps to the smaller of each of them and its own from then on (it sends nothing but Hello before). A limit of zero in a Welcome, or limits that cannot work together (fewer unsettled than one Offer plus the uploads), is a protocol error for the device. Without this a device built with larger limits than its server would be refused on every connection for good.
+**Limits.** The server's limits bind the connection; the device learns them from Welcome and keeps to the smaller of each of them and its own from then on (it sends nothing but Hello before). A limit of zero in a Welcome, or limits that cannot work together (fewer unsettled than one Offer plus the uploads), is a protocol error for the device. Without this a device built with larger limits than its server would be refused on every connection for good. Each end reads every frame the other may send under the agreed limits: from Welcome on the device reads frames up to the larger of its own frame limit and a Receipt of all agreed unsettled pictures (`varint_len(u) + 8·u` bytes for `u` unsettled), and still sends within the smaller frame limit.
 
 **Numbers of pictures.** The device numbers the pictures it offers on a connection 0, 1, 2, … in the order offered. `first` of each Offer must be the next free number. The server answers every Offer with exactly one Want with the same `first` and `count`.
 

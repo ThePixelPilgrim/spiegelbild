@@ -35,6 +35,12 @@ impl Decoder {
         }
     }
 
+    /// From the next frame on, reads under `limits`. Bytes already taken
+    /// are kept: a frame whose length is read already keeps its length.
+    pub(crate) fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+    }
+
     /// Reads from `input` until one message is complete and returns it, with
     /// `input` advanced past its last byte. Returns `None` when all of
     /// `input` is taken and no message is complete; its bytes are kept.

@@ -295,7 +295,7 @@ fn unreadable_path(error: &RegistryError) -> Option<PathBuf> {
 fn close_as_fault(connection: &quinn::Connection) {
     connection.close(
         quinn::VarInt::from_u32(close::SERVER_FAULT),
-        b"the server cannot read this device's entry in its registry now; try again later",
+        b"the server cannot read the entry of this phone in its registry now; try again later",
     );
 }
 

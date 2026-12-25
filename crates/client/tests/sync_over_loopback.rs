@@ -602,6 +602,14 @@ fn the_server_ends_a_connection_whose_device_breaks_the_protocol_or_its_control_
         link.send.write_all(&[0x7f, 0x00]).await.unwrap();
         let saw = within("the close", link.connection.closed()).await;
         assert_eq!(app_code(&saw), Some(close::PROTOCOL), "{saw:?}");
+        // Its reason is the error in words, not its debug form.
+        let quinn::ConnectionError::ApplicationClosed(closed) = &saw else {
+            panic!("{saw:?}");
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&closed.reason),
+            spiegelbild_wire::ProtocolError::UnknownType(0x7f).to_string()
+        );
         test.session_ended().await;
 
         // The control stream ended by the device.
@@ -727,9 +735,10 @@ fn a_new_connection_of_a_device_closes_its_older_one() {
         let mut newer = test.connect(&phone, Files::new(&photos)).await;
         let (why, _) = closed(&mut older).await;
         assert_eq!(why, Closed::Replaced);
-        assert_eq!(
-            why.to_string(),
-            "another connection of this phone took its place"
+        assert!(
+            why.to_string()
+                .starts_with("Another connection of this phone took this one's place"),
+            "{why}"
         );
         offer(&newer, &photos).await;
         all_archived(&endings(&mut newer, 1).await);

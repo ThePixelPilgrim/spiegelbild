@@ -455,26 +455,36 @@ pub enum PairingFailed {
 }
 
 impl fmt::Display for PairingFailed {
+    /// Whole sentences in plain words for the person, each saying what to
+    /// do.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            PairingFailed::BadCode(error) => write!(f, "{error}."),
+            PairingFailed::BadCode(error) => {
+                // The code's sentence is a part of one: it gets its capital.
+                let error = error.to_string();
+                let mut chars = error.chars();
+                if let Some(first) = chars.next() {
+                    write!(f, "{}{}", first.to_uppercase(), chars.as_str())?;
+                }
+                f.write_str(".")
+            }
             PairingFailed::AlreadyPaired => f.write_str(
-                "This phone is already paired with an archive. A phone is paired with one \
+                "This phone is already paired with a server. A phone is paired with one \
                  archive at a time: remove the pairing in the app first, then type the new \
-                 code.",
+                 pairing code.",
             ),
             PairingFailed::Unreachable => f.write_str(
-                "The server did not answer at any address in the code. Check that the \
-                 server is running and that the phone is in a network it can be reached \
+                "The server did not answer at any address in the pairing code. Check that \
+                 the server is running and that the phone is in a network it can be reached \
                  from, then try again.",
             ),
             PairingFailed::SomebodyElse => f.write_str(
-                "Somebody else answered at the server's address: what is there is not the \
-                 server that made this code. Check that the phone is in the right network, \
-                 or make a new code on the server.",
+                "Somebody else answered at the server's address: it is not the server that \
+                 made this pairing code. Check that the phone is in the right network, or \
+                 make a new code on the server.",
             ),
             PairingFailed::NoSuchOffer => f.write_str(
-                "The server did not take this code: it is used up, wrong or too old. \
+                "The server did not take this pairing code: it is used up, wrong or too old. \
                  Make a new code on the server and type it in.",
             ),
             PairingFailed::Busy => {
@@ -505,42 +515,45 @@ impl fmt::Display for PairingFailed {
                 f,
                 "This phone cannot keep its pairing: {why}. Free some space and try again."
             ),
-            PairingFailed::Unworkable(why) => {
-                write!(f, "This app cannot pair on this phone: {why}.")
-            }
+            PairingFailed::Unworkable(why) => write!(
+                f,
+                "This app cannot pair on this phone: {why}. Check that the app may use the \
+                 network, then try again."
+            ),
             PairingFailed::Unsettled(Closed::NotTheServer) => f.write_str(
-                "An earlier pairing is not settled yet: another server answers at that \
-                 archive's address now. If the archive was set up anew, remove the pairing in \
-                 the app and pair again with a new code.",
+                "An earlier pairing is not settled yet: another server answers at the paired \
+                 server's address now. If the server was set up anew, remove the pairing in \
+                 the app and pair again with a new pairing code.",
             ),
             PairingFailed::Unsettled(why) => {
                 let cause = match why {
-                    Closed::Busy => "the archive was busy",
-                    Closed::ServerFault(_) => "the archive had a fault",
+                    Closed::Busy => "the server was busy",
+                    Closed::ServerFault(_) => "the server had a fault",
                     Closed::ServerError(_) | Closed::DeviceError(_) => {
-                        "the archive and the app did not understand each other"
+                        "the server and the app did not understand each other"
                     }
-                    Closed::Lost(_) => "the connection to the archive broke off",
-                    Closed::Ended(_) => "the archive ended the connection",
+                    Closed::Lost(_) => "the connection to the server broke off",
+                    Closed::Ended(_) => "the server ended the connection",
                     Closed::Replaced => "another connection of this phone took its place",
                     Closed::BadRecord => "the pairing kept on this phone names no address",
                     Closed::Unworkable(_) => "the app could not set up the connection",
-                    _ => "the archive could not be reached",
+                    _ => "the server could not be reached",
                 };
                 write!(
                     f,
                     "An earlier pairing is not settled yet: {cause} when the app asked it. \
-                     Try again later. If that archive is gone for good, remove the pairing in \
-                     the app and pair again with a new code."
+                     Try again later. If that server is gone for good, remove the pairing in \
+                     the app and pair again with a new pairing code."
                 )
             }
             PairingFailed::BadKey(_) => f.write_str(
                 "The key this app keeps on the phone is damaged, or open to other apps, so it \
-                 is not used. Remove the pairing in the app, then pair again with a new code.",
+                 is not used. Remove the pairing in the app, then pair again with a new \
+                 pairing code.",
             ),
             PairingFailed::BadRecord => f.write_str(
                 "The pairing kept on this phone cannot be read. Remove the pairing in the \
-                 app, then pair again with a new code.",
+                 app, then pair again with a new pairing code.",
             ),
         }
     }
@@ -923,6 +936,119 @@ mod tests {
             addresses: vec![SocketAddr::from(([127, 0, 0, 1], port))],
             names: Some(("anna".into(), "phone".into())),
             pending: false,
+        }
+    }
+
+    /// Every `Closed`, with reasons such as the server, quinn and the
+    /// file system give.
+    fn every_closed() -> Vec<Closed> {
+        use spiegelbild_wire::ProtocolError;
+        vec![
+            Closed::Done,
+            Closed::NotTheServer,
+            Closed::Refused,
+            Closed::Busy,
+            Closed::Unreachable("no answer within 500 ms".into()),
+            Closed::Lost("timed out".into()),
+            Closed::Ended("the server stops".into()),
+            Closed::Replaced,
+            Closed::ServerFault(
+                "the server cannot read the entry of this phone in its registry now; try again later"
+                    .into(),
+            ),
+            Closed::ServerFault("the server cannot take this connection now".into()),
+            Closed::ServerError(ProtocolError::UnknownType(0x7f)),
+            Closed::ServerError(ProtocolError::WrongFirst {
+                expected: 3,
+                got: 5,
+            }),
+            Closed::DeviceError(ProtocolError::UnexpectedMessage.to_string()),
+            Closed::Unworkable("a read must take at least one byte".into()),
+            Closed::NotPaired,
+            Closed::BadRecord,
+            Closed::PairingUnderWay,
+        ]
+    }
+
+    /// Every `PairingFailed`, with reasons as above.
+    fn every_pairing_failed() -> Vec<PairingFailed> {
+        let mut all = vec![
+            PairingFailed::BadCode(spiegelbild_wire::CodeError::Mistyped),
+            PairingFailed::BadCode(spiegelbild_wire::CodeError::BadCharacter('*')),
+            PairingFailed::AlreadyPaired,
+            PairingFailed::Unreachable,
+            PairingFailed::SomebodyElse,
+            PairingFailed::NoSuchOffer,
+            PairingFailed::Busy,
+            PairingFailed::TimedOut,
+            PairingFailed::ServerFault,
+            PairingFailed::ServerError,
+            PairingFailed::Lost,
+            PairingFailed::Ended("the server stops".into()),
+            PairingFailed::Storage("No space left on device (os error 28)".into()),
+            PairingFailed::Unworkable("no socket".into()),
+            PairingFailed::BadRecord,
+            PairingFailed::BadKey("the key file holds 3 bytes".into()),
+        ];
+        all.extend(every_closed().into_iter().map(PairingFailed::Unsettled));
+        all
+    }
+
+    #[test]
+    fn every_sentence_of_the_library_is_whole_plain_and_says_what_to_do() {
+        let sentences = every_closed()
+            .into_iter()
+            .map(|closed| (format!("{closed:?}"), closed.to_string()))
+            .chain(
+                every_pairing_failed()
+                    .into_iter()
+                    .map(|failed| (format!("{failed:?}"), failed.to_string())),
+            );
+        for (debug, sentence) in sentences {
+            for form in [
+                "{",
+                "Some(",
+                "Err(",
+                "peer",
+                "protocol",
+                "handshake",
+                "prove",
+            ] {
+                assert!(
+                    !sentence.contains(form),
+                    "{debug}: {sentence:?} has {form:?}"
+                );
+            }
+            // The system's own words in a reason are kept as they are.
+            let own = sentence.replace("No space left on device", "");
+            assert!(!own.contains("device"), "{debug}: {sentence:?} says device");
+            assert!(
+                !sentence
+                    .replace("one archive at a time", "")
+                    .contains("archive"),
+                "{debug}: {sentence:?} says archive"
+            );
+            assert!(
+                sentence.chars().next().is_some_and(char::is_uppercase),
+                "{debug}: {sentence:?} begins without a capital"
+            );
+            assert!(sentence.ends_with('.'), "{debug}: {sentence:?}");
+            assert!(
+                sentence.matches(". ").count() >= 1 || sentence.contains(": "),
+                "{debug}: {sentence:?} says nothing to do"
+            );
+            assert!(
+                sentence.to_lowercase().matches("try again later").count() <= 1,
+                "{debug}: {sentence:?} gives its advice twice"
+            );
+            if let Some(code) = sentence.find("code")
+                && !matches!(debug.as_str(), d if d.starts_with("BadCode"))
+            {
+                assert!(
+                    sentence[..code].ends_with("pairing "),
+                    "{debug}: {sentence:?} says the code before the pairing code"
+                );
+            }
         }
     }
 

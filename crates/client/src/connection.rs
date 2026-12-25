@@ -89,10 +89,9 @@ impl Settings {
             ));
         }
         if !self.limits.workable() {
-            return Err(Closed::Unworkable(format!(
-                "the limits {:?} cannot work together",
-                self.limits
-            )));
+            return Err(Closed::Unworkable(
+                "the limits of the settings cannot work together".into(),
+            ));
         }
         Ok(())
     }
@@ -155,41 +154,76 @@ pub enum Closed {
 }
 
 impl fmt::Display for Closed {
+    /// Whole sentences in plain words for the person, each saying what to
+    /// do.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const AGAIN: &str = "try again later";
         match self {
-            Closed::Done => write!(f, "the connection was closed"),
-            Closed::NotTheServer => write!(
-                f,
-                "the peer did not prove the server's key; it is not the server this device was paired with"
+            Closed::Done => f.write_str(
+                "The app closed the connection to the server. Nothing needs to be done.",
             ),
-            Closed::Refused => write!(
-                f,
-                "the server refused this device: it is not paired, or it was revoked"
+            Closed::NotTheServer => f.write_str(
+                "Somebody else answered at the server's address: it is not the server this \
+                 phone is paired with. Check the network.",
             ),
-            Closed::Busy => write!(f, "the server is busy; try again shortly"),
-            Closed::Unreachable(why) => write!(f, "the server cannot be reached: {why}"),
-            Closed::Lost(why) => write!(f, "the connection was lost: {why}"),
-            Closed::Ended(why) => write!(f, "the server ended the connection: {why}"),
-            Closed::Replaced => write!(f, "another connection of this phone took its place"),
+            Closed::Refused => f.write_str(
+                "The server does not accept this phone any more: it was revoked, or never \
+                 paired. Remove the pairing in the app and pair again with a new pairing \
+                 code.",
+            ),
+            Closed::Busy => f.write_str("The server is busy. Try again in a moment."),
+            Closed::Unreachable(why) => write!(
+                f,
+                "The server cannot be reached: {why}. Check that the server is running and \
+                 that this phone is in a network it can be reached from, then try again."
+            ),
+            Closed::Lost(why) => write!(
+                f,
+                "The connection to the server was lost: {why}. Try again when this phone \
+                 has a network."
+            ),
+            Closed::Ended(why) => write!(
+                f,
+                "The server ended the connection: {why}. Try again later."
+            ),
+            Closed::Replaced => f.write_str(
+                "Another connection of this phone took this one's place: the server keeps \
+                 one per phone. Go on with the newer one.",
+            ),
             Closed::ServerFault(why) => {
-                write!(f, "the server failed; try again later: {why}")
+                // A reason that gives the advice itself does not get it twice.
+                let why = why
+                    .strip_suffix(AGAIN)
+                    .map_or(why.as_str(), |rest| rest.trim_end_matches([';', ',', ' ']));
+                write!(f, "The server failed: {why}. Try again later.")
             }
-            Closed::ServerError(error) => write!(f, "the server broke the protocol: {error:?}"),
-            Closed::DeviceError(why) => {
-                write!(f, "the server says this device broke the protocol: {why}")
-            }
-            Closed::Unworkable(why) => write!(f, "the connection cannot work: {why}"),
-            Closed::PairingUnderWay => write!(
+            Closed::ServerError(error) => write!(
                 f,
-                "the pairing of this device is being changed or checked; nothing was sent: try again shortly"
+                "The server sent what this app does not understand: {error}. Update the app \
+                 and the server, then try again."
             ),
-            Closed::BadRecord => write!(
+            Closed::DeviceError(why) => write!(
                 f,
-                "the pairing record of this device is no pairing record: remove the pairing and pair again"
+                "The server did not understand this app: {why}. Update the app and the \
+                 server, then try again."
             ),
-            Closed::NotPaired => {
-                write!(f, "this device is not paired with a server: pair it first")
-            }
+            Closed::Unworkable(why) => write!(
+                f,
+                "The connection cannot work on this phone: {why}. Nothing was sent; check the \
+                 app's settings and the phone's storage."
+            ),
+            Closed::PairingUnderWay => f.write_str(
+                "The pairing of this phone is being changed or checked, so nothing was sent. \
+                 Try again in a moment.",
+            ),
+            Closed::BadRecord => f.write_str(
+                "The pairing kept on this phone cannot be read. Remove the pairing in the app, \
+                 then pair again with a new pairing code.",
+            ),
+            Closed::NotPaired => f.write_str(
+                "This phone is not paired with a server. Pair it first, with a pairing code \
+                 from the server.",
+            ),
         }
     }
 }
@@ -288,7 +322,10 @@ pub async fn connect(
     let within = settings.connect_within;
     let connected = match tokio::time::timeout(within, end.connect(&endpoint, at)).await {
         Err(_) => {
-            return Err(Closed::Unreachable(format!("no answer within {within:?}")));
+            return Err(Closed::Unreachable(format!(
+                "no answer within {} ms",
+                within.as_millis()
+            )));
         }
         Ok(connected) => connected.map_err(|failed| match failed {
             ConnectFailed::Refused => Closed::Refused,
@@ -689,7 +726,7 @@ impl Driver {
                 let _ = self.to_caller.send(Event::Ended(handle, ending));
             }
             Action::End(error) => {
-                let reason = format!("{error:?}");
+                let reason = error.to_string();
                 self.end(
                     Closed::ServerError(error),
                     close::PROTOCOL,

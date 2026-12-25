@@ -911,3 +911,71 @@ fn feed_in_random_pieces(input: &[u8], limits: Limits, counter: &mut Counter) {
     }
     let _ = decoder.finish();
 }
+
+/// Every error the other end can make, once.
+fn every_protocol_error() -> Vec<spiegelbild_wire::ProtocolError> {
+    use spiegelbild_wire::ProtocolError as E;
+    vec![
+        E::Truncated,
+        E::EndedInFrame,
+        E::NonMinimalInteger,
+        E::NotUtf8,
+        E::UnknownType(0x7f),
+        E::TrailingBytes,
+        E::CountExceedsBody,
+        E::UnknownAnswer(9),
+        E::UnknownReason(9),
+        E::FrameTooLarge {
+            len: 5_000_000,
+            limit: 1_048_576,
+        },
+        E::StringTooLong {
+            len: 5_000,
+            limit: 1_024,
+        },
+        E::TooManyPictures {
+            count: 2_000,
+            limit: 1_024,
+        },
+        E::UnsupportedVersion(7),
+        E::UnworkableLimits,
+        E::UnexpectedMessage,
+        E::WrongFirst {
+            expected: 3,
+            got: 5,
+        },
+        E::TooManyUnsettled { limit: 4_096 },
+        E::TooManyUploads { limit: 16 },
+        E::UnexpectedUpload { picture: 4 },
+        E::WrongFrom {
+            picture: 4,
+            wanted: 100,
+            got: 0,
+        },
+        E::UnofferedPicture { picture: 4 },
+        E::ContentTooLong { picture: 4 },
+        E::UnexpectedWant { first: 3, count: 2 },
+        E::FromBeyondSize {
+            picture: 4,
+            from: 900,
+            size: 800,
+        },
+    ]
+}
+
+#[test]
+fn every_protocol_error_reads_as_words_and_not_as_its_debug_form() {
+    for error in every_protocol_error() {
+        let text = error.to_string();
+        let debug = format!("{error:?}");
+        assert_ne!(text, debug, "{debug}");
+        for word in ["{", "}", "Some(", "Err(", "protocol", "peer", "_"] {
+            assert!(!text.contains(word), "{debug}: {text:?} has {word:?}");
+        }
+        assert!(
+            text.chars().next().is_some_and(char::is_lowercase),
+            "{debug}: {text:?} is a part of a sentence"
+        );
+        assert!(!text.ends_with('.'), "{debug}: {text:?}");
+    }
+}

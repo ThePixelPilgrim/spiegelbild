@@ -529,7 +529,7 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
             // now, which says nothing about the device.
             connection.close(
                 quinn::VarInt::from_u32(close::SERVER_FAULT),
-                b"the server cannot read this device's entry in its registry now; try again later",
+                b"the server cannot read the entry of this phone in its registry now; try again later",
             );
             return;
         }

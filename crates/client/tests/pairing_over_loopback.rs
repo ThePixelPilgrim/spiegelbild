@@ -1488,3 +1488,26 @@ fn the_sentence_of_a_pairing_under_way_says_what_holds_it() {
     assert!(sentence.contains("being changed or checked"), "{sentence}");
     assert!(sentence.contains("nothing was sent"), "{sentence}");
 }
+
+#[test]
+fn a_pairing_connection_that_sends_what_is_no_request_is_closed_with_the_error_in_words() {
+    run(async {
+        let mut test = Test::new("pairing-garbage-words");
+        test.offer("anna", "phone");
+        test.serve();
+        let keys = KeyPair::generate().unwrap();
+        let mut link = raw_pairing(&test, &keys).await.expect("admitted");
+        // A message of a type no version knows, with an empty body.
+        link.send.write_all(&[0x7f, 0x00]).await.unwrap();
+        let saw = within_15s("the close", link.connection.closed()).await;
+        assert_eq!(app_code(&saw), Some(close::PROTOCOL), "{saw:?}");
+        let quinn::ConnectionError::ApplicationClosed(closed) = &saw else {
+            panic!("{saw:?}");
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&closed.reason),
+            spiegelbild_wire::ProtocolError::UnknownType(0x7f).to_string()
+        );
+        test.stop().await;
+    });
+}

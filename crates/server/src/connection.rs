@@ -512,7 +512,7 @@ impl Driver<'_> {
                 }
                 Order::Resume { stream } => self.feed(stream),
                 Order::ResumeControl => self.feed_control(),
-                Order::End(error) => protocol_close(self.connection, &format!("{error:?}")),
+                Order::End(error) => protocol_close(self.connection, &error.to_string()),
             }
         }
     }

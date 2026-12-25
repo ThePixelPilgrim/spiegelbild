@@ -211,7 +211,7 @@ async fn exchange(
                     return;
                 }
                 PairingCommand::End(error) => {
-                    let reason = format!("{error:?}");
+                    let reason = error.to_string();
                     connection.close(VarInt::from_u32(close::PROTOCOL), reason.as_bytes());
                     return;
                 }

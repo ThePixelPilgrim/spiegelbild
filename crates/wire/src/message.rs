@@ -69,6 +69,97 @@ pub enum ProtocolError {
     FromBeyondSize { picture: u64, from: u64, size: u64 },
 }
 
+/// A part of a sentence in plain words, without a capital and a full stop,
+/// so that it can stand after a colon and be sent as a close reason.
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use ProtocolError as E;
+        match self {
+            E::Truncated => f.write_str("a message was cut short"),
+            E::EndedInFrame => f.write_str("the stream ended in the middle of a message"),
+            E::NonMinimalInteger => {
+                f.write_str("a number was written in a longer form than it needs")
+            }
+            E::NotUtf8 => f.write_str("a text was not UTF-8"),
+            E::UnknownType(kind) => write!(f, "a message of an unknown kind ({kind}) came"),
+            E::TrailingBytes => f.write_str("a message had bytes left over at its end"),
+            E::CountExceedsBody => f.write_str("a message named more entries than it holds"),
+            E::UnknownAnswer(answer) => write!(f, "an answer to an offer was unknown ({answer})"),
+            E::UnknownReason(reason) => write!(f, "a reason was unknown ({reason})"),
+            E::FrameTooLarge { len, limit } => {
+                write!(
+                    f,
+                    "a message of {len} bytes came, more than the {limit} allowed"
+                )
+            }
+            E::StringTooLong { len, limit } => {
+                write!(
+                    f,
+                    "a text of {len} bytes came, more than the {limit} allowed"
+                )
+            }
+            E::TooManyPictures { count, limit } => {
+                write!(
+                    f,
+                    "a message named {count} pictures, more than the {limit} allowed"
+                )
+            }
+            E::UnsupportedVersion(version) => {
+                write!(
+                    f,
+                    "the other side speaks version {version}, which this one does not"
+                )
+            }
+            E::UnworkableLimits => f.write_str("the limits the server gave cannot work together"),
+            E::UnexpectedMessage => f.write_str("a message came that was not expected then"),
+            E::WrongFirst { expected, got } => {
+                write!(
+                    f,
+                    "an offer began at picture {got}, not at the next one, {expected}"
+                )
+            }
+            E::TooManyUnsettled { limit } => {
+                write!(
+                    f,
+                    "more than {limit} pictures were offered without an answer"
+                )
+            }
+            E::TooManyUploads { limit } => {
+                write!(f, "more than {limit} uploads were sent side by side")
+            }
+            E::UnexpectedUpload { picture } => {
+                write!(f, "picture {picture} was sent without being asked for")
+            }
+            E::WrongFrom {
+                picture,
+                wanted,
+                got,
+            } => write!(
+                f,
+                "picture {picture} was sent from byte {got}, not from byte {wanted} as asked"
+            ),
+            E::UnofferedPicture { picture } => {
+                write!(f, "picture {picture} was named but never offered")
+            }
+            E::ContentTooLong { picture } => {
+                write!(f, "picture {picture} was sent with more bytes than it has")
+            }
+            E::UnexpectedWant { first, count } => write!(
+                f,
+                "an answer came for {count} pictures from picture {first}, which wait for none"
+            ),
+            E::FromBeyondSize {
+                picture,
+                from,
+                size,
+            } => write!(
+                f,
+                "picture {picture} was asked for from byte {from}, beyond its {size} bytes"
+            ),
+        }
+    }
+}
+
 /// A message could not be encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncodeError {

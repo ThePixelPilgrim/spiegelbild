@@ -196,3 +196,43 @@ fn the_archive_only_grows() {
     assert_eq!(files_below(layout.shared()).len(), 3);
     assert_eq!(files_below(layout.devices()).len(), 3);
 }
+
+#[test]
+fn the_note_of_device_entries_only_grows() {
+    let root = common::fresh_dir("archive-note-grows");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture two people have");
+    let note = layout.device_note_path(&hash);
+    let mut before = Vec::new();
+
+    for (device, album, name) in [
+        (DeviceId::new("christoph", "pixel-9"), "Camera", "IMG_1.jpg"),
+        (
+            DeviceId::new("anna", "iphone"),
+            "WhatsApp",
+            "IMG-WA0001.jpg",
+        ),
+        (
+            DeviceId::new("christoph", "pixel-9"),
+            "Download",
+            "IMG_1.jpg",
+        ),
+    ] {
+        let picture = Picture {
+            hash,
+            album,
+            name,
+            reported_unix: DECEMBER_2026,
+        };
+        archive_picture(&layout, &device, &picture).unwrap();
+
+        let now = fs::read(&note).unwrap();
+        assert!(
+            now.len() > before.len() && now.starts_with(&before),
+            "the note's earlier bytes changed after {album}/{name}: {:?} -> {:?}",
+            String::from_utf8_lossy(&before),
+            String::from_utf8_lossy(&now)
+        );
+        before = now;
+    }
+}

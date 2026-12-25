@@ -224,9 +224,9 @@ pub struct ServerSession {
     welcomed: bool,
     /// The number the next Offer's `first` must be.
     next_picture: u64,
-    /// The Offers whose Want is not sent: `first` and count, in order. While
-    /// there are [`Limits::unsettled`] of them, no control byte is read.
-    offers: VecDeque<(u64, u64)>,
+    /// The Offers whose Want is not sent, in order. While there are
+    /// [`Limits::unsettled`] of them, no control byte is read.
+    offers: VecDeque<Waiting>,
     pictures: BTreeMap<u64, Picture>,
     streams: BTreeMap<u64, Stream>,
     /// Pictures whose begin is held back, in the order their headers came.
@@ -244,6 +244,16 @@ pub struct ServerSession {
     receipt: Vec<u64>,
     receipt_len: usize,
     closed: bool,
+}
+
+/// An Offer whose Want is not sent.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    first: u64,
+    count: u64,
+    /// Its pictures whose look-up has not decided them: its Want goes out
+    /// once this is zero and the Offers before it are answered.
+    undecided: u64,
 }
 
 #[derive(Debug)]
@@ -580,6 +590,7 @@ impl ServerSession {
                 if let Some(Answer::Stored) = picture.answer {
                     self.archive(number);
                 }
+                self.decided(number);
                 self.send_wants();
             }
             (
@@ -708,7 +719,11 @@ impl ServerSession {
         // `first` is the count of pictures offered before; it cannot come
         // near 2^62.
         self.next_picture = offer.first.saturating_add(count as u64);
-        self.offers.push_back((offer.first, count as u64));
+        self.offers.push_back(Waiting {
+            first: offer.first,
+            count: count as u64,
+            undecided: count as u64,
+        });
         self.unsettled += count;
         for (number, offered) in (offer.first..).zip(offer.pictures) {
             self.commands.push_back(Command::LookUp {
@@ -750,6 +765,7 @@ impl ServerSession {
             // Ended already: its Receipt or Refusal crossed the GivenUp.
             return;
         };
+        let looking_up = matches!(picture.state, State::LookingUp);
         let stream = match picture.state {
             State::Leaving { given_up: true, .. } | State::Tomb { .. } => return,
             State::Queued { stream, .. }
@@ -759,6 +775,11 @@ impl ServerSession {
         };
         if let Some(stream) = stream {
             self.stop(stream);
+        }
+        // Its look-up is taken back, or a tombstone waits for its answer:
+        // either way its Want says busy.
+        if looking_up {
+            self.decided(number);
         }
         self.unsettled -= 1;
         if self.take_back(number) {
@@ -951,16 +972,13 @@ impl ServerSession {
     /// answered (or whose pictures were given up), in the order of the
     /// Offers. A picture given up before is answered busy.
     fn send_wants(&mut self) {
-        while let Some(&(first, count)) = self.offers.front() {
+        while let Some(&Waiting {
+            first,
+            count,
+            undecided: 0,
+        }) = self.offers.front()
+        {
             let numbers = first..first.saturating_add(count);
-            let decided = numbers.clone().all(|n| {
-                self.pictures.get(&n).is_none_or(|picture| {
-                    picture.answer.is_some() || matches!(picture.state, State::Tomb { .. })
-                })
-            });
-            if !decided {
-                return;
-            }
             self.offers.pop_front();
             let answers = numbers
                 .clone()
@@ -989,6 +1007,17 @@ impl ServerSession {
                     }
                 }
             }
+        }
+    }
+
+    /// A picture waiting for its look-up is decided: its answer came, or it
+    /// was given up. Its Offer is found by its number, without a scan.
+    fn decided(&mut self, number: u64) {
+        let at = self.offers.partition_point(|offer| offer.first <= number);
+        if let Some(offer) = at.checked_sub(1).and_then(|at| self.offers.get_mut(at))
+            && number < offer.first.saturating_add(offer.count)
+        {
+            offer.undecided = offer.undecided.saturating_sub(1);
         }
     }
 
@@ -1164,6 +1193,22 @@ impl ServerSession {
                 .filter(|p| matches!(p.state, State::Tomb { .. }))
                 .count();
             debug_assert_eq!(self.tombs, tombs, "tomb counter");
+            let mut undecided = 0;
+            for offer in &self.offers {
+                let looking_up = self
+                    .pictures
+                    .range(offer.first..offer.first.saturating_add(offer.count))
+                    .filter(|(_, p)| matches!(p.state, State::LookingUp))
+                    .count() as u64;
+                debug_assert_eq!(offer.undecided, looking_up, "undecided counter");
+                undecided += looking_up;
+            }
+            let looking_up = self
+                .pictures
+                .values()
+                .filter(|p| matches!(p.state, State::LookingUp))
+                .count() as u64;
+            debug_assert_eq!(undecided, looking_up, "a look-up outside the Offers");
             debug_assert!(self.held <= self.limits.uploads, "held over the limit");
         }
     }

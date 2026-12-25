@@ -1360,6 +1360,58 @@ fn offers_that_wait_for_their_want_behind_a_slow_look_up_hold_the_reading_back()
 }
 
 #[test]
+fn an_offer_of_the_largest_size_answered_in_reverse_order_gives_its_one_want_after_the_last() {
+    let limits = Limits::default();
+    let wide = |n: u64| {
+        let mut bytes = [0x5a; 32];
+        bytes[..8].copy_from_slice(&n.to_be_bytes());
+        Hash(bytes)
+    };
+    let mut store = Archive::new();
+    let mut expected = Vec::new();
+    let pictures: Vec<Offered> = (0..limits.offer as u64)
+        .map(|n| {
+            let hash = wide(n);
+            expected.push(match n % 3 {
+                0 => {
+                    store.store(hash, &[1; 10]);
+                    Answer::Stored
+                }
+                1 => Answer::Send { from: 0 },
+                _ => {
+                    store.receive_elsewhere(hash, &vec![2; (n % 7) as usize]);
+                    Answer::Send { from: n % 7 }
+                }
+            });
+            Offered {
+                hash,
+                size: 10,
+                reported: 0,
+                album: "A".to_string(),
+                name: format!("{n}.jpg"),
+            }
+        })
+        .collect();
+    let mut server = welcomed(limits, store);
+    server.hold.insert(Kind::LookUp);
+    server.send(&offer(0, pictures));
+    assert_eq!(server.held(), limits.offer);
+    let wants = |server: &Server| -> Vec<Message> {
+        after_welcome(server)
+            .into_iter()
+            .filter(|m| matches!(m, Message::Want(_)))
+            .collect()
+    };
+    while server.held() > 1 {
+        server.release_nth(server.held() - 1);
+        assert_eq!(wants(&server), vec![], "a Want before the last answer");
+    }
+    server.release_one();
+    assert_eq!(server.ended, None);
+    assert_eq!(wants(&server), vec![want(0, expected)]);
+}
+
+#[test]
 fn a_given_up_that_follows_in_the_same_input_takes_back_what_was_queued() {
     // [Offer, GivenUp]: the look-up is never commanded.
     let mut server = welcomed(Limits::default(), Archive::new());

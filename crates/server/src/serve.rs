@@ -122,6 +122,11 @@ pub struct Settings {
     /// How long a pairing connection may take from its handshake to its
     /// end; then it is closed with [`close::TIMED_OUT`].
     pub pairing_within: Duration,
+    /// The most pairings under way at once from one IPv4 address or IPv6
+    /// /48, of the four in all. One by default: a household pairs one
+    /// phone at a time, and a second one behind the same address is told
+    /// the server is busy and tries again in a moment.
+    pub pairings_per_address: usize,
     /// For tests of a registry no longer read: the registry is read for
     /// this long, then no more, as by a refresh thread that died. `None`
     /// (the default): read for as long as the server runs.
@@ -137,6 +142,7 @@ impl Default for Settings {
             first_bytes_within: Duration::from_secs(10),
             stop_within: Duration::from_secs(5),
             pairing_within: Duration::from_secs(10),
+            pairings_per_address: 1,
             read_registry_for: None,
         }
     }
@@ -257,7 +263,7 @@ pub fn serve(
         clock,
         sink: sink.clone(),
         settings,
-        under_way: Arc::new(AtomicUsize::new(0)),
+        under_way: Arc::default(),
         handed: handed.clone(),
     });
     let accepting = tokio::spawn(accept(Accepting {

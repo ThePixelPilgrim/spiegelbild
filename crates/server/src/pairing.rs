@@ -4,8 +4,10 @@
 //!
 //! **What a pairing connection may do.** It is let in by the gate while an
 //! offer is open, under any key, and taken only while fewer than
-//! [`MOST_PAIRINGS`] pairings hold a place; one more is closed with
-//! [`close::BUSY`] before its grant. Its grant is one bidirectional stream
+//! [`MOST_PAIRINGS`] pairings hold a place in all and fewer than
+//! [`Settings::pairings_per_address`] (1 by default) from its IPv4 address
+//! or IPv6 /48, so that one peer cannot hold every place for the life of
+//! an offer; one more is closed with [`close::BUSY`] before its grant. Its grant is one bidirectional stream
 //! at a time and a window of 4 KiB. It has [`Settings::pairing_within`]
 //! (10 seconds) from its handshake, then it is closed with
 //! [`close::TIMED_OUT`]. The machine reads at most the bytes of one
@@ -19,7 +21,11 @@
 //! it runs on a blocking thread, with the key the device proved in the
 //! handshake and the time of the server's clock. After it, and before the
 //! answer is sent, the gate's snapshot is refreshed, so that a device just
-//! paired is known to the gate when its first sync connection comes.
+//! paired is known to the gate when its first sync connection comes. If
+//! that refresh fails (the registry cannot be read), the answer is still
+//! Paired, as the device is on the disk, and its first sync may be refused
+//! as not paired until a refresh succeeds (the refresh thread tries every
+//! half second; the error goes to the sink).
 //!
 //! **The deadline does not wait for the look-up.** At the deadline the
 //! connection is closed, whatever the look-up does; a look-up that
@@ -29,10 +35,12 @@
 //! lock cannot pile up waiting look-ups: at most [`MOST_PAIRINGS`]
 //! pairings, connections or look-ups, are under way at once.
 
+use std::collections::HashMap;
 use std::future::{Future, poll_fn};
+use std::net::IpAddr;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use spiegelbild_archive::Layout;
@@ -59,37 +67,97 @@ pub(crate) struct Pairings {
     pub(crate) sink: Sink,
     pub(crate) settings: Settings,
     /// The places taken, of [`MOST_PAIRINGS`].
-    pub(crate) under_way: Arc<AtomicUsize>,
+    pub(crate) under_way: Arc<Mutex<UnderWay>>,
     /// The connections handed to the driver, ever; for tests.
     pub(crate) handed: Arc<AtomicUsize>,
 }
 
+/// The pairings under way: in all, and per address prefix.
+#[derive(Default)]
+pub(crate) struct UnderWay {
+    total: usize,
+    per_prefix: HashMap<Prefix, usize>,
+}
+
+/// An IPv4 address, or the /48 an IPv6 address is in: what one peer can be
+/// taken to hold, as the transport counts its handshakes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Prefix {
+    V4([u8; 4]),
+    V6([u8; 6]),
+}
+
+impl Prefix {
+    fn of(ip: IpAddr) -> Prefix {
+        match ip {
+            IpAddr::V4(v4) => Prefix::V4(v4.octets()),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => Prefix::V4(v4.octets()),
+                None => {
+                    let mut net = [0u8; 6];
+                    net.copy_from_slice(&v6.octets()[..6]);
+                    Prefix::V6(net)
+                }
+            },
+        }
+    }
+}
+
 /// One of the places for pairings under way, given back when the
 /// connection and its look-up, if any, are both done.
-struct Place(Arc<AtomicUsize>);
+struct Place {
+    under_way: Arc<Mutex<UnderWay>>,
+    prefix: Prefix,
+}
 
 impl Place {
-    fn take(under_way: &Arc<AtomicUsize>) -> Option<Place> {
-        under_way
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
-                (taken < MOST_PAIRINGS).then_some(taken + 1)
-            })
-            .ok()
-            .map(|_| Place(under_way.clone()))
+    /// A place, if fewer than [`MOST_PAIRINGS`] are under way in all and
+    /// fewer than `per_prefix` from `prefix`.
+    fn take(under_way: &Arc<Mutex<UnderWay>>, ip: IpAddr, per_prefix: usize) -> Option<Place> {
+        let prefix = Prefix::of(ip);
+        let mut now = lock(under_way);
+        let from_prefix = now.per_prefix.get(&prefix).copied().unwrap_or(0);
+        if now.total >= MOST_PAIRINGS || from_prefix >= per_prefix {
+            return None;
+        }
+        now.total += 1;
+        now.per_prefix.insert(prefix, from_prefix + 1);
+        Some(Place {
+            under_way: under_way.clone(),
+            prefix,
+        })
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        let mut now = lock(&self.under_way);
+        now.total = now.total.saturating_sub(1);
+        if let Some(count) = now.per_prefix.get_mut(&self.prefix) {
+            *count -= 1;
+            if *count == 0 {
+                now.per_prefix.remove(&self.prefix);
+            }
+        }
     }
+}
+
+fn lock(under_way: &Mutex<UnderWay>) -> std::sync::MutexGuard<'_, UnderWay> {
+    under_way
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Drives the pairing connection `admitted` to its end. Called right after
 /// its handshake.
 pub(crate) async fn drive(pairings: Arc<Pairings>, admitted: Admitted) {
     let connection = admitted.connection.clone();
-    let Some(place) = Place::take(&pairings.under_way) else {
+    let per_prefix = pairings.settings.pairings_per_address;
+    let Some(place) = Place::take(
+        &pairings.under_way,
+        connection.remote_address().ip(),
+        per_prefix,
+    ) else {
         // Closed before its grant: it never had a stream.
         connection.close(
             VarInt::from_u32(close::BUSY),

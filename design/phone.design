@@ -16,7 +16,7 @@ component Pairing @core
   promises "the private part of the device key is made on the phone and leaves it in no message, no backup and no log"
     at "crates/client/src/identity.rs#Identity::load_or_make", "crates/client/src/pairing.rs#pair"
   promises "a pairing that fails leaves the phone unpaired, with the reason kept for the screen; a phone is paired with one archive at a time"
-    at "crates/client/src/pairing.rs#pair", "crates/client/src/pairing.rs#PairingFailed"
+    at "crates/client/src/pairing.rs#pair", "crates/client/src/pairing.rs#PairingFailed", "crates/client/src/pairing.rs#forget"
   unsaid   how the code is read (camera or typed), where the key is kept, the key's algorithm
 
 component ServerLink @core

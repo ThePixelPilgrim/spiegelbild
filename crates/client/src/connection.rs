@@ -20,6 +20,7 @@ use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -32,7 +33,7 @@ use spiegelbild_wire::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::identity::Identity;
-use crate::pairing::{Record, ipv6_first};
+use crate::pairing::{Record, Settled, connect_to, settle};
 
 /// Where the contents of the pictures are read. Called on a thread that may
 /// block, for one picture at a time per upload. A read that fails or
@@ -137,6 +138,8 @@ pub enum Closed {
     /// The settings or the transport's configuration cannot work; nothing
     /// was sent.
     Unworkable(String),
+    /// The device has no pairing record: it is not paired with a server.
+    NotPaired,
 }
 
 impl fmt::Display for Closed {
@@ -162,6 +165,9 @@ impl fmt::Display for Closed {
                 write!(f, "the server says this device broke the protocol: {why}")
             }
             Closed::Unworkable(why) => write!(f, "the connection cannot work: {why}"),
+            Closed::NotPaired => {
+                write!(f, "this device is not paired with a server: pair it first")
+            }
         }
     }
 }
@@ -287,32 +293,42 @@ pub async fn connect(
     })
 }
 
-/// Connects as `identity` to the server it is paired with, by its pairing
-/// `record`: the server's key, and its addresses tried IPv6 first, then
-/// IPv4, one after another, each within [`Settings::connect_within`]. The
-/// next address is tried when one cannot be reached or did not prove the
-/// server's key; any other answer stands. With none reached, the last
-/// [`Closed::NotTheServer`] if any address gave one, else the last
-/// [`Closed::Unreachable`]. For 8 addresses that cannot be reached, at
-/// most 8 × 30 seconds by default.
+/// Connects as the device kept in `dir` to the server it is paired with,
+/// by its pairing record: the server's key, and its addresses tried IPv6
+/// first, then IPv4, one after another, each within
+/// [`Settings::connect_within`]. The next address is tried when one cannot
+/// be reached or did not prove the server's key; any other answer stands.
+/// With none reached, [`Closed::NotTheServer`] if any address gave it, else
+/// [`Closed::Unreachable`]; for 8 addresses that cannot be reached, at most
+/// 8 × 30 seconds by default.
+///
+/// A pending record (a pairing whose answer was not heard) is settled by
+/// this very connection: admitted, the record becomes a full one (without
+/// names; a record that cannot be written stays pending and is settled
+/// again next time) and the connection is given; refused, the pending
+/// record is deleted and [`Closed::Refused`] given; anything else leaves
+/// it pending. No record is [`Closed::NotPaired`].
 pub async fn connect_paired(
-    identity: &Identity,
-    record: &Record,
+    dir: &Path,
     source: Arc<dyn Source>,
     settings: Settings,
 ) -> Result<Connection, Closed> {
-    let mut unreachable = None;
-    let mut not_the_server = None;
-    for at in ipv6_first(record.addresses()) {
-        match connect(identity, record.server(), at, source.clone(), settings).await {
-            Err(Closed::NotTheServer) => not_the_server = Some(Closed::NotTheServer),
-            Err(why @ Closed::Unreachable(_)) => unreachable = Some(why),
-            other => return other,
-        }
+    settings.check()?;
+    let identity =
+        Identity::load_or_make(dir).map_err(|error| Closed::Unworkable(error.to_string()))?;
+    let record = match Record::load(dir) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Err(Closed::NotPaired),
+        Err(error) => return Err(Closed::Unworkable(error.to_string())),
+    };
+    if !record.is_pending() {
+        return connect_to(&identity, &record, source, settings).await;
     }
-    Err(not_the_server
-        .or(unreachable)
-        .unwrap_or_else(|| Closed::Unworkable("the pairing record names no address".into())))
+    match settle(&identity, &record, dir, source, settings).await {
+        Settled::Paired(connection, _) => Ok(connection),
+        Settled::NotPaired => Err(Closed::Refused),
+        Settled::Unsettled(why) => Err(why),
+    }
 }
 
 impl Connection {

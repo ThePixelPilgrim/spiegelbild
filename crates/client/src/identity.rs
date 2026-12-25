@@ -14,7 +14,7 @@ use std::path::Path;
 use spiegelbild_transport::{KeyError, KeyPair, PublicKey};
 
 /// The name of the device's key in its directory.
-const KEY_FILE: &str = "device.key";
+pub(crate) const KEY_FILE: &str = "device.key";
 
 /// The device's key pair. Its private part stays in its file and in this
 /// process; `Debug` shows the public key only.

@@ -106,3 +106,14 @@ fn trees_on_two_file_systems_are_refused_by_trying_to_link() {
     );
     assert!(error.to_string().contains("one file system"), "{error}");
 }
+
+#[test]
+fn the_server_key_lies_in_the_hidden_directory_and_is_not_made_by_open() {
+    let root = common::fresh_dir("layout-server-key");
+    let layout = Layout::open(&root).unwrap();
+    assert_eq!(
+        layout.server_key(),
+        root.join(".spiegelbild").join("keys").join("server.key")
+    );
+    assert!(!root.join(".spiegelbild").join("keys").exists());
+}

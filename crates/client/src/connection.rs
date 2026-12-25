@@ -1,0 +1,585 @@
+//! A sync connection: the device's machine driven over QUIC.
+//!
+//! One task drives the [`DeviceSession`]; it does no input or output
+//! itself and waits for nothing but the next thing that happened. Around
+//! it, on the runtime: a task reads the server's control stream (every
+//! byte is handed in: the machine takes all of it), one writes the
+//! device's, one waits for the connection's end, and one carries each
+//! upload stream (opens it, writes its header and bytes, finishes or
+//! resets it, and resets it when the server stops it). Content is read
+//! from the [`Source`] on the runtime's blocking threads, one read per
+//! upload at a time, of at most [`Settings::read`] bytes.
+//!
+//! The machine's back-pressure is kept: it is told the control bytes are
+//! written once the writer has put every taking into the transport, and an
+//! upload's bytes once its task has; it asks for the next read only then.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::future::{Future, poll_fn};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::pin;
+use std::sync::Arc;
+use std::task::Poll;
+
+use spiegelbild_transport::quinn::{self, ConnectionError, ReadError, VarInt, WriteError};
+use spiegelbild_transport::{ConnectFailed, DeviceEnd, Protocol, PublicKey};
+use spiegelbild_wire::{
+    Action, DeviceSession, Ending, Handle, Limits, Picture, ProtocolError, close,
+};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+use crate::identity::Identity;
+
+/// Where the contents of the pictures are read. Called on a thread that may
+/// block, for one picture at a time per upload.
+pub trait Source: Send + Sync + 'static {
+    /// Reads up to `buf.len()` bytes of the content of picture `handle`
+    /// from byte `from` into `buf`; how many. Fewer may be given; none
+    /// means the content ends there (the picture is given up, as on an
+    /// error).
+    fn read(&self, handle: Handle, from: u64, buf: &mut [u8]) -> io::Result<usize>;
+}
+
+/// How the device's end runs.
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    /// The device's own limits; the session keeps to the smaller of each
+    /// of them and the server's.
+    pub limits: Limits,
+    /// The most pictures handed in and not yet offered.
+    pub waiting: usize,
+    /// The most bytes of one read from the [`Source`].
+    pub read: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let limits = Limits::default();
+        Settings {
+            limits,
+            waiting: limits.offer.min(limits.unsettled),
+            read: 64 * 1024,
+        }
+    }
+}
+
+/// What the connection tells its caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A picture handed in ended on this connection.
+    Ended(Handle, Ending),
+    /// The connection ended; the last event. Every picture handed in has
+    /// ended before it.
+    Closed(Closed),
+}
+
+/// Why the connection ended, for the caller to act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Closed {
+    /// The caller closed it.
+    Done,
+    /// The peer did not prove the server's key: it is not the server this
+    /// device was paired with.
+    NotTheServer,
+    /// The server refused this device: it is not paired, or it was revoked.
+    Refused,
+    /// The server is busy; try again shortly.
+    Busy,
+    /// The server cannot be reached.
+    Unreachable(String),
+    /// The connection was lost.
+    Lost(String),
+    /// The server broke the protocol, as this device found.
+    ServerError(ProtocolError),
+    /// The server found this device breaking the protocol; its words.
+    DeviceError(String),
+}
+
+impl fmt::Display for Closed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Closed::Done => write!(f, "the connection was closed"),
+            Closed::NotTheServer => write!(
+                f,
+                "the peer did not prove the server's key; it is not the server this device was paired with"
+            ),
+            Closed::Refused => write!(
+                f,
+                "the server refused this device: it is not paired, or it was revoked"
+            ),
+            Closed::Busy => write!(f, "the server is busy; try again shortly"),
+            Closed::Unreachable(why) => write!(f, "the server cannot be reached: {why}"),
+            Closed::Lost(why) => write!(f, "the connection was lost: {why}"),
+            Closed::ServerError(error) => write!(f, "the server broke the protocol: {error:?}"),
+            Closed::DeviceError(why) => {
+                write!(f, "the server says this device broke the protocol: {why}")
+            }
+        }
+    }
+}
+
+/// An open sync connection. Pictures are handed in with
+/// [`offer`](Connection::offer); [`next`](Connection::next) gives each
+/// picture's ending and, last, why the connection closed. Dropping it
+/// closes the connection.
+///
+/// The endings wait for [`next`](Connection::next) without a bound of
+/// their own: one per picture handed in, which the caller bounds.
+pub struct Connection {
+    pictures: mpsc::Sender<Picture>,
+    events: UnboundedReceiver<Event>,
+    connection: quinn::Connection,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// The most bytes of the server's control stream read at once.
+const CHUNK: usize = 64 * 1024;
+
+/// Connects to the server at `at` that proves `server`, as `identity`, and
+/// starts the sync session; the pictures' contents are read from `source`.
+/// Called on a tokio runtime, whose tasks carry the connection.
+pub async fn connect(
+    identity: &Identity,
+    server: PublicKey,
+    at: SocketAddr,
+    source: Arc<dyn Source>,
+    settings: Settings,
+) -> Result<Connection, Closed> {
+    let end = DeviceEnd::new(identity.keys(), server, Protocol::Sync)
+        .map_err(|error| Closed::Unreachable(error.to_string()))?;
+    let unspecified = match at.ip() {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    };
+    let endpoint = quinn::Endpoint::client(SocketAddr::new(unspecified, 0))
+        .map_err(|error| Closed::Unreachable(error.to_string()))?;
+    let connected = end
+        .connect(&endpoint, at)
+        .await
+        .map_err(|failed| match failed {
+            ConnectFailed::Refused => Closed::Refused,
+            ConnectFailed::NotTheServer => Closed::NotTheServer,
+            ConnectFailed::Busy => Closed::Busy,
+            ConnectFailed::Lost(why) => Closed::Unreachable(why),
+        })?;
+    let (pictures, offered) = mpsc::channel(1);
+    let (to_caller, events) = mpsc::unbounded_channel();
+    let connection = connected.connection.clone();
+    tokio::spawn(drive(Driver::new(
+        connected, endpoint, source, settings, offered, to_caller,
+    )));
+    Ok(Connection {
+        pictures,
+        events,
+        connection,
+    })
+}
+
+impl Connection {
+    /// Hands in a picture to offer; waits while the session has no room.
+    /// Given back when the connection has ended.
+    pub async fn offer(&self, picture: Picture) -> Result<(), Picture> {
+        self.pictures.send(picture).await.map_err(|e| e.0)
+    }
+
+    /// The next event; `None` after [`Event::Closed`].
+    pub async fn next(&mut self) -> Option<Event> {
+        self.events.recv().await
+    }
+
+    /// Ends the connection. The pictures not ended end as not ended, and
+    /// the connection as [`Closed::Done`].
+    pub fn close(&self) {
+        self.connection
+            .close(VarInt::from_u32(close::DONE), b"the device is done");
+    }
+}
+
+/// Why the connection ended, from how quinn says it closed.
+fn closed_by(error: ConnectionError) -> Closed {
+    match error {
+        ConnectionError::LocallyClosed => Closed::Done,
+        ConnectionError::ApplicationClosed(ref app) => {
+            let reason = String::from_utf8_lossy(&app.reason).into_owned();
+            match u32::try_from(app.error_code.into_inner()) {
+                Ok(close::REFUSED) => Closed::Refused,
+                Ok(close::BUSY) => Closed::Busy,
+                Ok(close::PROTOCOL) => Closed::DeviceError(reason),
+                _ => Closed::Lost(error.to_string()),
+            }
+        }
+        other => Closed::Lost(other.to_string()),
+    }
+}
+
+/// What happened around the driver.
+enum Happened {
+    /// Bytes of the server's control stream.
+    Control(Vec<u8>),
+    /// The server's control stream ended or broke: nothing more can come.
+    ControlGone(String),
+    /// A taking of control bytes is written.
+    ControlWritten,
+    /// What upload stream `stream` was last given is written.
+    Written(u64),
+    /// A read for upload stream `stream` came back.
+    Read(u64, io::Result<Vec<u8>>),
+    /// The server stopped upload stream `stream`; it is reset.
+    Stopped(u64),
+    Closed(ConnectionError),
+}
+
+/// What the driver tells an upload stream's task.
+enum Upload {
+    Write(Vec<u8>),
+    Finish,
+    Reset,
+}
+
+struct Driver {
+    machine: DeviceSession,
+    connection: quinn::Connection,
+    endpoint: quinn::Endpoint,
+    source: Arc<dyn Source>,
+    offered: mpsc::Receiver<Picture>,
+    to_caller: UnboundedSender<Event>,
+    happened: UnboundedReceiver<Happened>,
+    tell: UnboundedSender<Happened>,
+    to_write: UnboundedSender<Vec<u8>>,
+    /// Takings of control bytes given to the writer and not written.
+    unwritten: usize,
+    uploads: BTreeMap<u64, UnboundedSender<Upload>>,
+    /// Why the connection ends, when the driver decided it.
+    ending: Option<Closed>,
+    /// No more pictures come from the caller.
+    caller_gone: bool,
+}
+
+impl Driver {
+    fn new(
+        connected: spiegelbild_transport::Connected,
+        endpoint: quinn::Endpoint,
+        source: Arc<dyn Source>,
+        settings: Settings,
+        offered: mpsc::Receiver<Picture>,
+        to_caller: UnboundedSender<Event>,
+    ) -> Driver {
+        let (tell, happened) = mpsc::unbounded_channel();
+        let (to_write, writes) = mpsc::unbounded_channel();
+        let connection = connected.connection;
+        tokio::spawn(read_control(connected.recv, tell.clone()));
+        tokio::spawn(write_control(connected.send, writes, tell.clone()));
+        {
+            let connection = connection.clone();
+            let tell = tell.clone();
+            tokio::spawn(async move {
+                let _ = tell.send(Happened::Closed(connection.closed().await));
+            });
+        }
+        Driver {
+            machine: DeviceSession::new(settings.limits, settings.waiting, settings.read),
+            connection,
+            endpoint,
+            source,
+            offered,
+            to_caller,
+            happened,
+            tell,
+            to_write,
+            unwritten: 0,
+            uploads: BTreeMap::new(),
+            ending: None,
+            caller_gone: false,
+        }
+    }
+}
+
+/// The next thing that happened, or a picture from the caller while the
+/// machine has room for one.
+enum Next {
+    Happened(Happened),
+    Picture(Picture),
+    CallerGone,
+}
+
+async fn drive(mut driver: Driver) {
+    loop {
+        driver.pump();
+        let room = driver.machine.room() > 0 && !driver.caller_gone;
+        let next = poll_fn(|cx| {
+            // The driver holds a sender itself: never `None`.
+            if let Poll::Ready(Some(happened)) = driver.happened.poll_recv(cx) {
+                return Poll::Ready(Next::Happened(happened));
+            }
+            if room && let Poll::Ready(picture) = driver.offered.poll_recv(cx) {
+                return Poll::Ready(match picture {
+                    Some(picture) => Next::Picture(picture),
+                    None => Next::CallerGone,
+                });
+            }
+            Poll::Pending
+        })
+        .await;
+        match next {
+            Next::Picture(picture) => {
+                // There is room: it is taken.
+                let _ = driver.machine.offer(picture);
+            }
+            Next::CallerGone => {
+                driver.caller_gone = true;
+                driver
+                    .connection
+                    .close(VarInt::from_u32(close::DONE), b"the device is done");
+            }
+            Next::Happened(Happened::Closed(error)) => {
+                driver.machine.gone();
+                driver.pump();
+                let why = driver.ending.take().unwrap_or_else(|| closed_by(error));
+                let _ = driver.to_caller.send(Event::Closed(why));
+                driver.endpoint.wait_idle().await;
+                return;
+            }
+            Next::Happened(happened) => driver.happened(happened),
+        }
+    }
+}
+
+impl Driver {
+    fn happened(&mut self, happened: Happened) {
+        match happened {
+            Happened::Control(bytes) => self.machine.control_bytes(&bytes),
+            Happened::ControlGone(why) => self.end(Closed::Lost(why), close::DONE, b""),
+            Happened::ControlWritten => {
+                self.unwritten = self.unwritten.saturating_sub(1);
+                if self.unwritten == 0 {
+                    self.machine.control_written();
+                }
+            }
+            Happened::Written(stream) => self.machine.upload_written(stream),
+            Happened::Read(stream, Ok(mut bytes)) => {
+                let Some(transmit) = self.machine.read(stream, &bytes) else {
+                    return;
+                };
+                // The transmit is a part of the very buffer read.
+                let start = transmit.bytes.as_ptr() as usize - bytes.as_ptr() as usize;
+                let len = transmit.bytes.len();
+                bytes.truncate(start + len);
+                bytes.drain(..start);
+                if let Some(upload) = self.uploads.get(&stream) {
+                    let _ = upload.send(Upload::Write(bytes));
+                }
+            }
+            Happened::Read(stream, Err(_)) => self.machine.read_failed(stream),
+            Happened::Stopped(stream) => {
+                self.uploads.remove(&stream);
+                self.machine.upload_stopped(stream);
+            }
+            // Handled by `drive`.
+            Happened::Closed(_) => {}
+        }
+    }
+
+    /// Ends the connection for `why`, with `code` and `reason` to the
+    /// server.
+    fn end(&mut self, why: Closed, code: u32, reason: &[u8]) {
+        if self.ending.is_none() {
+            self.ending = Some(why);
+        }
+        self.connection.close(VarInt::from_u32(code), reason);
+    }
+
+    /// Takes every output of the machine and carries out its actions.
+    fn pump(&mut self) {
+        loop {
+            let bytes = self.machine.take_bytes();
+            let mut any = !bytes.is_empty();
+            if any {
+                self.unwritten += 1;
+                let _ = self.to_write.send(bytes);
+            }
+            while let Some(action) = self.machine.next_action() {
+                any = true;
+                self.carry_out(action);
+            }
+            if !any {
+                return;
+            }
+        }
+    }
+
+    fn carry_out(&mut self, action: Action) {
+        match action {
+            Action::Open { stream, header, .. } => {
+                let (to_upload, commands) = mpsc::unbounded_channel();
+                let _ = to_upload.send(Upload::Write(header));
+                self.uploads.insert(stream, to_upload);
+                tokio::spawn(upload(
+                    stream,
+                    self.connection.clone(),
+                    commands,
+                    self.tell.clone(),
+                ));
+            }
+            Action::Read {
+                stream,
+                handle,
+                from,
+                len,
+            } => {
+                let source = self.source.clone();
+                let tell = self.tell.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut buf = vec![0; len];
+                    let read = source.read(handle, from, &mut buf).map(|n| {
+                        buf.truncate(n.min(len));
+                        buf
+                    });
+                    let _ = tell.send(Happened::Read(stream, read));
+                });
+            }
+            Action::Finish { stream } => {
+                if let Some(upload) = self.uploads.remove(&stream) {
+                    let _ = upload.send(Upload::Finish);
+                }
+            }
+            Action::Reset { stream } => {
+                if let Some(upload) = self.uploads.remove(&stream) {
+                    let _ = upload.send(Upload::Reset);
+                }
+            }
+            Action::Ended { handle, ending } => {
+                let _ = self.to_caller.send(Event::Ended(handle, ending));
+            }
+            Action::End(error) => {
+                let reason = format!("{error:?}");
+                self.end(
+                    Closed::ServerError(error),
+                    close::PROTOCOL,
+                    reason.as_bytes(),
+                );
+            }
+        }
+    }
+}
+
+async fn read_control(mut recv: quinn::RecvStream, tell: UnboundedSender<Happened>) {
+    loop {
+        let gone = match recv.read_chunk(CHUNK, true).await {
+            Ok(Some(chunk)) => {
+                if tell
+                    .send(Happened::Control(Vec::from(chunk.bytes)))
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            Ok(None) => "the server ended its control stream",
+            Err(ReadError::Reset(_)) => "the server reset its control stream",
+            // The connection's end is told by its own task.
+            Err(_) => return,
+        };
+        let _ = tell.send(Happened::ControlGone(gone.into()));
+        return;
+    }
+}
+
+async fn write_control(
+    mut send: quinn::SendStream,
+    mut writes: UnboundedReceiver<Vec<u8>>,
+    tell: UnboundedSender<Happened>,
+) {
+    while let Some(bytes) = writes.recv().await {
+        match send.write_all(&bytes).await {
+            Ok(()) => {
+                if tell.send(Happened::ControlWritten).is_err() {
+                    return;
+                }
+            }
+            Err(WriteError::Stopped(_)) => {
+                let why = "the server stopped reading the control stream".into();
+                let _ = tell.send(Happened::ControlGone(why));
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// The first of two futures to be ready.
+enum First<A, B> {
+    A(A),
+    B(B),
+}
+
+async fn first<A: Future, B: Future>(a: A, b: B) -> First<A::Output, B::Output> {
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    poll_fn(|cx| {
+        if let Poll::Ready(out) = a.as_mut().poll(cx) {
+            return Poll::Ready(First::A(out));
+        }
+        if let Poll::Ready(out) = b.as_mut().poll(cx) {
+            return Poll::Ready(First::B(out));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Carries upload stream `stream`: opens it (waiting for the server's
+/// credit), writes what it is given in order, finishes or resets it as
+/// told. A stream the server stops is reset here, so that the server's
+/// count of streams is freed, and the driver is told.
+async fn upload(
+    stream: u64,
+    connection: quinn::Connection,
+    mut commands: UnboundedReceiver<Upload>,
+    tell: UnboundedSender<Happened>,
+) {
+    let Ok(mut send) = connection.open_uni().await else {
+        return;
+    };
+    let stopped = |mut send: quinn::SendStream| {
+        let _ = send.reset(VarInt::from_u32(close::DONE));
+        let _ = tell.send(Happened::Stopped(stream));
+    };
+    let mut was_stopped = pin!(send.stopped());
+    loop {
+        let command = match first(commands.recv(), was_stopped.as_mut()).await {
+            First::A(command) => command,
+            First::B(Ok(Some(_))) => return stopped(send),
+            First::B(_) => return,
+        };
+        match command {
+            Some(Upload::Write(bytes)) => match send.write_all(&bytes).await {
+                Ok(()) => {
+                    let _ = tell.send(Happened::Written(stream));
+                }
+                Err(WriteError::Stopped(_)) => return stopped(send),
+                Err(_) => return,
+            },
+            Some(Upload::Finish) => {
+                let _ = send.finish();
+                // The server may still stop it, after the bytes came.
+                if let Ok(Some(_)) = was_stopped.await {
+                    stopped(send);
+                }
+                return;
+            }
+            Some(Upload::Reset) => {
+                let _ = send.reset(VarInt::from_u32(close::DONE));
+                return;
+            }
+            // The driver is gone.
+            None => return,
+        }
+    }
+}

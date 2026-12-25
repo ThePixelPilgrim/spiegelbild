@@ -14,6 +14,7 @@ pub struct Layout {
     devices: PathBuf,
     shared: PathBuf,
     registry: PathBuf,
+    server_key: PathBuf,
 }
 
 #[derive(Debug)]
@@ -40,6 +41,7 @@ impl Layout {
             devices: root.join("devices"),
             shared: root.join("shared"),
             registry: root.join(".spiegelbild").join("registry"),
+            server_key: root.join(".spiegelbild").join("keys").join("server.key"),
         };
         for dir in [
             &layout.contents,
@@ -114,6 +116,12 @@ impl Layout {
     /// registry makes it, with its own mode, when it first writes.
     pub fn registry(&self) -> &Path {
         &self.registry
+    }
+
+    /// The file of the server's private key. Not made by `open`: the key
+    /// is written, with its own modes, where it is first needed.
+    pub fn server_key(&self) -> &Path {
+        &self.server_key
     }
 
     pub fn content_path(&self, hash: &ContentHash) -> PathBuf {

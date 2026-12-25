@@ -1,8 +1,11 @@
-//! The server of Spiegelbild. So far: the disk half of the driver of one
-//! connection, which carries out the server machine's commands on the
-//! archive, and the registry of the devices that may connect.
+//! The server of Spiegelbild: the registry of the devices that may connect,
+//! the gate that admits them, and the driver of a sync connection, whose
+//! disk half carries out the server machine's commands on the archive.
 
+mod connection;
+mod gate;
 mod registry;
+mod serve;
 mod session;
 
 pub use registry::{
@@ -10,4 +13,5 @@ pub use registry::{
     who_is,
 };
 
+pub use serve::{Note, ServeError, Server, Settings, Sink, serve};
 pub use session::{Fault, Order, Session, Step, UnworkableLimits};

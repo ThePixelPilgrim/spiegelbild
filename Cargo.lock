@@ -385,11 +385,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "spiegelbild-client"
+version = "0.1.0"
+dependencies = [
+ "spiegelbild-archive",
+ "spiegelbild-server",
+ "spiegelbild-transport",
+ "spiegelbild-wire",
+ "tokio",
+]
+
+[[package]]
 name = "spiegelbild-server"
 version = "0.1.0"
 dependencies = [
  "spiegelbild-archive",
+ "spiegelbild-transport",
  "spiegelbild-wire",
+ "tokio",
 ]
 
 [[package]]

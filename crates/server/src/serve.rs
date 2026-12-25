@@ -1,0 +1,311 @@
+//! The running server: the endpoint, the connections through the gate, the
+//! registry watched.
+//!
+//! **What a connection costs.** An admitted sync connection is one thread
+//! (its [`Session`](crate::Session), which does the disk work) and, on the
+//! runtime, a task that accepts its control stream, one that reads and one
+//! that writes it, one that accepts upload streams, one that waits for the
+//! connection's end, and one per upload stream open (at most twice
+//! `uploads`). A handshake in progress is a task, bounded by the transport
+//! (64 at once). The admitted connections are bounded by
+//! [`Settings::most_connections`]: one more is closed with
+//! [`close::BUSY`]. The server besides has one thread that reads the
+//! registry.
+
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use spiegelbild_archive::{DeviceId, Layout, LayoutError};
+use spiegelbild_transport::{
+    ConfigFailed, KeyError, KeyPair, Protocol, PublicKey, ServerEnd, quinn,
+};
+use spiegelbild_wire::{Limits, close};
+
+use crate::connection;
+use crate::gate::{self, Gate};
+use crate::registry::RegistryError;
+use crate::session::Fault;
+
+/// How long a connection the server has no place for may take to open its
+/// control stream before it is closed.
+const BUSY_WAIT: Duration = Duration::from_secs(5);
+
+/// What the server tells its operator's log.
+#[derive(Debug)]
+pub enum Note {
+    /// An error of the disk in a connection of `device`; the device was
+    /// told the picture failed.
+    Fault { device: DeviceId, fault: Fault },
+    /// The registry cannot be read: the server goes on with what it read
+    /// last, and admits nobody if it never read it. Told once, when reading
+    /// stops working.
+    RegistryUnreadable(RegistryError),
+    /// A connection of `device` ended, and what its session held is let
+    /// go.
+    Ended { device: DeviceId },
+}
+
+/// Where the server's notes go. Called on the sessions' threads and the
+/// registry's thread, never on the runtime's; a sink that blocks holds up
+/// the connection whose note it is.
+pub type Sink = Arc<dyn Fn(Note) + Send + Sync>;
+
+/// How the server runs.
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    /// The limits of every sync session.
+    pub limits: Limits,
+    /// The most sync connections open at once.
+    pub most_connections: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            limits: Limits::default(),
+            most_connections: 64,
+        }
+    }
+}
+
+/// Why the server could not start, in a sentence for the operator.
+#[derive(Debug)]
+pub enum ServeError {
+    Archive(LayoutError),
+    Key(KeyError),
+    Transport(ConfigFailed),
+    Bind { at: SocketAddr, source: io::Error },
+    Thread(io::Error),
+}
+
+impl fmt::Display for ServeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ServeError::Archive(error) => write!(f, "{error}"),
+            ServeError::Key(error) => write!(f, "{error}"),
+            ServeError::Transport(error) => write!(f, "{error}"),
+            ServeError::Bind { at, source } => write!(
+                f,
+                "the server cannot listen on {at}: {source}. \
+                 Another program may be using the port; give the server another one."
+            ),
+            ServeError::Thread(error) => {
+                write!(f, "the server cannot start a thread: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ServeError {}
+
+/// A running server. [`stop`](Server::stop) ends it; dropping it closes
+/// the endpoint and its connections without waiting for them.
+pub struct Server {
+    addr: SocketAddr,
+    key: PublicKey,
+    endpoint: quinn::Endpoint,
+    accepting: Option<tokio::task::JoinHandle<()>>,
+    threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    stop_gate: Option<mpsc::Sender<()>>,
+    gate_thread: Option<thread::JoinHandle<()>>,
+}
+
+/// Serves the archive at `root` on `at`: the server's key is loaded, or
+/// made on the first run, the registry read, and connections are taken
+/// until [`Server::stop`]. Called on a tokio runtime, whose tasks then
+/// carry the connections; it does the disk work of starting before it
+/// returns.
+pub fn serve(
+    root: &Path,
+    at: SocketAddr,
+    settings: Settings,
+    sink: Sink,
+) -> Result<Server, ServeError> {
+    let layout = Arc::new(Layout::open(root).map_err(ServeError::Archive)?);
+    let keys = KeyPair::load_or_make(layout.server_key()).map_err(ServeError::Key)?;
+    let gate = Gate::new();
+    if let Err(error) = gate.refresh(&layout) {
+        sink(Note::RegistryUnreadable(error));
+    }
+    let end =
+        ServerEnd::new(&keys, gate.clone(), &settings.limits).map_err(ServeError::Transport)?;
+    let endpoint = end
+        .bind(at)
+        .map_err(|source| ServeError::Bind { at, source })?;
+    let addr = endpoint
+        .local_addr()
+        .map_err(|source| ServeError::Bind { at, source })?;
+    let (stop_gate, stopped) = mpsc::channel();
+    let gate_thread = {
+        let sink = sink.clone();
+        let report = move |error| sink(Note::RegistryUnreadable(error));
+        gate::watch(gate.clone(), layout.clone(), report, stopped).map_err(ServeError::Thread)?
+    };
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let accepting = tokio::spawn(accept(Accepting {
+        endpoint: endpoint.clone(),
+        end,
+        gate,
+        layout,
+        settings,
+        sink,
+        open: Arc::new(AtomicUsize::new(0)),
+        threads: threads.clone(),
+    }));
+    Ok(Server {
+        addr,
+        key: keys.public(),
+        endpoint,
+        accepting: Some(accepting),
+        threads,
+        stop_gate: Some(stop_gate),
+        gate_thread: Some(gate_thread),
+    })
+}
+
+impl Server {
+    /// The address the server listens on.
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// The server's public key, which a device pins.
+    pub fn key(&self) -> PublicKey {
+        self.key
+    }
+
+    /// Stops the server: the endpoint and every connection are closed, and
+    /// the threads of the sessions and of the registry are joined.
+    pub async fn stop(mut self) {
+        self.endpoint
+            .close(quinn::VarInt::from_u32(close::DONE), b"the server stops");
+        if let Some(accepting) = self.accepting.take() {
+            let _ = accepting.await;
+        }
+        let threads = std::mem::take(&mut *lock(&self.threads));
+        drop(self.stop_gate.take());
+        let gate_thread = self.gate_thread.take();
+        let _ = tokio::task::spawn_blocking(move || {
+            for thread in threads {
+                let _ = thread.join();
+            }
+            if let Some(thread) = gate_thread {
+                let _ = thread.join();
+            }
+        })
+        .await;
+        self.endpoint.wait_idle().await;
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.endpoint
+            .close(quinn::VarInt::from_u32(close::DONE), b"the server stops");
+        if let Some(accepting) = self.accepting.take() {
+            accepting.abort();
+        }
+        // The registry's thread ends at once when its sender is dropped;
+        // the sessions' threads end with their connections.
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct Accepting {
+    endpoint: quinn::Endpoint,
+    end: ServerEnd,
+    gate: Arc<Gate>,
+    layout: Arc<Layout>,
+    settings: Settings,
+    sink: Sink,
+    open: Arc<AtomicUsize>,
+    threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+}
+
+/// One of the places for connections open, given back when the
+/// connection's session ends.
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    fn take(open: &Arc<AtomicUsize>, most: usize) -> Option<Place> {
+        open.try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+            (taken < most).then_some(taken + 1)
+        })
+        .ok()
+        .map(|_| Place(open.clone()))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn accept(accepting: Accepting) {
+    let accepting = Arc::new(accepting);
+    let mut admissions = tokio::task::JoinSet::new();
+    while let Some(incoming) = accepting.endpoint.accept().await {
+        while admissions.try_join_next().is_some() {}
+        // "Run `admit` for each incoming connection on a task of its own."
+        admissions.spawn(admit(accepting.clone(), incoming));
+    }
+    // The endpoint is closed: the admissions in progress fail at once.
+    while admissions.join_next().await.is_some() {}
+}
+
+async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
+    let Ok(admitted) = accepting.end.admit(incoming).await else {
+        // Refused in the handshake, busy or timed out: nothing to log
+        // per attempt.
+        return;
+    };
+    let connection = admitted.connection;
+    let refuse = |why: &[u8]| connection.close(quinn::VarInt::from_u32(close::REFUSED), why);
+    if admitted.protocol != Protocol::Sync {
+        // The pairing is not served yet; the gate refuses it before this.
+        return refuse(b"no pairing is open");
+    }
+    let Some((device, ticket)) = accepting.gate.take(&admitted.key, &connection) else {
+        return refuse(b"this device is not paired with the server, or was revoked");
+    };
+    let Some(place) = Place::take(&accepting.open, accepting.settings.most_connections) else {
+        return busy(connection).await;
+    };
+    let started = connection::start(
+        connection,
+        device,
+        accepting.layout.clone(),
+        accepting.settings.limits,
+        accepting.sink.clone(),
+        (ticket, place),
+    );
+    if let Ok(thread) = started {
+        let mut threads = lock(&accepting.threads);
+        threads.retain(|thread| !thread.is_finished());
+        threads.push(thread);
+    }
+}
+
+/// Ends a connection the server has no place for with [`close::BUSY`],
+/// once the device has opened its control stream (or after a short wait):
+/// the device's transport tells a close before that only as "lost", and
+/// once it opened the stream its driver reads the code.
+async fn busy(connection: quinn::Connection) {
+    let _ = tokio::time::timeout(BUSY_WAIT, connection.accept_bi()).await;
+    connection.close(
+        quinn::VarInt::from_u32(close::BUSY),
+        b"the server has as many connections as it takes",
+    );
+}

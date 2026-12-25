@@ -1,0 +1,17 @@
+[package]
+name = "spiegelbild-client"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The device's end of Spiegelbild as a library: its key, and a sync connection to its server"
+
+[dependencies]
+spiegelbild-transport = { path = "../transport" }
+spiegelbild-wire = { path = "../wire" }
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "sync"] }
+
+[dev-dependencies]
+spiegelbild-archive = { path = "../archive" }
+spiegelbild-server = { path = "../server" }
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "sync", "time"] }

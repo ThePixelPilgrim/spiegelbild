@@ -5,6 +5,7 @@
 //! This crate does no input or output. It is given bytes and gives
 //! messages, or is given messages and appends their bytes to a `Vec<u8>`.
 
+pub mod close;
 mod decoder;
 mod device;
 mod limits;

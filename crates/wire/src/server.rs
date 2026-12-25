@@ -201,7 +201,8 @@ pub enum Outcome {
 ///   `LetGo` for a content the driver holds or is about to hold;
 /// - picture numbers that are never reused. An answer for a picture given up
 ///   while its command was out is taken and ignored, and a command for a
-///   given-up picture that the driver has not yet taken is taken back.
+///   given-up picture that the driver has not yet taken is taken back; so
+///   is the begin of a picture whose stream was reset.
 ///
 /// Memory is bounded by the [`Limits`]. Per picture that is unsettled, or
 /// that waits for an answer before its content is let go, the machine holds
@@ -502,8 +503,9 @@ impl ServerSession {
         self.check();
     }
 
-    /// The device reset the upload stream. The content is let go; the
-    /// picture stays unsettled until its GivenUp.
+    /// The device reset the upload stream. The content is let go (a begin
+    /// not yet taken by the driver is taken back); the picture stays
+    /// unsettled until its GivenUp.
     pub fn upload_reset(&mut self, stream: u64) {
         if let Some(number) = self.forget_stream(stream) {
             self.lose_stream(number);
@@ -866,6 +868,15 @@ impl ServerSession {
         true
     }
 
+    /// Takes back the picture's begin if the driver has not yet taken it;
+    /// whether it did. Its place is not freed here.
+    fn take_back_begin(&mut self, number: u64) -> bool {
+        let at = self.commands.iter().position(
+            |command| matches!(command, Command::Begin { picture, .. } if *picture == number),
+        );
+        at.and_then(|at| self.commands.remove(at)).is_some()
+    }
+
     fn on_header(&mut self, stream: u64, header: UploadHeader) {
         let number = header.picture;
         let Some(picture) = self.pictures.get_mut(&number) else {
@@ -940,8 +951,19 @@ impl ServerSession {
     }
 
     /// The picture's stream is gone without a GivenUp: the content is let
-    /// go, and the picture stays unsettled.
+    /// go, and the picture stays unsettled. A begin the driver has not yet
+    /// taken is taken back, so that no content is opened for the stream.
     fn lose_stream(&mut self, number: u64) {
+        let beginning = matches!(self.state_of(number), Some(State::Beginning { .. }));
+        if beginning && self.take_back_begin(number) {
+            if let Some(state) = self.state_of(number) {
+                *state = State::Leaving {
+                    awaiting: Awaiting::Nothing,
+                    given_up: false,
+                };
+            }
+            return self.release_content();
+        }
         let Some(picture) = self.pictures.get_mut(&number) else {
             return;
         };

@@ -1262,6 +1262,46 @@ fn a_picture_that_waits_to_be_let_go_takes_only_the_answer_it_waits_for() {
 }
 
 #[test]
+fn a_reset_before_the_driver_took_the_begin_takes_the_begin_back_and_frees_its_place() {
+    let limits = Limits {
+        uploads: 1,
+        ..Limits::default()
+    };
+    let mut session = spiegelbild_wire::ServerSession::new(limits);
+    let mut bytes = hello();
+    bytes.extend(encode(&offer(0, vec![offered(3, 4), offered(4, 4)])));
+    session.control_bytes(&mut &bytes[..]);
+    assert_eq!(session.next_command(), Some(look_up(0, 3, 4)));
+    assert_eq!(session.next_command(), Some(look_up(1, 4, 4)));
+    session.answer(0, Outcome::Found(Found::Received(0)));
+    session.answer(1, Outcome::Found(Found::Received(0)));
+    session.take_bytes();
+    session.upload_open(0);
+    session.upload_bytes(0, &mut &upload_header(0, 0)[..]);
+    // The begin is queued; the stream is reset before the driver takes it.
+    session.upload_reset(0);
+    let mut commands = Vec::new();
+    while let Some(command) = session.next_command() {
+        commands.push(command);
+    }
+    assert_eq!(
+        commands,
+        vec![],
+        "a content begun for a stream that is gone"
+    );
+    // Its place is free: the next upload begins at once.
+    session.upload_open(1);
+    session.upload_bytes(1, &mut &upload_header(1, 0)[..]);
+    assert_eq!(session.next_command(), Some(begin(1, 4, 4, 1)));
+    assert_eq!(session.next_command(), None);
+    // The picture stays unsettled until its GivenUp, which settles it and
+    // commands nothing.
+    session.control_bytes(&mut &encode(&Message::GivenUp(GivenUp { picture: 0 }))[..]);
+    assert_eq!(session.next_command(), None);
+    assert!(session.take_bytes().is_empty());
+}
+
+#[test]
 fn a_receipt_is_cut_so_that_it_fits_the_limit_of_a_frame() {
     let limits = Limits {
         frame_body: 80,

@@ -194,3 +194,42 @@ crates/client/                    spiegelbild-client: the device's end as a libr
 **Tests first (`tests/program.rs` runs the built binary, `env!("CARGO_BIN_EXE_spiegelbild")`):** the usage text; `enrol` then `devices` shows no device yet and `enrol` again for the same name is refused with its sentence; `serve` on `--listen 127.0.0.1:0` prints its line with the port it got (the test reads it), a device pairs with the printed code and syncs a picture through the client library, `devices` then lists it, `revoke` then ends its next connection attempt with the refusal reason; `serve` on a directory it cannot write says so in one sentence and exits with a status other than 0; `serve` ends within 5 seconds of SIGTERM with status 0; the server's key file has mode `0600` and a second start uses the same key (the device still accepts the server).
 
 **Design:** `at` lines for the `Gate` promises `restart_keeps(server_key)` (if a place can stand on it; else on the component) and "the server proves its own key to every device before it takes anything from it, and the private part leaves the server in no message and no log"; for the rule `works_out_of_the_box` nothing (rules carry no place); run `sdlint progress design --source .` and put its first line into the report.
+
+---
+
+## After the build
+
+This plan was built on the branch `quic-keys-pairing` by sub-agents, tests first, with a review after every task and one of the whole branch. The reviews changed rules this plan had fixed. The text above is left as it was written; this section says where the code now differs, what is accepted, and what later plans inherit.
+
+### Rules the reviews changed
+
+- **Before a device is admitted.** The plan said an unpaired peer costs "a handshake and nothing else". Every first packet from an address that has not been validated is now answered with a QUIC Retry, so a handshake costs a peer a round trip and a forged source address reaches nothing. At most 64 handshakes are in progress, at most 4 from one IPv4 address or one IPv6 /48; a handshake has 10 seconds. Before admission a connection has no stream and a 4 KiB window; streams and windows are granted per protocol after the gate has said yes.
+- **While a pairing offer is open**, a peer with any key gets one stream, one look-up of the secret, and, for a wrong secret, one write of the count. At most 4 pairings run at once, 1 per address or /48, 10 seconds each. Outside that time the sentence of the plan holds.
+- **The gate reads no file for a connection.** It answers from a snapshot of the registry in memory, read every 500 ms off the runtime. A snapshot older than 5 seconds admits nobody and says so as a fault of the server, not as a refusal. A device whose file can no longer be read is closed as a fault of the server too: a phone must never read "not paired" out of a broken disk.
+- **One connection per device.** A newer connection of a device closes its older one, which is told that it was replaced. At most 64 sync connections; one more is told the server is busy.
+- **The count of wrong secrets** belongs to the offers that are open together: it is 0 at the first offer, 0 again after a pairing or after the offers were voided, and it fails closed when it cannot be written.
+- **A pairing whose outcome the phone did not learn.** The phone writes a pending record before it sends its request. A pending record is settled before anything else, by one sync connection to the server it names. A key that went out in a request and was not confirmed is deleted with its pending record and never used for another pairing. `pair` returns `Paired::New` or `Paired::Earlier`; `forget` removes key and record. One lock file per device directory keeps `pair`, `connect_paired` and `forget` apart.
+- **Keys on the phone** are written by a hard link where the file system allows one and by a rename under a lock where it does not (Android forbids hard links for apps).
+- **The program.** Only `serve` makes an archive, and says so when it did; `enrol` needs an existing directory, `devices` and `revoke` an existing archive. A command run by another user than the archive's owner is refused with the owner named. `--address` refuses addresses no phone can reach. `enrol` waits one second before it shows the code, so that the running server has seen the offer. `devices` is tab-separated and writes nothing into the archive. A second stop signal ends the program at once; a stop takes at most 4.5 seconds. A fault of the program is said in two sentences and ends with status 101.
+- **Listening.** `[::]` is one socket set to take IPv4 too, with a fallback to IPv4 where the system has no IPv6.
+- **Crates.** Beyond the plan's list: tokio's `signal` feature (it brings `signal-hook-registry` and `errno`; catching a signal otherwise needs `unsafe`) and `socket2` as a direct dependency (already in the tree; std cannot set `IPV6_V6ONLY`). Both are in `docs/crates.md`.
+- **Tests.** Test hooks and the two test switches of the program are behind the cargo feature `test-hooks`, which a release build of the server package does not have. Unit tests make their directories beside the test binary, since `CARGO_TARGET_TMPDIR` is not set for them.
+- **Rust 1.101 is the least version**: `File::try_lock` exists for Android only in newer toolchains.
+
+### Accepted, and why
+
+- One more round trip per connection (the Retry).
+- 16 real IPv4 addresses, or 16 /48s, can hold the 64 handshake places, and 4 addresses the 4 pairing places while an offer is open. That costs availability for seconds and nothing else.
+- A phone that threw away a key the server had already taken leaves a device on the server that nobody can use; the operator revokes it and enrols the phone under a new name.
+- A pairing that was settled later has no names on the phone until the app asks the server again.
+- A connection costs the server about 37 MiB at most; 64 connections about 2.4 GiB.
+- Three fault paths have no test because nothing can bring them about without a hook: a thread that cannot be started, a session that cannot be made, a system without IPv6.
+- The guard against a second stream on a connection is not reached by any test: the transport grants no second stream.
+- Names are refused when they hold characters that hide or reorder text, as far as these can be listed without a Unicode table; this also refuses emoji joined by U+200D.
+
+### For later plans
+
+- **Client core:** back off after "busy" (1 second, doubling to 60, with jitter); one sync connection per device directory at a time; the ledger's store.
+- **Android:** key and record in the directory that is not backed up; "remove pairing" cancels a pairing in flight before it forgets; `File::try_lock` in the app's directory tried on a device; the QR form of the code.
+- **Server:** no command removes a device: a revoked name and key stay bound. The UDP receive buffer is the system's default; `socket2` is at hand to raise it.
+- **Reachability:** `enrol` needs `--address` until the server finds its own addresses.

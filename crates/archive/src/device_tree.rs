@@ -86,8 +86,23 @@ pub fn link_device_entry(
 }
 
 /// The error number of a symlink loop; `io::ErrorKind::FilesystemLoop` is not
-/// stable yet.
-const ELOOP: i32 = if cfg!(target_os = "linux") { 40 } else { 62 };
+/// stable yet. Linux has 40, but 90 on mips and 62 on sparc; macOS and the
+/// BSDs have 62. On a target where this number is wrong, a line that loops is
+/// reported as an error instead of being left out.
+const ELOOP: i32 = if !cfg!(target_os = "linux") {
+    62
+} else if cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "mips32r6",
+    target_arch = "mips64r6"
+)) {
+    90
+} else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+    62
+} else {
+    40
+};
 
 /// The places, relative to `devices/`, that the note of a content names and
 /// that hold this content now. The trees are the truth: a noted place that
@@ -141,7 +156,10 @@ struct DeviceNote {
 /// The note of device entries. No note is `None`; a note that cannot be read,
 /// or with a whole line that is not UTF-8, is an error that names it. A whole
 /// line that is UTF-8 up to a character cut short is the torn line of an
-/// earlier crash, which a later call ended: it is left out.
+/// earlier crash, which a later call ended: it is left out. An unended tail
+/// with a bad byte other than a cut-off last character can only come from
+/// damage from outside, and a later call that ends it leaves a whole line
+/// that stops every later call.
 fn read_device_note(note: &Path) -> io::Result<Option<DeviceNote>> {
     let bytes = match fs::read(note) {
         Ok(bytes) => bytes,

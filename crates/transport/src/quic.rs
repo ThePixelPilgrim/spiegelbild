@@ -64,7 +64,7 @@ const MOST_PER_PREFIX: usize = 4;
 const LEAST_DEADLINE: Duration = Duration::from_millis(200);
 
 /// The connection's receive window before admission and under pairing.
-const SMALL_WINDOW: u64 = 4 * 1024;
+pub const SMALL_WINDOW: u64 = 4 * 1024;
 
 /// The most connection attempts the server holds before `admit` takes
 /// them up, and the bytes it buffers for each.
@@ -237,14 +237,16 @@ struct InProgress {
 /// An IPv4 address, or the /48 an IPv6 address is in: what one peer can
 /// be taken to hold. Not the /64: a routed /48 is had for free and holds
 /// 65536 /64s, while a household's devices share one /56 or /48 anyway.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Prefix {
+/// An IPv4-mapped IPv6 address counts as its IPv4 address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Prefix {
     V4([u8; 4]),
     V6([u8; 6]),
 }
 
 impl Prefix {
-    fn of(ip: IpAddr) -> Prefix {
+    /// The prefix `ip` is counted under.
+    pub fn of(ip: IpAddr) -> Prefix {
         match ip {
             IpAddr::V4(v4) => Prefix::V4(v4.octets()),
             IpAddr::V6(v6) => match v6.to_ipv4_mapped() {

@@ -50,7 +50,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_server::{Note, ServeError, Server, Settings, Step};
-use spiegelbild_transport::{KeyPair, PublicKey, fill_random};
+use spiegelbild_transport::{KeyPair, fill_random};
 use spiegelbild_wire::{PairingCode, Secret};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
@@ -642,10 +642,11 @@ fn enrol(args: &[OsString]) -> Result<(), Exit> {
     // first: of two processes that make it at once, both end with the one
     // written first.
     let keys = KeyPair::load_or_make(layout.server_key()).map_err(failed)?;
-    let mut secret = [0u8; 16];
-    fill_random(&mut secret).map_err(failed)?;
-    let code = PairingCode::new(Secret::new(secret), *keys.public().as_bytes(), addresses)
-        .map_err(failed)?;
+    let mut bytes = [0u8; 16];
+    fill_random(&mut bytes).map_err(failed)?;
+    let secret = Secret::new(bytes);
+    let code =
+        PairingCode::new(secret.clone(), *keys.public().as_bytes(), addresses).map_err(failed)?;
     let ends = spiegelbild_server::enrol(&layout, &person, &device, &secret, SystemTime::now())
         .map_err(failed)?;
     std::thread::sleep(OFFER_SEEN_WITHIN);
@@ -676,7 +677,7 @@ fn devices(args: &[OsString]) -> Result<(), Exit> {
     }
     // Tab-separated: names may hold spaces.
     for device in &devices {
-        let key = PublicKey::from_bytes(device.key).to_string();
+        let key = device.key.to_string();
         let mut line = format!(
             "{}\t{}\t{}",
             device.id.person(),

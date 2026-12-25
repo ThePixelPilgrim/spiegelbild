@@ -36,7 +36,7 @@
 //! - **One connection per device** (rule `one_connection`): a new
 //!   connection of a device takes the older one's place, inside the gate's
 //!   lock, so that the takeover adds nothing to the count of places, and
-//!   closes it with [`close::DONE`] once it has that place. Only older
+//!   closes it with [`close::REPLACED`] once it has that place. Only older
 //!   connections are closed (taken in before it): of two admissions of one
 //!   device at once, the newest wins.
 //! - **The cap**: at most as many sync connections hold a place as the gate
@@ -97,7 +97,7 @@ impl Snapshot {
     fn of(devices: Vec<registry::Device>, pairing: bool, read_at: Instant) -> Snapshot {
         let mut known = BTreeMap::new();
         for device in devices {
-            let key = device.key;
+            let key = *device.key.as_bytes();
             // A key that is revoked under any name is refused under all.
             let this = if device.revoked {
                 Known::Revoked
@@ -465,7 +465,7 @@ impl Gate {
 
 impl Ticket {
     /// Closes the older open connections of this ticket's device, with
-    /// [`close::DONE`] (rule `one_connection`): those with a lower number
+    /// [`close::REPLACED`] (rule `one_connection`): those with a lower number
     /// only, so that two admissions of one device at once cannot close each
     /// other; the newest wins.
     pub(crate) fn close_older(&self) {
@@ -476,7 +476,7 @@ impl Ticket {
         for (number, open) in &state.open {
             if *number < self.number && open.device == this.device {
                 open.connection.close(
-                    quinn::VarInt::from_u32(close::DONE),
+                    quinn::VarInt::from_u32(close::REPLACED),
                     b"a newer connection of this device took its place",
                 );
             }
@@ -549,10 +549,10 @@ mod tests {
     }
 
     fn paired(layout: &Layout, person: &str, device: &str, key: [u8; 32]) {
-        let secret = [key[0]; 16];
+        let secret = spiegelbild_wire::Secret::new([key[0]; 16]);
         let now = SystemTime::now();
         registry::enrol(layout, person, device, &secret, now).unwrap();
-        registry::pair(layout, &secret, &key, now).unwrap();
+        registry::pair(layout, &secret, &PublicKey::from_bytes(key), now).unwrap();
     }
 
     const KEY: [u8; 32] = [7; 32];
@@ -857,7 +857,14 @@ mod tests {
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
         let now = SystemTime::now();
-        registry::enrol(&layout, "anna", "tablet", &[3; 16], now).unwrap();
+        registry::enrol(
+            &layout,
+            "anna",
+            "tablet",
+            &spiegelbild_wire::Secret::new([3; 16]),
+            now,
+        )
+        .unwrap();
         let gate = Gate::new(64);
         assert!(gate.refresh(&layout, now).is_empty());
         assert!(gate.pairing_open());
@@ -880,7 +887,14 @@ mod tests {
         let root = fresh_dir("gate-pairing-stale");
         let layout = Layout::open(&root).unwrap();
         let now = SystemTime::now();
-        registry::enrol(&layout, "anna", "tablet", &[3; 16], now).unwrap();
+        registry::enrol(
+            &layout,
+            "anna",
+            "tablet",
+            &spiegelbild_wire::Secret::new([3; 16]),
+            now,
+        )
+        .unwrap();
         let gate = Gate::new(64);
         assert!(gate.refresh(&layout, now).is_empty());
         age(&gate);
@@ -894,7 +908,14 @@ mod tests {
         let root = fresh_dir("gate-pairing-unreadable");
         let layout = Layout::open(&root).unwrap();
         let now = SystemTime::now();
-        registry::enrol(&layout, "anna", "tablet", &[3; 16], now).unwrap();
+        registry::enrol(
+            &layout,
+            "anna",
+            "tablet",
+            &spiegelbild_wire::Secret::new([3; 16]),
+            now,
+        )
+        .unwrap();
         let offers = layout.registry().join("offers");
         fs::write(offers.join("stray"), b"not an offer\n").unwrap();
         let gate = Gate::new(64);

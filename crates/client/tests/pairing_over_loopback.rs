@@ -103,8 +103,7 @@ fn hold_registry(test: &Test) -> File {
 async fn on_the_disk(test: &Test, key: &PublicKey) -> DeviceId {
     within("the device on the disk", async {
         loop {
-            if let Some(device) = spiegelbild_server::who_is(&test.layout, key.as_bytes()).unwrap()
-            {
+            if let Some(device) = spiegelbild_server::who_is(&test.layout, key).unwrap() {
                 return device.id;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -580,10 +579,10 @@ fn a_crash_between_paired_and_the_record_is_settled_the_same_way() {
         let dir = test.phone_dir("phone");
         // The server paired the key; the phone kept only its pending record.
         let key = Identity::load_or_make(&dir).unwrap().public();
-        let secret = [0x77; 16];
+        let secret = Secret::new([0x77; 16]);
         let now = std::time::SystemTime::now();
         spiegelbild_server::enrol(&test.layout, "anna", "phone", &secret, now).unwrap();
-        spiegelbild_server::pair(&test.layout, &secret, key.as_bytes(), now).unwrap();
+        spiegelbild_server::pair(&test.layout, &secret, &key, now).unwrap();
         test.serve();
         pending_by_hand(&dir, &test.server().key(), test.server().addr());
         let record = settles(&any_code(), &dir).await;
@@ -693,8 +692,8 @@ fn the_look_up_uses_the_servers_clock() {
         let now = std::time::SystemTime::now();
         // Two offers nine minutes apart: the first ends one minute after
         // the real now, the second is open for nine more.
-        let first = [0x31; 16];
-        let second = [0x32; 16];
+        let first = Secret::new([0x31; 16]);
+        let second = Secret::new([0x32; 16]);
         let nine = Duration::from_secs(9 * 60);
         spiegelbild_server::enrol(&test.layout, "anna", "phone", &first, now - nine).unwrap();
         spiegelbild_server::enrol(&test.layout, "anna", "tablet", &second, now).unwrap();
@@ -703,7 +702,7 @@ fn the_look_up_uses_the_servers_clock() {
         // pairing open, so the gate lets the device in.
         test.later_by(2 * 60);
         let handed = test.server().pairings();
-        let paired = pairs(&test.code(&Secret::new(first)), &test.phone_dir("phone")).await;
+        let paired = pairs(&test.code(&first), &test.phone_dir("phone")).await;
         assert_eq!(paired.err(), Some(PairingFailed::NoSuchOffer));
         assert_eq!(test.server().pairings(), handed + 1, "the look-up said so");
         assert!(spiegelbild_server::list(&test.layout).unwrap().is_empty());
@@ -733,6 +732,38 @@ fn one_pairing_place_per_address_by_default() {
         drop(lock);
         drop(held);
         test.stop().await;
+    });
+}
+
+#[test]
+fn a_server_that_stops_during_a_pairing_ends_it_with_its_reason_and_the_record_stays_pending() {
+    run(async {
+        let mut test = Test::new("pairing-server-stops");
+        let secret = test.offer("anna", "phone");
+        test.serve();
+        let lock = hold_registry(&test);
+        let code = test.code(&secret);
+        let dir = test.phone_dir("phone");
+        let pairing = {
+            let dir = dir.clone();
+            tokio::spawn(async move { pair(&code, &dir, Settings::default()).await })
+        };
+        within("the look-up", async {
+            while test.server().pairings() < 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let server = test.server.take().unwrap();
+        let stopping = tokio::spawn(server.stop());
+        let paired = within("the pairing's end", pairing).await.unwrap();
+        drop(lock);
+        within("the server to stop", stopping).await.unwrap();
+        assert_eq!(
+            paired.err(),
+            Some(PairingFailed::Ended("the server stops".into()))
+        );
+        assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
     });
 }
 
@@ -858,10 +889,10 @@ fn a_revoked_key_with_a_pending_record_pairs_anew_under_a_new_key() {
         let mut test = Test::new("pairing-revoked-pending");
         let dir = test.phone_dir("phone");
         let old = Identity::load_or_make(&dir).unwrap().public();
-        let secret = [0x78; 16];
+        let secret = Secret::new([0x78; 16]);
         let now = std::time::SystemTime::now();
         spiegelbild_server::enrol(&test.layout, "anna", "phone", &secret, now).unwrap();
-        spiegelbild_server::pair(&test.layout, &secret, old.as_bytes(), now).unwrap();
+        spiegelbild_server::pair(&test.layout, &secret, &old, now).unwrap();
         spiegelbild_server::revoke(&test.layout, "anna", "phone").unwrap();
         let tablet = test.offer("anna", "tablet");
         test.serve();
@@ -1003,10 +1034,10 @@ fn a_busy_settlement_keeps_the_pending_record() {
         let mut test = Test::new("pairing-settle-busy");
         let dir = test.phone_dir("phone");
         let key = Identity::load_or_make(&dir).unwrap().public();
-        let secret = [0x79; 16];
+        let secret = Secret::new([0x79; 16]);
         let now = std::time::SystemTime::now();
         spiegelbild_server::enrol(&test.layout, "anna", "phone", &secret, now).unwrap();
-        spiegelbild_server::pair(&test.layout, &secret, key.as_bytes(), now).unwrap();
+        spiegelbild_server::pair(&test.layout, &secret, &key, now).unwrap();
         let other = test.device("ben", "phone");
         test.serve_with(spiegelbild_server::Settings {
             most_connections: 1,
@@ -1034,10 +1065,10 @@ fn a_settlement_the_server_fails_keeps_the_pending_record() {
         let mut test = Test::new("pairing-settle-fault");
         let dir = test.phone_dir("phone");
         let key = Identity::load_or_make(&dir).unwrap().public();
-        let secret = [0x7A; 16];
+        let secret = Secret::new([0x7A; 16]);
         let now = std::time::SystemTime::now();
         spiegelbild_server::enrol(&test.layout, "anna", "phone", &secret, now).unwrap();
-        spiegelbild_server::pair(&test.layout, &secret, key.as_bytes(), now).unwrap();
+        spiegelbild_server::pair(&test.layout, &secret, &key, now).unwrap();
         // The registry is read at the start and then no more: the snapshot
         // goes stale, and a paired key is told of the server's fault.
         test.serve_with(spiegelbild_server::Settings {
@@ -1070,10 +1101,10 @@ fn a_settlement_against_a_device_file_the_server_cannot_read_keeps_the_key_and_t
         let mut test = Test::new("pairing-settle-unreadable");
         let dir = test.phone_dir("phone");
         let key = Identity::load_or_make(&dir).unwrap().public();
-        let secret = [0x7B; 16];
+        let secret = Secret::new([0x7B; 16]);
         let now = std::time::SystemTime::now();
         spiegelbild_server::enrol(&test.layout, "anna", "phone", &secret, now).unwrap();
-        spiegelbild_server::pair(&test.layout, &secret, key.as_bytes(), now).unwrap();
+        spiegelbild_server::pair(&test.layout, &secret, &key, now).unwrap();
         // The server knows the device, and then cannot read its file.
         test.serve();
         let file = test
@@ -1376,10 +1407,10 @@ fn a_pairing_waits_behind_a_settlement_in_flight_and_finds_it_settled() {
         // spends `connect_within` there before it reaches the server (a
         // server slow to admit, made of a silent address).
         let key = Identity::load_or_make(&dir).unwrap().public();
-        let secret = [0x7B; 16];
+        let secret = Secret::new([0x7B; 16]);
         let now = std::time::SystemTime::now();
         spiegelbild_server::enrol(&test.layout, "anna", "phone", &secret, now).unwrap();
-        spiegelbild_server::pair(&test.layout, &secret, key.as_bytes(), now).unwrap();
+        spiegelbild_server::pair(&test.layout, &secret, &key, now).unwrap();
         test.serve();
         fs::write(
             dir.join("pairing"),

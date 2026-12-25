@@ -127,6 +127,13 @@ pub enum Closed {
     Unreachable(String),
     /// The connection was lost.
     Lost(String),
+    /// The server ended the connection, with nothing wrong (it stops, say);
+    /// its reason.
+    Ended(String),
+    /// Another connection of this device took this one's place: the server
+    /// keeps one connection per device. Two workers of one phone that see
+    /// this are replacing each other.
+    Replaced,
     /// The server failed: it could not go on with this connection, or not
     /// now (it cannot read its registry, say). Nothing says this device is
     /// not paired; try again later.
@@ -162,6 +169,8 @@ impl fmt::Display for Closed {
             Closed::Busy => write!(f, "the server is busy; try again shortly"),
             Closed::Unreachable(why) => write!(f, "the server cannot be reached: {why}"),
             Closed::Lost(why) => write!(f, "the connection was lost: {why}"),
+            Closed::Ended(why) => write!(f, "the server ended the connection: {why}"),
+            Closed::Replaced => write!(f, "another connection of this phone took its place"),
             Closed::ServerFault(why) => {
                 write!(f, "the server failed; try again later: {why}")
             }
@@ -414,6 +423,8 @@ fn closed_by(error: ConnectionError) -> Closed {
                 Ok(close::BUSY) => Closed::Busy,
                 Ok(close::PROTOCOL) => Closed::DeviceError(reason),
                 Ok(close::SERVER_FAULT) => Closed::ServerFault(reason),
+                Ok(close::DONE) => Closed::Ended(reason),
+                Ok(close::REPLACED) => Closed::Replaced,
                 _ => Closed::Lost(error.to_string()),
             }
         }

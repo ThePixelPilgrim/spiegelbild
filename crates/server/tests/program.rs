@@ -1058,11 +1058,17 @@ fn revoking_a_device_already_revoked_says_so_and_succeeds() {
         &layout,
         "anna",
         "phone",
-        &[3; 16],
+        &spiegelbild_wire::Secret::new([3; 16]),
         std::time::SystemTime::now(),
     )
     .unwrap();
-    spiegelbild_server::pair(&layout, &[3; 16], &[9; 32], std::time::SystemTime::now()).unwrap();
+    spiegelbild_server::pair(
+        &layout,
+        &spiegelbild_wire::Secret::new([3; 16]),
+        &spiegelbild_transport::PublicKey::from_bytes([9; 32]),
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
     let first = run(&["revoke", path(&root), "anna", "phone"]);
     assert!(first.status.success(), "{:?}", first.err);
     assert!(

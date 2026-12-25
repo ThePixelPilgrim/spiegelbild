@@ -331,7 +331,7 @@ fn a_picture_whose_source_fails_is_offered_again_later_and_the_connection_goes_o
 }
 
 #[test]
-fn a_server_stopped_while_a_device_is_connected_ends_its_connection_as_lost() {
+fn a_server_stopped_while_a_device_is_connected_ends_its_connection_with_its_reason() {
     run(async {
         let mut test = Test::new("stopped");
         let phone = test.device("anna", "phone");
@@ -352,7 +352,8 @@ fn a_server_stopped_while_a_device_is_connected_ends_its_connection_as_lost() {
         let server = test.server.take().unwrap();
         let stopping = tokio::spawn(server.stop());
         let (why, ended) = closed(&mut connection).await;
-        assert!(matches!(why, Closed::Lost(_)), "{why:?}");
+        // Told apart from a connection lost: the server's own reason.
+        assert_eq!(why, Closed::Ended("the server stops".into()));
         assert_eq!(ended, [(Handle(3), Ending::NotEnded)]);
         within("the server to stop", stopping).await.unwrap();
         // `stop` joined the session's thread: its last note is in.
@@ -725,7 +726,11 @@ fn a_new_connection_of_a_device_closes_its_older_one() {
         let mut older = test.connect(&phone, Files::new(&photos)).await;
         let mut newer = test.connect(&phone, Files::new(&photos)).await;
         let (why, _) = closed(&mut older).await;
-        assert!(matches!(why, Closed::Lost(_)), "{why:?}");
+        assert_eq!(why, Closed::Replaced);
+        assert_eq!(
+            why.to_string(),
+            "another connection of this phone took its place"
+        );
         offer(&newer, &photos).await;
         all_archived(&endings(&mut newer, 1).await);
         close(newer).await;
@@ -861,7 +866,8 @@ fn stop_waits_for_the_sessions_until_its_deadline_and_reports_the_ones_left() {
         let took = started.elapsed();
         assert!(took < Duration::from_secs(3), "took {took:?}");
         let (why, _) = closed(&mut connection).await;
-        assert!(matches!(why, Closed::Lost(_)), "{why:?}");
+        // The server's stop, told apart from a connection lost.
+        assert_eq!(why, Closed::Ended("the server stops".into()));
         let mut still = None;
         while let Ok(note) = test.notes.try_recv() {
             if let Note::StillRunning { sessions } = note {
@@ -1238,7 +1244,7 @@ fn a_device_that_reconnects_at_the_cap_takes_its_own_place_over() {
         let photos = test.photos(&[(1, "a.jpg", bytes(1500, 5_000))]);
         let mut second = test.connect(&phone, Files::new(&photos)).await;
         let saw = within("the first's close", first.connection.closed()).await;
-        assert_eq!(app_code(&saw), Some(close::DONE), "{saw:?}");
+        assert_eq!(app_code(&saw), Some(close::REPLACED), "{saw:?}");
         offer(&second, &photos).await;
         all_archived(&endings(&mut second, 1).await);
         test.session_ended().await;

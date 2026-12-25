@@ -128,7 +128,7 @@ static PART_NUMBER: AtomicU64 = AtomicU64::new(0);
 pub struct PublicKey([u8; 32]);
 
 impl PublicKey {
-    pub fn from_bytes(bytes: [u8; 32]) -> PublicKey {
+    pub const fn from_bytes(bytes: [u8; 32]) -> PublicKey {
         PublicKey(bytes)
     }
 

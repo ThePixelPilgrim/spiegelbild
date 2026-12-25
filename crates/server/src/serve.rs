@@ -399,8 +399,11 @@ impl Drop for Server {
 /// The socket to listen on at `at`, and whether it takes IPv4. On every
 /// IPv6 address (`[::]`) the one socket is set to take IPv4 too, whatever
 /// the system's default (std cannot set `IPV6_V6ONLY`, hence `socket2`);
-/// where the system has no IPv6, it is on every IPv4 address instead. A
-/// system that does not let it take IPv4 leaves it on IPv6 alone.
+/// where the system has no IPv6 (an IPv6 socket cannot be made, whatever
+/// the reason, or no IPv6 address is there to bind), it is on every IPv4
+/// address instead. Whether it takes IPv4 is what the socket says when
+/// asked after the setting (a system that does not let it take IPv4
+/// leaves it on IPv6 alone, or may have had it so already).
 fn listening_socket(at: SocketAddr) -> io::Result<(std::net::UdpSocket, bool)> {
     let IpAddr::V6(ip) = at.ip() else {
         return Ok((std::net::UdpSocket::bind(at)?, true));
@@ -408,28 +411,28 @@ fn listening_socket(at: SocketAddr) -> io::Result<(std::net::UdpSocket, bool)> {
     if !ip.is_unspecified() {
         return Ok((std::net::UdpSocket::bind(at)?, false));
     }
-    let no_ipv6 = |error: &io::Error| {
-        // EAFNOSUPPORT: the system has no IPv6.
-        error.raw_os_error() == Some(97) || error.kind() == io::ErrorKind::AddrNotAvailable
+    let on_ipv4 = || {
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), at.port());
+        Ok((std::net::UdpSocket::bind(v4)?, true))
     };
-    let socket = match Socket::new(Domain::IPV6, Type::DGRAM, Some(SocketProtocol::UDP)) {
-        Ok(socket) => socket,
-        Err(error) if no_ipv6(&error) => {
-            let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), at.port());
-            return Ok((std::net::UdpSocket::bind(v4)?, true));
-        }
-        Err(error) => return Err(error),
+    let Ok(socket) = Socket::new(Domain::IPV6, Type::DGRAM, Some(SocketProtocol::UDP)) else {
+        return on_ipv4();
     };
-    let takes_ipv4 = socket.set_only_v6(false).is_ok();
+    let set = socket.set_only_v6(false);
+    let takes_ipv4 = takes_ipv4_too(set, socket.only_v6());
     match socket.bind(&at.into()) {
         Ok(()) => {}
-        Err(error) if no_ipv6(&error) => {
-            let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), at.port());
-            return Ok((std::net::UdpSocket::bind(v4)?, true));
-        }
+        Err(error) if error.kind() == io::ErrorKind::AddrNotAvailable => return on_ipv4(),
         Err(error) => return Err(error),
     }
     Ok((socket.into(), takes_ipv4))
+}
+
+/// Whether an IPv6 socket takes IPv4 too, after `set` tried to let it:
+/// what the setting reads back where it can be read, `set`'s word where it
+/// cannot.
+fn takes_ipv4_too(set: io::Result<()>, read_back: io::Result<bool>) -> bool {
+    read_back.map_or(set.is_ok(), |only_v6| !only_v6)
 }
 
 /// Gives `note` to the sink; a sink that panics loses it.
@@ -573,6 +576,21 @@ mod tests {
         let mut got = [0u8; 8];
         let (n, _) = socket.recv_from(&mut got).unwrap();
         assert_eq!(&got[..n], b"hello");
+    }
+
+    #[test]
+    fn whether_ipv4_is_taken_too_is_what_the_socket_reads_back() {
+        fn failed<T>() -> io::Result<T> {
+            Err(io::Error::other("refused"))
+        }
+        // Set, and read back as IPv6 only: it does not.
+        assert!(!takes_ipv4_too(Ok(()), Ok(true)));
+        // Not set, and read back as not IPv6 only (the system's default):
+        // it does.
+        assert!(takes_ipv4_too(failed(), Ok(false)));
+        // Not to be read back: as the setting went.
+        assert!(takes_ipv4_too(Ok(()), failed()));
+        assert!(!takes_ipv4_too(failed(), failed()));
     }
 
     #[test]

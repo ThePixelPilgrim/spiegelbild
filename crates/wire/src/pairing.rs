@@ -19,7 +19,7 @@ use crate::varint::{self, Reader};
 pub struct Secret([u8; 16]);
 
 impl Secret {
-    pub fn new(bytes: [u8; 16]) -> Self {
+    pub const fn new(bytes: [u8; 16]) -> Self {
         Secret(bytes)
     }
 

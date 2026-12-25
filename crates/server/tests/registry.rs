@@ -10,9 +10,11 @@ use spiegelbild_server::{
     Device, Pairing, RegistryError, enrol, is_pairing_open, list, list_readable, pair, revoke,
     who_is,
 };
+use spiegelbild_transport::PublicKey;
+use spiegelbild_wire::Secret;
 
-const SECRET: [u8; 16] = [7; 16];
-const OTHER_SECRET: [u8; 16] = [8; 16];
+const SECRET: Secret = Secret::new([7; 16]);
+const OTHER_SECRET: Secret = Secret::new([8; 16]);
 
 fn at(seconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(seconds)
@@ -66,7 +68,7 @@ fn an_offer_is_plain_text_that_holds_the_hash_of_its_secret_and_not_the_secret()
     let name = &files_in(&offers)[0];
     let text = fs::read_to_string(offers.join(name)).unwrap();
 
-    let hash = common::content_hash(&SECRET).to_hex();
+    let hash = common::content_hash(SECRET.expose()).to_hex();
     assert!(text.contains(&hash), "{text}");
     assert!(text.lines().any(|line| line == "person anna"), "{text}");
     assert!(text.lines().any(|line| line == "device Pixel 8"), "{text}");
@@ -74,7 +76,7 @@ fn an_offer_is_plain_text_that_holds_the_hash_of_its_secret_and_not_the_secret()
         text.lines().any(|line| line == format!("ends {}", T + 600)),
         "{text}"
     );
-    let raw: String = SECRET.iter().map(|b| format!("{b:02x}")).collect();
+    let raw: String = SECRET.expose().iter().map(|b| format!("{b:02x}")).collect();
     assert!(!text.contains(&raw), "the secret itself is on the disk");
 }
 
@@ -179,7 +181,7 @@ fn a_name_with_a_character_that_reorders_or_hides_text_is_refused_without_it() {
 fn no_sentence_of_the_registry_begins_with_a_name() {
     let (_root, layout) = archive("registry-sentences");
     enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
-    pair(&layout, &SECRET, &[1; 32], at(T)).unwrap();
+    pair(&layout, &SECRET, &PublicKey::from_bytes([1; 32]), at(T)).unwrap();
     let errors = [
         enrol(&layout, "anna", "Pixel", &OTHER_SECRET, at(T)).unwrap_err(),
         revoke(&layout, "anna", "ghost").unwrap_err(),
@@ -226,7 +228,7 @@ fn a_name_with_an_open_offer_is_refused() {
     }
     // Another name of the same person, or the same name of another person.
     enrol(&layout, "anna", "Tablet", &OTHER_SECRET, at(T + 1)).unwrap();
-    enrol(&layout, "bob", "Pixel", &[9; 16], at(T + 1)).unwrap();
+    enrol(&layout, "bob", "Pixel", &Secret::new([9; 16]), at(T + 1)).unwrap();
 }
 
 #[test]
@@ -246,8 +248,8 @@ fn an_expired_offer_is_cleared_away_by_the_next_enrolment() {
 
 // --- pair, who is, list --------------------------------------------------
 
-const KEY: [u8; 32] = [0xa1; 32];
-const OTHER_KEY: [u8; 32] = [0xb2; 32];
+const KEY: PublicKey = PublicKey::from_bytes([0xa1; 32]);
+const OTHER_KEY: PublicKey = PublicKey::from_bytes([0xb2; 32]);
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -269,7 +271,7 @@ fn the_right_secret_pairs_the_device_once_and_for_good() {
     let file = root.join(".spiegelbild/registry/devices/anna/Pixel 8");
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
-        format!("key {}\n", hex(&KEY))
+        format!("key {}\n", hex(KEY.as_bytes()))
     );
     assert!(files_in(&root.join(".spiegelbild/registry/offers")).is_empty());
     assert_eq!(read_count(&root), "0\n");
@@ -351,8 +353,9 @@ fn the_list_holds_every_device_by_person_and_name() {
         ("anna", "Pixel", [1; 16], [0x11; 32]),
     ];
     for (person, device, secret, key) in devices {
+        let secret = Secret::new(secret);
         enrol(&layout, person, device, &secret, at(T)).unwrap();
-        pair(&layout, &secret, &key, at(T + 1)).unwrap();
+        pair(&layout, &secret, &PublicKey::from_bytes(key), at(T + 1)).unwrap();
     }
 
     let listed: Vec<(String, String, [u8; 32], bool)> = list(&layout)
@@ -362,7 +365,7 @@ fn the_list_holds_every_device_by_person_and_name() {
             (
                 d.id.person().to_string(),
                 d.id.device().to_string(),
-                d.key,
+                *d.key.as_bytes(),
                 d.revoked,
             )
         })
@@ -405,17 +408,17 @@ fn a_wrong_secret_is_counted_and_leaves_the_offer_open() {
 fn the_fifth_wrong_secret_voids_every_offer() {
     let (root, layout) = archive("registry-wrong-five");
     enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
-    enrol(&layout, "bob", "Phone", &[9; 16], at(T)).unwrap();
+    enrol(&layout, "bob", "Phone", &Secret::new([9; 16]), at(T)).unwrap();
 
     for wrong in 1..=4u8 {
-        pair(&layout, &[wrong; 16], &OTHER_KEY, at(T + 1)).unwrap();
+        pair(&layout, &Secret::new([wrong; 16]), &OTHER_KEY, at(T + 1)).unwrap();
         assert!(
             is_pairing_open(&layout, at(T + 1)).unwrap(),
             "after {wrong}"
         );
     }
     assert_eq!(offers_of(&root).len(), 2);
-    pair(&layout, &[5; 16], &OTHER_KEY, at(T + 1)).unwrap();
+    pair(&layout, &Secret::new([5; 16]), &OTHER_KEY, at(T + 1)).unwrap();
 
     assert!(offers_of(&root).is_empty(), "{:?}", offers_of(&root));
     assert!(!is_pairing_open(&layout, at(T + 1)).unwrap());
@@ -431,7 +434,7 @@ fn a_pairing_sets_the_count_of_wrong_secrets_back_to_zero() {
     let (root, layout) = archive("registry-wrong-reset");
     enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
     for wrong in 1..=4u8 {
-        pair(&layout, &[wrong; 16], &OTHER_KEY, at(T + 1)).unwrap();
+        pair(&layout, &Secret::new([wrong; 16]), &OTHER_KEY, at(T + 1)).unwrap();
     }
     assert_eq!(read_count(&root), "4\n");
 
@@ -440,7 +443,7 @@ fn a_pairing_sets_the_count_of_wrong_secrets_back_to_zero() {
 
     enrol(&layout, "anna", "Tablet", &OTHER_SECRET, at(T + 3)).unwrap();
     for wrong in 1..=4u8 {
-        pair(&layout, &[wrong; 16], &OTHER_KEY, at(T + 4)).unwrap();
+        pair(&layout, &Secret::new([wrong; 16]), &OTHER_KEY, at(T + 4)).unwrap();
     }
     assert!(is_pairing_open(&layout, at(T + 4)).unwrap());
 }
@@ -476,7 +479,7 @@ fn no_such_offer_is_told_and_left_alike() {
         ("used", |layout| {
             enrol(layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
             pair(layout, &SECRET, &OTHER_KEY, at(T)).unwrap();
-            enrol(layout, "anna", "Tablet", &[9; 16], at(T)).unwrap();
+            enrol(layout, "anna", "Tablet", &Secret::new([9; 16]), at(T)).unwrap();
             assert_eq!(
                 pair(layout, &SECRET, &KEY, at(T + 1)).unwrap(),
                 Pairing::NoSuchOffer
@@ -484,15 +487,15 @@ fn no_such_offer_is_told_and_left_alike() {
         }),
         ("ended", |layout| {
             enrol(layout, "anna", "Pixel", &SECRET, at(T - 600)).unwrap();
-            enrol(layout, "anna", "Tablet", &[9; 16], at(T)).unwrap();
+            enrol(layout, "anna", "Tablet", &Secret::new([9; 16]), at(T)).unwrap();
             assert_eq!(
                 pair(layout, &SECRET, &KEY, at(T + 1)).unwrap(),
                 Pairing::NoSuchOffer
             );
         }),
         ("key taken", |layout| {
-            enrol(layout, "anna", "Pixel", &[9; 16], at(T)).unwrap();
-            pair(layout, &[9; 16], &KEY, at(T)).unwrap();
+            enrol(layout, "anna", "Pixel", &Secret::new([9; 16]), at(T)).unwrap();
+            pair(layout, &Secret::new([9; 16]), &KEY, at(T)).unwrap();
             enrol(layout, "anna", "Tablet", &SECRET, at(T)).unwrap();
             assert_eq!(
                 pair(layout, &SECRET, &KEY, at(T + 1)).unwrap(),
@@ -515,7 +518,11 @@ fn crashed_after_writing_the_device(name: &str) -> (std::path::PathBuf, Layout) 
     enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
     let person = root.join(".spiegelbild/registry/devices/anna");
     fs::create_dir_all(&person).unwrap();
-    fs::write(person.join("Pixel"), format!("key {}\n", hex(&KEY))).unwrap();
+    fs::write(
+        person.join("Pixel"),
+        format!("key {}\n", hex(KEY.as_bytes())),
+    )
+    .unwrap();
     (root, layout)
 }
 
@@ -625,7 +632,7 @@ fn a_read_beside_a_writer_sees_offers_that_go_away_as_gone_and_not_as_an_error()
             let mut key = [0u8; 32];
             key[..4].copy_from_slice(&round.to_be_bytes());
             enrol(layout, "anna", &device, &SECRET, at(T)).unwrap();
-            pair(layout, &SECRET, &key, at(T)).unwrap();
+            pair(layout, &SECRET, &PublicKey::from_bytes(key), at(T)).unwrap();
         }
         done.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(reader.join().unwrap() > 0);
@@ -653,7 +660,7 @@ fn a_revoked_device_stays_listed_and_its_file_says_revoked() {
     let file = root.join(".spiegelbild/registry/devices/anna/Pixel");
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
-        format!("key {}\nrevoked\n", hex(&KEY))
+        format!("key {}\nrevoked\n", hex(KEY.as_bytes()))
     );
     assert_eq!(mode(&file), 0o600);
     let revoked = Device {
@@ -771,7 +778,7 @@ fn a_registry_that_cannot_be_read_is_an_error_and_not_an_unknown_device() {
 fn wrong_tries(layout: &Layout, tries: u8, now: u64) {
     for wrong in 0..tries {
         assert_eq!(
-            pair(layout, &[100 + wrong; 16], &OTHER_KEY, at(now)).unwrap(),
+            pair(layout, &Secret::new([100 + wrong; 16]), &OTHER_KEY, at(now)).unwrap(),
             Pairing::NoSuchOffer
         );
     }
@@ -919,7 +926,7 @@ fn a_device_file_at_the_path_of_an_offer_is_never_written_over() {
     enrol(&layout, "mara", "Pixel", &SECRET, at(T)).unwrap();
     let person = root.join(".spiegelbild/registry/devices/mara");
     fs::create_dir_all(&person).unwrap();
-    let theirs = format!("key {}\n", hex(&OTHER_KEY));
+    let theirs = format!("key {}\n", hex(OTHER_KEY.as_bytes()));
     fs::write(person.join("Pixel"), &theirs).unwrap();
 
     assert_eq!(
@@ -939,7 +946,7 @@ fn a_device_file_with_a_line_typed_otherwise_is_an_error_naming_it() {
     ] {
         let (root, layout) = paired_anna(&format!("registry-hand-edited-{case}"));
         let file = root.join(".spiegelbild/registry/devices/anna/Pixel");
-        fs::write(&file, format!("key {}\n{line}\n", hex(&KEY))).unwrap();
+        fs::write(&file, format!("key {}\n{line}\n", hex(KEY.as_bytes()))).unwrap();
 
         for answer in [who_is(&layout, &KEY).map(|_| ()), list(&layout).map(|_| ())] {
             match answer {
@@ -1048,7 +1055,7 @@ fn offers_that_cannot_be_removed_at_the_limit_pair_nothing_afterwards() {
 fn a_count_that_cannot_be_set_back_after_a_pairing_still_answers_paired() {
     let (root, layout) = paired_anna("registry-reset-unwritable");
     enrol(&layout, "anna", "Tablet", &OTHER_SECRET, at(T + 2)).unwrap();
-    enrol(&layout, "bob", "Phone", &[9; 16], at(T + 2)).unwrap();
+    enrol(&layout, "bob", "Phone", &Secret::new([9; 16]), at(T + 2)).unwrap();
     let registry = root.join(".spiegelbild/registry");
 
     set_mode(&registry, 0o500);
@@ -1104,9 +1111,15 @@ fn a_count_deleted_while_an_offer_is_open_voids_it_at_the_next_wrong_try() {
 fn a_listing_of_the_readable_gives_the_good_devices_and_each_bad_file_apart() {
     let (root, layout) = archive("registry-list-readable");
     enrol(&layout, "anna", "phone", &SECRET, at(T)).unwrap();
-    pair(&layout, &SECRET, &[1; 32], at(T)).unwrap();
+    pair(&layout, &SECRET, &PublicKey::from_bytes([1; 32]), at(T)).unwrap();
     enrol(&layout, "ben", "phone", &OTHER_SECRET, at(T)).unwrap();
-    pair(&layout, &OTHER_SECRET, &[2; 32], at(T)).unwrap();
+    pair(
+        &layout,
+        &OTHER_SECRET,
+        &PublicKey::from_bytes([2; 32]),
+        at(T),
+    )
+    .unwrap();
     let stray = root.join(".spiegelbild/registry/devices/anna/stray");
     fs::write(&stray, "not a device\n").unwrap();
     assert!(list(&layout).is_err(), "the strict listing fails");

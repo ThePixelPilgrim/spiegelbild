@@ -435,6 +435,10 @@ pub enum PairingFailed {
     ServerError,
     /// The connection broke off during the pairing.
     Lost,
+    /// The server ended the connection during the pairing, with nothing
+    /// wrong (it stops, say); its reason. The server may have paired the
+    /// device: the record stays pending.
+    Ended(String),
     /// The device cannot keep its key or its record.
     Storage(String),
     /// The transport cannot be set up on this device.
@@ -492,6 +496,11 @@ impl fmt::Display for PairingFailed {
                 "The connection to the server broke off during the pairing. Try again: the \
                  app first finds out whether the pairing went through.",
             ),
+            PairingFailed::Ended(why) => write!(
+                f,
+                "The server ended the connection during the pairing: {why}. Try again: the \
+                 app first finds out whether the pairing went through."
+            ),
             PairingFailed::Storage(why) => write!(
                 f,
                 "This phone cannot keep its pairing: {why}. Free some space and try again."
@@ -508,6 +517,14 @@ impl fmt::Display for PairingFailed {
                 let cause = match why {
                     Closed::Busy => "the archive was busy",
                     Closed::ServerFault(_) => "the archive had a fault",
+                    Closed::ServerError(_) | Closed::DeviceError(_) => {
+                        "the archive and the app did not understand each other"
+                    }
+                    Closed::Lost(_) => "the connection to the archive broke off",
+                    Closed::Ended(_) => "the archive ended the connection",
+                    Closed::Replaced => "another connection of this phone took its place",
+                    Closed::BadRecord => "the pairing kept on this phone names no address",
+                    Closed::Unworkable(_) => "the app could not set up the connection",
                     _ => "the archive could not be reached",
                 };
                 write!(
@@ -596,9 +613,8 @@ pub(crate) async fn connect_to(
             other => return other,
         }
     }
-    Err(not_the_server
-        .or(unreachable)
-        .unwrap_or_else(|| Closed::Unworkable("the pairing record names no address".into())))
+    // A record that names no address is no pairing record.
+    Err(not_the_server.or(unreachable).unwrap_or(Closed::BadRecord))
 }
 
 /// A source with no pictures: a settling connection offers none.
@@ -881,6 +897,9 @@ fn lost(error: ConnectionError) -> PairingFailed {
         Ok(close::SERVER_FAULT) => PairingFailed::ServerFault,
         Ok(close::REFUSED) => PairingFailed::NoSuchOffer,
         Ok(close::PROTOCOL) => PairingFailed::ServerError,
+        Ok(close::DONE) => {
+            PairingFailed::Ended(String::from_utf8_lossy(&closed.reason).into_owned())
+        }
         _ => PairingFailed::Lost,
     }
 }
@@ -905,6 +924,49 @@ mod tests {
             names: Some(("anna".into(), "phone".into())),
             pending: false,
         }
+    }
+
+    #[test]
+    fn an_unsettled_pairing_names_its_cause_truly() {
+        let said = |why: Closed| PairingFailed::Unsettled(why).to_string();
+        for (why, cause) in [
+            (
+                Closed::ServerError(spiegelbild_wire::ProtocolError::Truncated),
+                "did not understand each other",
+            ),
+            (
+                Closed::DeviceError("a frame too large".into()),
+                "did not understand each other",
+            ),
+            (Closed::Lost("timed out".into()), "broke off"),
+        ] {
+            let sentence = said(why.clone());
+            assert!(sentence.contains(cause), "{why:?}: {sentence}");
+            assert!(!sentence.contains("could not be reached"), "{sentence}");
+        }
+    }
+
+    #[test]
+    fn a_record_that_names_no_address_is_told_so_when_it_is_settled() {
+        let no_address = Record {
+            addresses: Vec::new(),
+            ..record(3000)
+        };
+        let identity = Identity::load_or_make(&fresh_dir("pairing-no-address")).unwrap();
+        let why = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(connect_to(
+                &identity,
+                &no_address,
+                Arc::new(Nothing),
+                Settings::default(),
+            ))
+            .err()
+            .unwrap();
+        let sentence = PairingFailed::Unsettled(why).to_string();
+        assert!(sentence.contains("names no address"), "{sentence}");
     }
 
     #[test]

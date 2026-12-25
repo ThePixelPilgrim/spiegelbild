@@ -48,12 +48,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{ContentHash, DeviceId, Layout};
-
-/// A public key of a device: Ed25519, 32 bytes.
-pub type PublicKey = [u8; 32];
-
-/// The secret of a pairing offer.
-pub type Secret = [u8; 16];
+use spiegelbild_transport::PublicKey;
+use spiegelbild_wire::Secret;
 
 /// How long an offer is open.
 const OFFER_VALID: u64 = 10 * 60;
@@ -234,10 +230,7 @@ pub fn pair(
                 path.parent()
                     .expect("a device lies in its person's directory"),
             )?;
-            write_whole(
-                &path,
-                format!("key {}\n", ContentHash::from_bytes(*key).to_hex()).as_bytes(),
-            )?;
+            write_whole(&path, format!("key {key}\n").as_bytes())?;
         }
         Err(error) => return Err(error),
     }
@@ -280,17 +273,16 @@ pub fn revoke(layout: &Layout, person: &str, device: &str) -> Result<(), Registr
         Err(error) => return Err(error),
     };
     if !known.revoked {
-        let text = format!(
-            "key {}\nrevoked\n",
-            ContentHash::from_bytes(known.key).to_hex()
-        );
+        let text = format!("key {}\nrevoked\n", known.key);
         write_whole(&path, text.as_bytes())?;
     }
     Ok(())
 }
 
 /// The device whose key is `key`, revoked or not. Reads the file of every
-/// device and nothing else.
+/// device and nothing else. No code of the server asks it (the gate reads
+/// [`list_readable`] into its snapshot): it is for a tool or a test that
+/// looks one key up.
 pub fn who_is(layout: &Layout, key: &PublicKey) -> Result<Option<Device>, RegistryError> {
     Ok(Registry::new(layout)
         .devices()?
@@ -497,7 +489,7 @@ fn seconds(time: SystemTime) -> u64 {
 }
 
 fn hash_of(secret: &Secret) -> ContentHash {
-    ContentHash::of_reader(&secret[..])
+    ContentHash::of_reader(&secret.expose()[..])
         .expect("hashing bytes in memory cannot fail")
         .0
 }
@@ -567,7 +559,7 @@ fn read_device(path: &Path) -> Result<Device, RegistryError> {
         .next()
         .and_then(|line| line.strip_prefix("key "))
         .and_then(ContentHash::from_hex)
-        .map(|hash| *hash.as_bytes());
+        .map(|hash| PublicKey::from_bytes(*hash.as_bytes()));
     let revoked = match (lines.next(), lines.next()) {
         (None, _) => false,
         (Some("revoked"), None) => true,

@@ -25,3 +25,8 @@ pub const SERVER_FAULT: u32 = 4;
 /// has 10 seconds from its handshake. Nothing says whether the server
 /// carried out what it was asked.
 pub const TIMED_OUT: u32 = 5;
+
+/// A newer connection of the same device took this one's place (one
+/// connection per device): two workers of one phone that see this are
+/// replacing each other.
+pub const REPLACED: u32 = 6;

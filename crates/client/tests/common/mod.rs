@@ -138,10 +138,10 @@ impl Test {
     /// function as the operator's command makes it; its secret.
     pub fn offer(&mut self, person: &str, device: &str) -> Secret {
         self.secrets += 1;
-        let secret = [self.secrets; 16];
+        let secret = Secret::new([self.secrets; 16]);
         spiegelbild_server::enrol(&self.layout, person, device, &secret, SystemTime::now())
             .unwrap();
-        Secret::new(secret)
+        secret
     }
 
     /// The pairing code of `secret` for the running server, at its address.
@@ -180,12 +180,11 @@ impl Test {
     pub fn device(&mut self, person: &str, device: &str) -> Identity {
         let identity = self.unpaired(person, device);
         self.secrets += 1;
-        let secret = [self.secrets; 16];
+        let secret = Secret::new([self.secrets; 16]);
         let now = SystemTime::now();
         spiegelbild_server::enrol(&self.layout, person, device, &secret, now).unwrap();
         let paired =
-            spiegelbild_server::pair(&self.layout, &secret, identity.public().as_bytes(), now)
-                .unwrap();
+            spiegelbild_server::pair(&self.layout, &secret, &identity.public(), now).unwrap();
         assert_eq!(paired, Pairing::Paired(DeviceId::new(person, device)));
         identity
     }

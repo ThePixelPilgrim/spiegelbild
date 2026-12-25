@@ -45,7 +45,7 @@ use std::task::Poll;
 
 use spiegelbild_archive::Layout;
 use spiegelbild_transport::quinn::{self, ReadError, VarInt};
-use spiegelbild_transport::{Admitted, PublicKey};
+use spiegelbild_transport::{Admitted, Prefix, PublicKey, SMALL_WINDOW};
 use spiegelbild_wire::{LookedUp, PairingCommand, Secret, ServerPairing, close};
 
 use crate::gate::Gate;
@@ -56,8 +56,8 @@ use crate::serve::{Clock, Note, Settings, Sink};
 pub(crate) const MOST_PAIRINGS: usize = 4;
 
 /// The most bytes of the device's stream read at once: the connection's
-/// window.
-const CHUNK: usize = 4 * 1024;
+/// window under pairing.
+const CHUNK: usize = SMALL_WINDOW as usize;
 
 /// What a pairing needs of the server.
 pub(crate) struct Pairings {
@@ -77,30 +77,6 @@ pub(crate) struct Pairings {
 pub(crate) struct UnderWay {
     total: usize,
     per_prefix: HashMap<Prefix, usize>,
-}
-
-/// An IPv4 address, or the /48 an IPv6 address is in: what one peer can be
-/// taken to hold, as the transport counts its handshakes.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Prefix {
-    V4([u8; 4]),
-    V6([u8; 6]),
-}
-
-impl Prefix {
-    fn of(ip: IpAddr) -> Prefix {
-        match ip {
-            IpAddr::V4(v4) => Prefix::V4(v4.octets()),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => Prefix::V4(v4.octets()),
-                None => {
-                    let mut net = [0u8; 6];
-                    net.copy_from_slice(&v6.octets()[..6]);
-                    Prefix::V6(net)
-                }
-            },
-        }
-    }
 }
 
 /// One of the places for pairings under way, given back when the
@@ -323,12 +299,7 @@ async fn look_up(
 ) -> Result<LookedUp, Failed> {
     let joined = tokio::task::spawn_blocking(move || {
         let _place = place;
-        let paired = registry::pair(
-            &pairings.layout,
-            secret.expose(),
-            key.as_bytes(),
-            (pairings.clock)(),
-        );
+        let paired = registry::pair(&pairings.layout, &secret, &key, (pairings.clock)());
         if let Ok(Pairing::Paired(device)) = &paired
             && pairings.settings.tell_arrivals
         {

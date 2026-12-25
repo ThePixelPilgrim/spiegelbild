@@ -142,8 +142,8 @@ pub(crate) fn start(
         Ok(thread) => thread,
         Err(error) => {
             connection.close(
-                VarInt::from_u32(close::DONE),
-                b"the server cannot take it now",
+                VarInt::from_u32(close::SERVER_FAULT),
+                b"the server cannot start a thread for this connection now",
             );
             return Err(error);
         }
@@ -405,8 +405,8 @@ fn run(
     let Ok(session) = Session::new(limits, layout, device.clone()) else {
         // `serve` refuses unworkable limits before a connection comes.
         connection.close(
-            VarInt::from_u32(close::DONE),
-            b"the server cannot take it now",
+            VarInt::from_u32(close::SERVER_FAULT),
+            b"the server cannot take this connection now",
         );
         return;
     };

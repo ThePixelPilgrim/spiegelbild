@@ -87,5 +87,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "spiegelbild-server"
+version = "0.1.0"
+dependencies = [
+ "spiegelbild-archive",
+ "spiegelbild-wire",
+]
+
+[[package]]
 name = "spiegelbild-wire"
 version = "0.1.0"

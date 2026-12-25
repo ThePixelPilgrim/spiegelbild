@@ -175,5 +175,6 @@ component Confirmation
   promises "a receipt is given after the content is stored and the device's entry and the shared entry are on the disk for good, and not before"
     at "crates/wire/src/server.rs#ServerSession"
   promises "a picture whose content was already stored gets its receipt without a byte of it being sent"
+    at "crates/server/src/session.rs#Session"
   promises "a receipt that was lost on the way is given again when the picture is offered again, and changes nothing in the archive"
   unsaid   how receipts are batched, the wire encoding

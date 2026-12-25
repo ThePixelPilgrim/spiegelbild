@@ -1,0 +1,11 @@
+[package]
+name = "spiegelbild-server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The server of Spiegelbild: it carries out the server machine's commands on the archive"
+
+[dependencies]
+spiegelbild-archive = { path = "../archive" }
+spiegelbild-wire = { path = "../wire" }

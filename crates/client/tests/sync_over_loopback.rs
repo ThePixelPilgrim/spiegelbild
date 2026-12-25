@@ -1681,6 +1681,13 @@ fn dummy(handle: u64) -> Picture {
     }
 }
 
+// Its red cannot be shown: the interleaving it guards against (an offer
+// holds a slot of the queue and has not yet put its picture in when the
+// driver sees the connection close) needs the offer's task to be woken and
+// not yet polled at that moment. With the driver's `recv` turned back into
+// `try_recv`, it stayed green on this current-thread runtime, and on a
+// two-worker multi-thread runtime in 2 runs of 1000 rounds each. It stays
+// as a guard of the ending of every offer taken.
 #[test]
 fn every_offer_taken_ends_once_when_the_server_closes_while_offers_wait() {
     run(async {
@@ -1804,7 +1811,6 @@ fn a_stream_for_a_picture_already_received_is_stopped() {
             .close(quinn::VarInt::from_u32(close::DONE), b"");
         loop {
             let note = within("a note", test.notes.recv()).await;
-            eprintln!("note {note:?}");
             if matches!(note, Some(Note::Ended { .. })) {
                 break;
             }

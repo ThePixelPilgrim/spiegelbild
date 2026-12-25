@@ -208,7 +208,10 @@ fn close_done(connection: &quinn::Connection) {
 
 impl Offering {
     /// Hands in a picture to offer; waits while the session has no room.
-    /// Given back when the connection has ended.
+    /// Given back when the connection has ended. [`Event::Closed`] is
+    /// delivered only once every `offer` in progress has been polled to its
+    /// end or dropped: an offer that waits and is never polled again holds
+    /// it back.
     pub async fn offer(&self, picture: Picture) -> Result<(), Picture> {
         self.pictures.send(picture).await.map_err(|e| e.0)
     }
@@ -285,7 +288,10 @@ pub async fn connect(
 
 impl Connection {
     /// Hands in a picture to offer; waits while the session has no room.
-    /// Given back when the connection has ended.
+    /// Given back when the connection has ended. [`Event::Closed`] is
+    /// delivered only once every `offer` in progress has been polled to its
+    /// end or dropped: an offer that waits and is never polled again holds
+    /// it back.
     pub async fn offer(&self, picture: Picture) -> Result<(), Picture> {
         self.offering.offer(picture).await
     }

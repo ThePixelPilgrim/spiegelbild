@@ -28,8 +28,13 @@
 //!   connection whose key the new snapshot no longer accepts is closed with
 //!   [`close::REFUSED`] at once; nothing waits for it to end.
 //! - **One connection per device** (rule `one_connection`): a new
-//!   connection of a device takes the older one's place, and closes it with
-//!   [`close::DONE`] once it has that place.
+//!   connection of a device takes the older one's place, inside the gate's
+//!   lock, so that the takeover adds nothing to the count of places, and
+//!   closes it with [`close::DONE`] once it has that place. Only older
+//!   connections are closed (taken in before it): of two admissions of one
+//!   device at once, the newest wins.
+//! - **The cap**: at most as many sync connections hold a place as the gate
+//!   was made with; one more is [`Taken::Busy`].
 //! - **Pairing** is refused until the snapshot says an offer is open (it
 //!   never does yet: the pairing is not served).
 
@@ -126,15 +131,14 @@ enum Look<'a> {
 
 /// What the gate says to a sync connection after its handshake.
 pub(crate) enum Taken {
-    /// Taken in. `replaces`: the device has an older connection open, which
-    /// [`Ticket::close_older`] closes once this one has its place.
-    In {
-        device: DeviceId,
-        ticket: Ticket,
-        replaces: bool,
-    },
+    /// Taken in, with a place counted against the cap: a free one, or the
+    /// place of the device's older connection, which
+    /// [`Ticket::close_older`] then closes.
+    In { device: DeviceId, ticket: Ticket },
     /// Paired in a snapshot too old: a fault of the server, not a refusal.
     Stale,
+    /// The server has as many sync connections as it takes.
+    Busy,
     /// Not paired, or revoked.
     Refused,
 }
@@ -143,14 +147,21 @@ struct Open {
     key: PublicKey,
     device: DeviceId,
     connection: quinn::Connection,
+    /// Whether it holds one of the places counted against the cap; an
+    /// older connection whose place its device's newer one took holds none.
+    place: bool,
 }
 
 struct State {
     /// `None` until the registry was read once.
     snapshot: Option<Snapshot>,
-    /// The sync connections open, by a number of their own.
+    /// The sync connections open, by a number of their own: a later one
+    /// has a higher number.
     open: BTreeMap<u64, Open>,
     next: u64,
+    /// The places taken, and the most there are.
+    placed: usize,
+    most: usize,
     /// The bad files reported and still bad, and whether the directory of
     /// the devices could not be read the last time.
     reported: BTreeSet<PathBuf>,
@@ -172,7 +183,14 @@ pub(crate) struct Ticket {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        self.gate.lock().open.remove(&self.number);
+        let mut state = self.gate.lock();
+        if state
+            .open
+            .remove(&self.number)
+            .is_some_and(|open| open.place)
+        {
+            state.placed -= 1;
+        }
     }
 }
 
@@ -191,13 +209,16 @@ fn path_of(error: &RegistryError) -> Option<PathBuf> {
 }
 
 impl Gate {
-    /// A gate that has read nothing yet: it refuses every key.
-    pub(crate) fn new() -> Arc<Gate> {
+    /// A gate that has read nothing yet: it refuses every key. It takes at
+    /// most `most` sync connections.
+    pub(crate) fn new(most: usize) -> Arc<Gate> {
         Arc::new(Gate {
             state: Mutex::new(State {
                 snapshot: None,
                 open: BTreeMap::new(),
                 next: 0,
+                placed: 0,
+                most,
                 reported: BTreeSet::new(),
                 unreadable: false,
                 stale_told: false,
@@ -285,7 +306,18 @@ impl Gate {
             Some(Look::Stale) => return Taken::Stale,
             Some(Look::No) | None => return Taken::Refused,
         };
-        let replaces = state.open.values().any(|open| open.device == device);
+        // A device that reconnects (a phone that changed networks) takes
+        // the place of its older connection; any other takes a free one.
+        let state = &mut *state;
+        let older = state
+            .open
+            .values_mut()
+            .find(|open| open.device == device && open.place);
+        match older {
+            Some(older) => older.place = false,
+            None if state.placed < state.most => state.placed += 1,
+            None => return Taken::Busy,
+        }
         let number = state.next;
         state.next += 1;
         state.open.insert(
@@ -294,6 +326,7 @@ impl Gate {
                 key: *key,
                 device: device.clone(),
                 connection: connection.clone(),
+                place: true,
             },
         );
         Taken::In {
@@ -302,21 +335,22 @@ impl Gate {
                 gate: self.clone(),
                 number,
             },
-            replaces,
         }
     }
 }
 
 impl Ticket {
-    /// Closes the other open connections of this ticket's device, with
-    /// [`close::DONE`] (rule `one_connection`).
+    /// Closes the older open connections of this ticket's device, with
+    /// [`close::DONE`] (rule `one_connection`): those with a lower number
+    /// only, so that two admissions of one device at once cannot close each
+    /// other; the newest wins.
     pub(crate) fn close_older(&self) {
         let state = self.gate.lock();
         let Some(this) = state.open.get(&self.number) else {
             return;
         };
         for (number, open) in &state.open {
-            if *number != self.number && open.device == this.device {
+            if *number < self.number && open.device == this.device {
                 open.connection.close(
                     quinn::VarInt::from_u32(close::DONE),
                     b"a newer connection of this device took its place",
@@ -398,7 +432,7 @@ mod tests {
 
     #[test]
     fn a_gate_that_never_read_the_registry_refuses_every_key() {
-        let gate = Gate::new();
+        let gate = Gate::new(64);
         let verdicts = gate.judge(&PublicKey::from_bytes(KEY));
         assert_eq!(verdicts.sync, Verdict::Refuse);
         assert_eq!(verdicts.pairing, Verdict::Refuse);
@@ -409,7 +443,7 @@ mod tests {
         let root = fresh_dir("gate-paired");
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
-        let gate = Gate::new();
+        let gate = Gate::new(64);
         assert!(gate.refresh(&layout).is_empty());
         let verdicts = gate.judge(&PublicKey::from_bytes(KEY));
         assert_eq!(verdicts.sync, Verdict::Accept);
@@ -424,7 +458,7 @@ mod tests {
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
         paired(&layout, "ben", "phone", OTHER);
-        let gate = Gate::new();
+        let gate = Gate::new(64);
         assert!(gate.refresh(&layout).is_empty());
         let stray = layout.registry().join("devices").join("anna").join("stray");
         fs::write(&stray, b"not a device\n").unwrap();
@@ -454,7 +488,7 @@ mod tests {
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
         paired(&layout, "ben", "phone", OTHER);
-        let gate = Gate::new();
+        let gate = Gate::new(64);
         assert!(gate.refresh(&layout).is_empty());
         let file = layout.registry().join("devices").join("anna").join("phone");
         let text = fs::read_to_string(&file).unwrap();
@@ -482,7 +516,7 @@ mod tests {
         let root = fresh_dir("gate-stale");
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
-        let gate = Gate::new();
+        let gate = Gate::new(64);
         assert!(gate.refresh(&layout).is_empty());
         age(&gate);
         // Through the handshake, so that it is not told "refused".
@@ -501,7 +535,7 @@ mod tests {
     fn a_snapshot_going_stale_is_told_once_until_it_is_read_again() {
         let root = fresh_dir("gate-stale-told");
         let layout = Layout::open(&root).unwrap();
-        let gate = Gate::new();
+        let gate = Gate::new(64);
         assert!(
             !gate.sweep_stale(),
             "never read: told as unreadable instead"
@@ -522,7 +556,7 @@ mod tests {
         let root = fresh_dir("gate-report-panics");
         let layout = Arc::new(Layout::open(&root).unwrap());
         paired(&layout, "anna", "phone", KEY);
-        let gate = Gate::new();
+        let gate = Gate::new(64);
         let (reported, reports) = mpsc::channel();
         let (stop, stopped) = mpsc::channel::<()>();
         let report = move |error: RegistryError| {
@@ -543,12 +577,145 @@ mod tests {
         thread.join().unwrap();
     }
 
+    /// A judge that takes every key under sync.
+    struct AnyKey;
+
+    impl Judge for AnyKey {
+        fn judge(&self, _: &PublicKey) -> Verdicts {
+            Verdicts {
+                sync: Verdict::Accept,
+                pairing: Verdict::Refuse,
+            }
+        }
+    }
+
+    /// Real connections over the loopback, seen from the server, for the
+    /// gate to hold; what they need is kept alive with them.
+    struct Connections {
+        server_side: Vec<quinn::Connection>,
+        _kept: (
+            quinn::Endpoint,
+            quinn::Endpoint,
+            Vec<spiegelbild_transport::Connected>,
+        ),
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    fn connections(n: usize) -> Connections {
+        use spiegelbild_transport::{DeviceEnd, KeyPair, Protocol, ServerEnd};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (server_side, kept) = runtime.block_on(async {
+            let server = KeyPair::generate().unwrap();
+            let end = ServerEnd::new(
+                &server,
+                Arc::new(AnyKey),
+                &spiegelbild_wire::Limits::default(),
+            )
+            .unwrap();
+            let endpoint = end.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = endpoint.local_addr().unwrap();
+            let accepting = {
+                let endpoint = endpoint.clone();
+                tokio::spawn(async move {
+                    let mut got = Vec::new();
+                    while got.len() < n {
+                        let incoming = endpoint.accept().await.unwrap();
+                        // The first attempt is answered with a Retry.
+                        if let Ok(admitted) = end.admit(incoming).await {
+                            admitted.grant();
+                            got.push(admitted.connection);
+                        }
+                    }
+                    got
+                })
+            };
+            let device = KeyPair::generate().unwrap();
+            let device_end = DeviceEnd::new(&device, server.public(), Protocol::Sync).unwrap();
+            let client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut devices = Vec::new();
+            for _ in 0..n {
+                devices.push(device_end.connect(&client, addr).await.unwrap());
+            }
+            let got = tokio::time::timeout(Duration::from_secs(20), accepting)
+                .await
+                .expect("the connections within 20 seconds")
+                .unwrap();
+            (got, (endpoint, client, devices))
+        });
+        Connections {
+            server_side,
+            _kept: kept,
+            _runtime: runtime,
+        }
+    }
+
+    fn ticket(taken: Taken) -> Ticket {
+        match taken {
+            Taken::In { ticket, .. } => ticket,
+            Taken::Busy => panic!("busy"),
+            Taken::Stale => panic!("stale"),
+            Taken::Refused => panic!("refused"),
+        }
+    }
+
+    #[test]
+    fn of_two_admissions_of_one_device_at_once_the_newest_wins() {
+        let root = fresh_dir("gate-newest-wins");
+        let layout = Layout::open(&root).unwrap();
+        paired(&layout, "anna", "phone", KEY);
+        let gate = Gate::new(64);
+        assert!(gate.refresh(&layout).is_empty());
+        let connections = connections(2);
+        let [older, newer] = &connections.server_side[..] else {
+            unreachable!()
+        };
+        let key = PublicKey::from_bytes(KEY);
+        let older_ticket = ticket(gate.take(&key, older));
+        let newer_ticket = ticket(gate.take(&key, newer));
+        // The newer one is through first; the older comes after it.
+        newer_ticket.close_older();
+        older_ticket.close_older();
+        assert!(older.close_reason().is_some(), "the older is closed");
+        assert!(
+            newer.close_reason().is_none(),
+            "the newer stays open: {:?}",
+            newer.close_reason()
+        );
+    }
+
+    #[test]
+    fn a_device_that_takes_its_own_place_over_adds_nothing_to_the_count() {
+        let root = fresh_dir("gate-place-over");
+        let layout = Layout::open(&root).unwrap();
+        paired(&layout, "anna", "phone", KEY);
+        paired(&layout, "ben", "phone", OTHER);
+        let gate = Gate::new(1);
+        assert!(gate.refresh(&layout).is_empty());
+        let connections = connections(4);
+        let c = &connections.server_side;
+        let (anna, ben) = (PublicKey::from_bytes(KEY), PublicKey::from_bytes(OTHER));
+        let first = ticket(gate.take(&anna, &c[0]));
+        // Anna's phone reconnects at the cap: it takes its own place over.
+        let second = ticket(gate.take(&anna, &c[1]));
+        second.close_older();
+        // Before and after the older one is let go, there is no place for
+        // another device: the takeover added none.
+        assert!(matches!(gate.take(&ben, &c[2]), Taken::Busy));
+        drop(first);
+        assert!(matches!(gate.take(&ben, &c[2]), Taken::Busy));
+        drop(second);
+        let _ben = ticket(gate.take(&ben, &c[3]));
+    }
+
     #[test]
     fn a_revoked_key_is_refused_after_the_refresh() {
         let root = fresh_dir("gate-revoked");
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
-        let gate = Gate::new();
+        let gate = Gate::new(64);
         assert!(gate.refresh(&layout).is_empty());
         registry::revoke(&layout, "anna", "phone").unwrap();
         assert!(gate.refresh(&layout).is_empty());

@@ -24,9 +24,11 @@
 //! address). The admitted connections are bounded by
 //! [`Settings::most_connections`]: one more is closed with [`close::BUSY`]
 //! before its grant. One device has one connection: its newer one takes
-//! the older one's place (the count may be one over the cap for a moment,
-//! at most once per device) and then closes the older. The server besides has one thread that reads the registry
-//! and a timer that looks at the snapshot's age.
+//! the older one's place inside the gate's lock, so that the count of
+//! places never goes over the cap, and then closes the older (which ends
+//! at once, though its session's thread may take a moment to let go). The
+//! server besides has one thread that reads the registry and a timer that
+//! looks at the snapshot's age.
 
 use std::fmt;
 use std::io;
@@ -172,7 +174,7 @@ pub fn serve(
 ) -> Result<Server, ServeError> {
     let layout = Arc::new(Layout::open(root).map_err(ServeError::Archive)?);
     let keys = KeyPair::load_or_make(layout.server_key()).map_err(ServeError::Key)?;
-    let gate = Gate::new();
+    let gate = Gate::new(settings.most_connections);
     for error in gate.refresh(&layout) {
         tell(&sink, Note::RegistryUnreadable(error));
     }
@@ -224,7 +226,6 @@ pub fn serve(
         layout,
         settings,
         sink,
-        open: Arc::new(AtomicUsize::new(0)),
         threads: threads.clone(),
     }));
     Ok(Server {
@@ -318,7 +319,6 @@ struct Accepting {
     layout: Arc<Layout>,
     settings: Settings,
     sink: Sink,
-    open: Arc<AtomicUsize>,
     running: Arc<AtomicUsize>,
     threads: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 }
@@ -334,34 +334,6 @@ impl Running {
 }
 
 impl Drop for Running {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// One of the places for connections open, given back when the
-/// connection's session ends.
-struct Place(Arc<AtomicUsize>);
-
-impl Place {
-    /// The place of a device's older connection, taken over by its newer
-    /// one without the cap: for a moment, until the older ends, the count
-    /// may be one over it, at most once per device.
-    fn over(open: &Arc<AtomicUsize>) -> Place {
-        open.fetch_add(1, Ordering::AcqRel);
-        Place(open.clone())
-    }
-
-    fn take(open: &Arc<AtomicUsize>, most: usize) -> Option<Place> {
-        open.try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
-            (taken < most).then_some(taken + 1)
-        })
-        .ok()
-        .map(|_| Place(open.clone()))
-    }
-}
-
-impl Drop for Place {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -391,14 +363,19 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
         // The pairing is not served yet; the gate refuses it before this.
         return refuse(b"no pairing is open");
     }
-    let (device, ticket, replaces) = match accepting.gate.take(&admitted.key, &connection) {
-        Taken::In {
-            device,
-            ticket,
-            replaces,
-        } => (device, ticket, replaces),
+    let (device, ticket) = match accepting.gate.take(&admitted.key, &connection) {
+        Taken::In { device, ticket } => (device, ticket),
         Taken::Refused => {
             return refuse(b"this device is not paired with the server, or was revoked");
+        }
+        Taken::Busy => {
+            // Closed before its grant: it never had a stream or the wide
+            // window.
+            connection.close(
+                quinn::VarInt::from_u32(close::BUSY),
+                b"the server has as many connections as it takes",
+            );
+            return;
         }
         Taken::Stale => {
             // Closed before its grant, as a fault: the device is paired as
@@ -410,25 +387,8 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
             return;
         }
     };
-    // A device that reconnects (a phone that changed networks) takes its
-    // older connection's place; the older is closed only once the newer
-    // has it.
-    let place = if replaces {
-        Place::over(&accepting.open)
-    } else {
-        match Place::take(&accepting.open, accepting.settings.most_connections) {
-            Some(place) => place,
-            None => {
-                // Closed before its grant: it never had a stream or the
-                // wide window.
-                connection.close(
-                    quinn::VarInt::from_u32(close::BUSY),
-                    b"the server has as many connections as it takes",
-                );
-                return;
-            }
-        }
-    };
+    // A device that reconnects took its older connection's place in the
+    // gate; the older is closed only now that the newer has it.
     ticket.close_older();
     // Taken: only now may the device open its streams.
     admitted.grant();
@@ -438,7 +398,7 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
         accepting.layout.clone(),
         accepting.settings,
         accepting.sink.clone(),
-        (ticket, place),
+        ticket,
         Running::start(&accepting.running),
     );
     if let Ok(thread) = started {

@@ -172,7 +172,7 @@ impl fmt::Display for Closed {
             Closed::Unworkable(why) => write!(f, "the connection cannot work: {why}"),
             Closed::PairingUnderWay => write!(
                 f,
-                "a pairing of this device is under way; nothing was sent: try again later"
+                "the pairing of this device is being changed or checked; nothing was sent: try again shortly"
             ),
             Closed::BadRecord => write!(
                 f,
@@ -327,7 +327,10 @@ pub async fn connect(
 /// The record is read before the key: no record is [`Closed::NotPaired`],
 /// and no key is made then; a record whose key is gone (a crash inside
 /// [`forget`](crate::forget)) is removed, and is [`Closed::NotPaired`]
-/// too; a file that is no record is [`Closed::BadRecord`].
+/// too; a file that is no record is [`Closed::BadRecord`]. A key that
+/// cannot be read or used ends it as [`Closed::Unworkable`]; it is
+/// [`pair`](crate::pair) that tells the person to remove the pairing
+/// ([`PairingFailed::BadKey`](crate::PairingFailed::BadKey)).
 ///
 /// It holds the device's directory while it reads the record and settles
 /// a pending one (not for the life of the connection it then gives), so

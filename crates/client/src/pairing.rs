@@ -322,6 +322,12 @@ const LOOK_AGAIN: Duration = Duration::from_millis(50);
 /// holder that dies lets go with its process. It is never waited for on a
 /// thread: a call that finds it held looks again every [`LOOK_AGAIN`],
 /// awaiting between, so that a holder on the same runtime goes on.
+///
+/// `File::try_lock` reaches Android only in newer toolchains: the std of
+/// 1.92 leaves Android out and gives "unsupported" at run time, and the
+/// std of 1.101, which builds this workspace, lists it. No installed
+/// source shows an earlier stable that does, so the crate's
+/// `rust-version` is 1.101.
 pub(crate) struct Held {
     _file: File,
 }
@@ -654,7 +660,11 @@ fn identity_of(dir: &Path) -> Result<Identity, PairingFailed> {
         KeyError::OthersCanRead { .. } | KeyError::NotAKey { .. } => {
             PairingFailed::BadKey(error.to_string())
         }
-        KeyError::Io { ref error, .. } if error.kind() == io::ErrorKind::PermissionDenied => {
+        // A key file the app may not read; a directory it may not write
+        // is storage.
+        KeyError::Io { ref error, .. }
+            if error.kind() == io::ErrorKind::PermissionDenied && has_key(dir).unwrap_or(false) =>
+        {
             PairingFailed::BadKey(error.to_string())
         }
         other => PairingFailed::Storage(other.to_string()),

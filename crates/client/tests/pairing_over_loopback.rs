@@ -1259,3 +1259,149 @@ fn a_full_record_without_its_key_is_removed_too() {
         test.stop().await;
     });
 }
+
+// ---- after the fourth review ---------------------------------------------
+
+/// Whether another holds the device directory's lock now.
+fn directory_held(dir: &Path) -> bool {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("pairing.lock"))
+        .unwrap();
+    match file.try_lock() {
+        Ok(()) => false,
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(error)) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn forget_waits_behind_a_pairing_in_flight_and_then_removes_what_it_made() {
+    run(async {
+        let mut test = Test::new("pairing-forget-behind-pair");
+        let secret = test.offer("anna", "phone");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        let lock = hold_registry(&test);
+        let pairing = tokio::spawn({
+            let (code, dir) = (test.code(&secret), dir.clone());
+            async move { pair(&code, &dir, Settings::default()).await }
+        });
+        within("the pairing connection", async {
+            while test.server().pairings() < 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let forgetting = tokio::spawn({
+            let dir = dir.clone();
+            async move { forget(&dir).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!forgetting.is_finished(), "forget waits for the pairing");
+        assert!(key_in(&dir).is_some(), "the key stays meanwhile");
+        assert!(Record::load(&dir).unwrap().unwrap().is_pending());
+        drop(lock);
+        let paired = within("the pairing", pairing).await.unwrap();
+        assert!(matches!(paired, Ok(Paired::New(_))), "{paired:?}");
+        within("the forget", forgetting).await.unwrap().unwrap();
+        assert_eq!(key_in(&dir), None);
+        assert!(Record::load(&dir).unwrap().is_none());
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_pairing_waits_behind_a_settlement_in_flight_and_finds_it_settled() {
+    run(async {
+        let mut test = Test::new("pairing-behind-settlement");
+        let dir = test.phone_dir("phone");
+        // The server paired the key; the phone kept only its pending
+        // record, whose first address no longer answers: the settlement
+        // spends `connect_within` there before it reaches the server (a
+        // server slow to admit, made of a silent address).
+        let key = Identity::load_or_make(&dir).unwrap().public();
+        let secret = [0x7B; 16];
+        let now = std::time::SystemTime::now();
+        spiegelbild_server::enrol(&test.layout, "anna", "phone", &secret, now).unwrap();
+        spiegelbild_server::pair(&test.layout, &secret, key.as_bytes(), now).unwrap();
+        test.serve();
+        fs::write(
+            dir.join("pairing"),
+            format!(
+                "pending\nserver {}\naddress {}\naddress {}\n",
+                test.server().key(),
+                silent_address(),
+                test.server().addr()
+            ),
+        )
+        .unwrap();
+        let settings = Settings {
+            connect_within: Duration::from_secs(6),
+            ..Settings::default()
+        };
+        let settling = tokio::spawn({
+            let dir = dir.clone();
+            async move { connect_paired(&dir, Files::new(&[]), settings).await }
+        });
+        // The settlement holds the directory from its start to its end, and
+        // spends 6 s at the silent address. Waiting for that is waiting on
+        // the lock itself; a code that let go before settling is seen by
+        // the outcome, so the wait gives up after 2 s and goes on.
+        let started = std::time::Instant::now();
+        while !directory_held(&dir) && started.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let paired = within("the pairing", pair(&any_code(), &dir, settings)).await;
+        // It waited, and found the record the settlement wrote.
+        assert_eq!(paired, Err(PairingFailed::AlreadyPaired));
+        let connection = within("the settlement", settling).await.unwrap();
+        close(connection.expect("settled and connected")).await;
+        assert!(!Record::load(&dir).unwrap().unwrap().is_pending());
+        assert_eq!(key_in(&dir), Some(key));
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_key_file_the_app_may_not_read_is_a_bad_key_and_a_directory_it_may_not_write_is_storage() {
+    use std::os::unix::fs::PermissionsExt as _;
+    run(async {
+        // A key file at mode 0000.
+        let locked = fresh_dir("pairing-key-0000");
+        Identity::load_or_make(&locked).unwrap();
+        let key = locked.join("device.key");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&key).is_ok() {
+            eprintln!("skipped: this user reads a file at mode 0000");
+            return;
+        }
+        let paired = pairs(&any_code(), &locked).await;
+        assert!(
+            matches!(paired, Err(PairingFailed::BadKey(_))),
+            "{paired:?}"
+        );
+        // A directory, its lock file there, that the app may not write: no
+        // key can be made, which is no bad key.
+        let read_only = fresh_dir("pairing-dir-read-only");
+        fs::write(read_only.join("pairing.lock"), b"").unwrap();
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
+        let paired = pairs(&any_code(), &read_only).await;
+        fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            matches!(paired, Err(PairingFailed::Storage(_))),
+            "{paired:?}"
+        );
+    });
+}
+
+#[test]
+fn the_sentence_of_a_pairing_under_way_says_what_holds_it() {
+    let sentence = Closed::PairingUnderWay.to_string();
+    assert!(sentence.contains("being changed or checked"), "{sentence}");
+    assert!(sentence.contains("nothing was sent"), "{sentence}");
+}

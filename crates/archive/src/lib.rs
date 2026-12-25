@@ -10,7 +10,7 @@ mod names;
 mod shared_tree;
 mod store;
 
-pub use archive::{Picture, Receipt, archive_picture};
+pub use archive::{ArchiveError, Picture, Receipt, archive_picture};
 pub use capture::{YearMonth, capture_month, name_capture_month, read_capture_month};
 pub use device_tree::{DeviceId, device_entries, link_device_entry};
 pub use hash::ContentHash;

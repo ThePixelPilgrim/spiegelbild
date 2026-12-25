@@ -420,6 +420,31 @@ fn eight_devices_linking_one_content_at_once_leave_eight_whole_lines() {
 }
 
 #[test]
+fn eight_calls_for_one_picture_of_one_device_at_once_leave_one_line() {
+    let root = common::fresh_dir("device-note-same-threads");
+    let layout = Layout::open(&root).unwrap();
+    let pixel = DeviceId::new("christoph", "pixel-9");
+
+    for round in 0..50u32 {
+        let hash = store(&layout, format!("picture {round}").as_bytes());
+        let name = format!("IMG_{round}.jpg");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    link_device_entry(&layout, &pixel, "Camera", &name, &hash).unwrap();
+                });
+            }
+        });
+
+        assert_eq!(
+            common::device_note_lines(&layout, &hash),
+            [format!("christoph/pixel-9/Camera/{name}")],
+            "round {round}"
+        );
+    }
+}
+
+#[test]
 fn a_line_a_crash_cut_short_does_not_swallow_the_next_line() {
     let root = common::fresh_dir("device-note-torn");
     let layout = Layout::open(&root).unwrap();

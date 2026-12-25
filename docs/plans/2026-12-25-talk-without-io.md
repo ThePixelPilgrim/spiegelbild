@@ -217,3 +217,18 @@ Its outputs:
 6. a Receipt was given only for pictures whose device entry and shared entry exist on the disk at the moment the Receipt bytes come out of the machine (check inside the link, at the moment of delivery).
 
 **Design:** add `crates/server/src/lib.rs` to the `source root` list if needed; an `at` line for the `Confirmation` promise "a picture whose content was already stored gets its receipt without a byte of it being sent" at this crate's test-proven path or the machine, whichever `sdlint` accepts as a place; run `sdlint progress design --source .` and put its first line into the report.
+
+## After the build: what the reviews changed and what they left for later
+
+Built on the branch `wire-sans-io` on 2026-12-25 and 26: five tasks, each reviewed, the machines twice, then a review of the whole branch and one of its fixes. The code and its tests are the truth where they differ from the task texts above; the wire format section was kept in step and is current.
+
+**Changed by the reviews:** the message GivenUp, so that both ends count the unsettled pictures by control messages alone; the server's limits in Welcome, and a device that reads frames as large as the agreed limits allow; the server's machine stops reading control bytes instead of growing (tombstones for pictures given up while a command is out); an Offer is made when the driver takes the bytes, and refilled by whole batches; one upload place for the oldest picture, so that a video is not starved; a name too long for its hash suffix has its stem cut instead of being refused.
+
+**Left for later:**
+- **For the plan of the connection (QUIC, keys, pairing):** the transport must keep to the drivers' contracts in the docs of `ServerSession` and `DeviceSession` (the receive windows, stream credit only after the machine was told of a stream's end, bytes handed in again when the machine says so); the server validates its limits at start (`Session::new` refuses unworkable ones); names of a person or device over 255 bytes; uniqueness of cleaned device names.
+- **For the plan of the phone's core:** a checked constructor of `DeviceSession` that refuses unworkable limits of the device's own (six tests build such machines on purpose, so the plain constructor stays open).
+- **Efficiency:** the album is repeated for every picture of an Offer, the largest overhead per picture that could go; an unknown message type is refused only after its body arrived; the decoder keeps the capacity of its largest frame.
+- **The archive:** a file system whose name limit is below 255 bytes can leave a note that names an unusable place (probe a 255-byte name in `Layout::open`); `received_len` and `contains` beside `look_up` swallow errors and are used by unit tests only.
+- **Tests:** the recounts under debug assertions cost time per input that grows with the unsettled count, so the test of 100 000 pictures runs on small limits.
+- **The design checker:** `sdlint check --source` reports no finding for an `at` place that does not exist; `sdlint progress` does. Until that is repaired in Bauaufsicht, `progress` saying `0 missing` is part of the gates here.
+

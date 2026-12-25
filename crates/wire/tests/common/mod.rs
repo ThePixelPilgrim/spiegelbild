@@ -1,14 +1,17 @@
 //! What the tests of the machines share: a scripted archive in memory that
 //! answers the server machine's commands the way the real archive would, a
-//! driver that carries them out, and a generator of garbage.
+//! driver that carries them out, a driver of the device's machine over
+//! pretend pictures, a link that joins the two machines in memory, and a
+//! generator of garbage.
 
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use spiegelbild_wire::{
-    Began, Command, Decoder, Filed, Finished, Found, GivenUp, Hash, Hello, Limits, Message,
-    Outcome, ProtocolError, ServerSession, UploadHeader, VERSION, Wrote,
+    Action, Answer, Began, Command, Decoder, DeviceSession, Ending, Filed, Finished, Found,
+    GivenUp, Handle, Hash, Hello, Limits, Message, Outcome, Picture, ProtocolError, Reason,
+    Refusal, ServerSession, UploadHeader, UploadHeaderReader, VERSION, Want, Wrote,
 };
 
 pub fn encode(message: &Message) -> Vec<u8> {
@@ -40,7 +43,8 @@ pub enum Kind {
 /// Who holds a content open for writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Writer {
-    Picture(u64),
+    /// A picture of the session with this tag.
+    Picture(u64, u64),
     /// Another connection, as a test sets it.
     Elsewhere,
 }
@@ -62,8 +66,12 @@ struct Content {
 pub struct Archive {
     contents: BTreeMap<Hash, Content>,
     expected: BTreeMap<Hash, Vec<u8>>,
-    /// The content each picture of the session is writing.
-    writing: BTreeMap<u64, Hash>,
+    /// The content each picture is writing, by the tag of its session and
+    /// its number.
+    writing: BTreeMap<(u64, u64), Hash>,
+    /// The tag of the session whose commands are carried out now: two
+    /// servers that share one archive set it before each of their turns.
+    pub session: u64,
     /// Entries made: hash, album, name, reported time.
     pub entries: Vec<(Hash, String, String, i64)>,
     refused: BTreeSet<(String, String)>,
@@ -122,14 +130,14 @@ impl Archive {
     pub fn held(&self, hash: Hash) -> bool {
         self.contents
             .get(&hash)
-            .is_some_and(|c| matches!(c.writer, Some(Writer::Picture(_))))
+            .is_some_and(|c| matches!(c.writer, Some(Writer::Picture(..))))
     }
 
     /// Whether any picture of this session holds a content open.
     pub fn holds_any(&self) -> bool {
         self.contents
             .values()
-            .any(|c| matches!(c.writer, Some(Writer::Picture(_))))
+            .any(|c| matches!(c.writer, Some(Writer::Picture(..))))
     }
 
     fn scripted(&mut self, kind: Kind, hash: Hash) -> Option<Outcome> {
@@ -183,9 +191,9 @@ impl Archive {
         let content = self.contents.entry(hash).or_default();
         if let Some(outcome) = scripted {
             if let Outcome::Began(Began::Ready(_)) = outcome {
-                content.writer = Some(Writer::Picture(picture));
+                content.writer = Some(Writer::Picture(self.session, picture));
                 content.size = size;
-                self.writing.insert(picture, hash);
+                self.writing.insert((self.session, picture), hash);
             }
             return outcome;
         }
@@ -199,22 +207,22 @@ impl Archive {
         if content.received.len() as u64 > size {
             content.received.clear();
         }
-        content.writer = Some(Writer::Picture(picture));
+        content.writer = Some(Writer::Picture(self.session, picture));
         content.size = size;
-        self.writing.insert(picture, hash);
+        self.writing.insert((self.session, picture), hash);
         Outcome::Began(Began::Ready(content.received.len() as u64))
     }
 
     /// Appends bytes to the content `picture` writes.
     pub fn write(&mut self, picture: u64, bytes: &[u8]) -> Outcome {
-        let Some(&hash) = self.writing.get(&picture) else {
+        let Some(&hash) = self.writing.get(&(self.session, picture)) else {
             return Outcome::Wrote(Wrote::Failed);
         };
         if let Some(outcome) = self.scripted(Kind::Write, hash) {
             return outcome;
         }
         let content = self.contents.get_mut(&hash).expect("a content written");
-        if content.writer != Some(Writer::Picture(picture))
+        if content.writer != Some(Writer::Picture(self.session, picture))
             || content.received.len() as u64 + bytes.len() as u64 > content.size
         {
             return Outcome::Wrote(Wrote::Failed);
@@ -224,7 +232,7 @@ impl Archive {
     }
 
     fn finish(&mut self, picture: u64) -> Outcome {
-        let Some(hash) = self.writing.remove(&picture) else {
+        let Some(hash) = self.writing.remove(&(self.session, picture)) else {
             return Outcome::Finished(Finished::Failed);
         };
         let scripted = self.scripted(Kind::Finish, hash);
@@ -268,7 +276,7 @@ impl Archive {
     }
 
     fn let_go(&mut self, picture: u64) {
-        if let Some(hash) = self.writing.remove(&picture)
+        if let Some(hash) = self.writing.remove(&(self.session, picture))
             && let Some(content) = self.contents.get_mut(&hash)
         {
             content.writer = None;
@@ -637,6 +645,24 @@ impl Server {
         self.streams.values().map(|p| p.bytes.len()).sum()
     }
 
+    /// Bytes of upload stream `stream` handed in and not yet taken.
+    pub fn stream_untaken(&self, stream: u64) -> usize {
+        self.streams.get(&stream).map_or(0, |p| p.bytes.len())
+    }
+
+    /// Whether the machine still reads upload stream `stream`: it was
+    /// opened and is not yet told of its end or reset, nor stopped.
+    pub fn reads_stream(&self, stream: u64) -> bool {
+        self.streams.contains_key(&stream)
+    }
+
+    /// A GivenUp for `picture` ends at byte `end` of all control bytes
+    /// handed in (counted from the first): for a driver that hands in bytes
+    /// of a device it did not make itself with [`Server::send_all`].
+    pub fn mark_given_up(&mut self, end: usize, picture: u64) {
+        self.given_up_at.push_back((end, picture));
+    }
+
     pub fn open(&mut self, stream: u64) {
         self.session.upload_open(stream);
         self.drain();
@@ -952,5 +978,889 @@ impl Counter {
         } else {
             (n >> 8) as u8
         }
+    }
+}
+
+// The other end: the device's machine, its driver over pretend pictures,
+// and a link that joins it to a server's machine in memory.
+
+/// A pretend picture: what the device offers, the bytes its media store
+/// holds, and whether reading them fails.
+#[derive(Debug, Clone)]
+pub struct Photo {
+    pub picture: Picture,
+    pub content: Vec<u8>,
+    pub unreadable: bool,
+}
+
+/// How the link carries bytes and how the device is built.
+#[derive(Debug, Clone, Copy)]
+pub struct Carriage {
+    /// The most bytes one move delivers.
+    pub piece: usize,
+    /// The seed of the choice of the next move, and of the archive's late
+    /// answers. `None`: always the first move that can be made, and the
+    /// archive answers at once.
+    pub seed: Option<u64>,
+    /// The most bytes of one stream on the way: in the link and handed to
+    /// the receiving driver but not taken by its machine.
+    pub window: usize,
+    /// The device's read size.
+    pub read: usize,
+    /// The device's bound of pictures that wait.
+    pub waiting: usize,
+    /// Cut the connection after this many bytes delivered, over all
+    /// streams.
+    pub cut: Option<usize>,
+}
+
+impl Carriage {
+    /// Whole delivery: every move delivers all it can, in a fixed order,
+    /// and the archive answers at once.
+    pub fn whole() -> Self {
+        Carriage {
+            piece: usize::MAX,
+            seed: None,
+            window: 1 << 20,
+            read: 1 << 16,
+            waiting: 64,
+            cut: None,
+        }
+    }
+
+    /// Pieces of `piece` bytes in the order the seed chooses.
+    pub fn seeded(seed: u64, piece: usize) -> Self {
+        Carriage {
+            piece,
+            seed: Some(seed),
+            window: 64,
+            read: 16,
+            ..Carriage::whole()
+        }
+    }
+}
+
+/// Something the link saw happen, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The device gave content bytes `from..from + len` of a picture to its
+    /// transport.
+    Sent {
+        handle: Handle,
+        from: u64,
+        len: usize,
+    },
+    Ended {
+        handle: Handle,
+        ending: Ending,
+    },
+}
+
+/// An upload stream, from the device's driver through the link to the
+/// server's driver.
+#[derive(Debug)]
+struct Lane {
+    handle: Handle,
+    /// The byte the next read must start at.
+    next: u64,
+    /// Bytes the device's driver holds that are not yet in the link.
+    unsent: Vec<u8>,
+    /// A header or transmit is being written: its `upload_written` is owed.
+    writing: bool,
+    reading: bool,
+    /// Bytes in the link.
+    flight: Vec<u8>,
+    /// The device finished the stream: its end follows the bytes in flight.
+    fin: bool,
+    /// The device reset the stream: the reset is on its way and may
+    /// overtake the bytes in flight.
+    reset: bool,
+    /// The server's driver was told of the stream.
+    opened: bool,
+    /// Nothing more goes to the server: its end or reset was delivered, or
+    /// the server stopped it.
+    done: bool,
+    header: usize,
+    delivered: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Move {
+    ToServer,
+    ToDevice,
+    Open(u64),
+    Bytes(u64),
+    End(u64),
+    Reset(u64),
+    Stop,
+    Release,
+}
+
+/// Why [`Link::run`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// Nothing can move.
+    Quiet,
+    /// The connection was cut.
+    Cut,
+}
+
+/// The number the server's driver gives the stream the device knows as `s`.
+fn server_stream(s: u64) -> u64 {
+    1000 + 3 * s
+}
+
+/// A device's machine and a server's machine joined in memory. The link
+/// carries each machine's output to the other's input the way a transport
+/// may: in pieces of a chosen size; streams not ordered against each other,
+/// in an order a seed chooses; a reset that may overtake and drop the bytes
+/// of its stream sent before it, header included; the control stream
+/// ordered and reliable; a window per stream; the server's credit for
+/// streams given back only once it is told of an old stream's end or reset
+/// or stopped it, and never more than twice the limit of uploads. The
+/// archive answers late and in any order when a seed is given.
+///
+/// The device's driver keeps to the doc of `DeviceSession` and checks its
+/// promises as it goes; the server's is `Server`, which checks the server's.
+/// A breach, or a protocol error of either machine, panics with the
+/// carriage in the message.
+pub struct Link {
+    pub limits: Limits,
+    pub carriage: Carriage,
+    pub device: DeviceSession,
+    pub server: Server,
+    pub photos: BTreeMap<Handle, Photo>,
+    /// Pictures not yet handed to the device.
+    pub to_offer: VecDeque<Handle>,
+    pub events: Vec<Event>,
+    /// Bytes delivered, over all streams.
+    pub delivered: usize,
+    counter: Counter,
+    /// The device's control bytes taken and not yet in the link.
+    dev_unsent: Vec<u8>,
+    dev_unwritten: bool,
+    /// Control bytes the device's machine made, counted from the first, and
+    /// those delivered to the server.
+    dev_made: usize,
+    dev_delivered: usize,
+    to_server: Vec<u8>,
+    to_device: Vec<u8>,
+    server_sent: usize,
+    server_logged: usize,
+    lanes: BTreeMap<u64, Lane>,
+    stops: VecDeque<u64>,
+    // What the device's driver knows, to check the machine by.
+    dev_decoder: Decoder,
+    srv_decoder: Decoder,
+    by_name: BTreeMap<(String, String), Handle>,
+    offered: BTreeMap<u64, Handle>,
+    numbers: BTreeMap<Handle, u64>,
+    wants: BTreeMap<u64, Answer>,
+    receipted: BTreeSet<u64>,
+    refused: BTreeMap<u64, Reason>,
+    gave_up: BTreeSet<u64>,
+    given_up_ends: VecDeque<(usize, u64)>,
+    open: BTreeSet<Handle>,
+    ended: BTreeSet<Handle>,
+    hanging_up: bool,
+}
+
+impl Link {
+    pub fn new(limits: Limits, archive: Archive, photos: &[Photo], carriage: Carriage) -> Self {
+        let mut server = Server::new(limits, archive);
+        if carriage.seed.is_some() {
+            server.hold = [
+                Kind::LookUp,
+                Kind::Begin,
+                Kind::Write,
+                Kind::Finish,
+                Kind::Archive,
+            ]
+            .into_iter()
+            .collect();
+        }
+        let mut by_name = BTreeMap::new();
+        for photo in photos {
+            let key = (photo.picture.album.clone(), photo.picture.name.clone());
+            assert!(
+                by_name.insert(key, photo.picture.handle).is_none(),
+                "two photos under one name"
+            );
+        }
+        Link {
+            limits,
+            carriage,
+            device: DeviceSession::new(limits, carriage.waiting, carriage.read),
+            server,
+            photos: photos
+                .iter()
+                .map(|p| (p.picture.handle, p.clone()))
+                .collect(),
+            to_offer: photos.iter().map(|p| p.picture.handle).collect(),
+            events: Vec::new(),
+            delivered: 0,
+            counter: Counter(carriage.seed.unwrap_or(0)),
+            dev_unsent: Vec::new(),
+            dev_unwritten: false,
+            dev_made: 0,
+            dev_delivered: 0,
+            to_server: Vec::new(),
+            to_device: Vec::new(),
+            server_sent: 0,
+            server_logged: 0,
+            lanes: BTreeMap::new(),
+            stops: VecDeque::new(),
+            dev_decoder: Decoder::new(limits),
+            srv_decoder: Decoder::new(limits),
+            by_name,
+            offered: BTreeMap::new(),
+            numbers: BTreeMap::new(),
+            wants: BTreeMap::new(),
+            receipted: BTreeSet::new(),
+            refused: BTreeMap::new(),
+            gave_up: BTreeSet::new(),
+            given_up_ends: VecDeque::new(),
+            open: BTreeSet::new(),
+            ended: BTreeSet::new(),
+            hanging_up: false,
+        }
+    }
+
+    fn context(&self) -> String {
+        format!("{:?}", self.carriage)
+    }
+
+    #[track_caller]
+    fn ensure(&self, holds: bool, what: impl FnOnce() -> String) {
+        if !holds {
+            panic!("{} ({})", what(), self.context());
+        }
+    }
+
+    /// Moves until nothing can move or the cut comes.
+    pub fn run(&mut self) -> Stopped {
+        loop {
+            if let Some(stopped) = self.step() {
+                return stopped;
+            }
+        }
+    }
+
+    /// One move; `Some` when the run is over.
+    pub fn step(&mut self) -> Option<Stopped> {
+        self.pump();
+        if self.carriage.cut.is_some_and(|cut| self.delivered >= cut) {
+            return Some(Stopped::Cut);
+        }
+        let moves = self.moves();
+        if moves.is_empty() {
+            return Some(Stopped::Quiet);
+        }
+        let at = match self.carriage.seed {
+            Some(_) => (self.counter.next() % moves.len() as u64) as usize,
+            None => 0,
+        };
+        self.make(moves[at]);
+        None
+    }
+
+    /// The connection is gone: both machines are told, the device's
+    /// endings taken, and the server's outputs taken and carried out until
+    /// every content it opened is let go. Gives the archive back.
+    pub fn hang_up(&mut self) -> Archive {
+        self.hanging_up = true;
+        self.device.gone();
+        self.take_device();
+        self.server.gone_and_settled();
+        std::mem::take(&mut self.server.archive)
+    }
+
+    /// The pictures handed to the device: all ended on this connection.
+    pub fn all_ended(&self) -> bool {
+        self.to_offer.is_empty() && self.ended.len() == self.photos.len()
+    }
+
+    /// The endings of this connection, per picture.
+    pub fn endings(&self) -> BTreeMap<Handle, Ending> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Ended { handle, ending } => Some((*handle, *ending)),
+                Event::Sent { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Content bytes delivered to the server, per picture, headers left out.
+    pub fn content_delivered(&self) -> BTreeMap<Handle, usize> {
+        let mut out = BTreeMap::new();
+        for lane in self.lanes.values() {
+            *out.entry(lane.handle).or_default() += lane.delivered.saturating_sub(lane.header);
+        }
+        out
+    }
+
+    /// Bytes delivered on upload streams, headers included.
+    pub fn upload_delivered(&self) -> usize {
+        self.lanes.values().map(|lane| lane.delivered).sum()
+    }
+
+    /// The device's driver and the server's outputs, until nothing changes.
+    fn pump(&mut self) {
+        loop {
+            let mut moved = false;
+            while self.device.room() > 0 {
+                let Some(handle) = self.to_offer.pop_front() else {
+                    break;
+                };
+                let picture = self.photos[&handle].picture.clone();
+                if let Err(back) = self.device.offer(picture) {
+                    self.ensure(false, || format!("{back:?} refused with room"));
+                }
+                moved = true;
+            }
+            moved |= self.take_device();
+            // The device's control bytes into the link, as the window allows.
+            let room = self
+                .carriage
+                .window
+                .saturating_sub(self.to_server.len() + self.server.control_untaken());
+            let take = room.min(self.dev_unsent.len());
+            if take > 0 {
+                self.to_server.extend(self.dev_unsent.drain(..take));
+                moved = true;
+            }
+            if self.dev_unwritten && self.dev_unsent.is_empty() {
+                self.dev_unwritten = false;
+                self.device.control_written();
+                moved = true;
+            }
+            // Upload bytes into the link, as each window allows.
+            let ids: Vec<u64> = self.lanes.keys().copied().collect();
+            for s in ids {
+                let untaken = self.server.stream_untaken(server_stream(s));
+                let window = self.carriage.window;
+                let lane = self.lanes.get_mut(&s).expect("a lane");
+                let room = window.saturating_sub(lane.flight.len() + untaken);
+                let take = room.min(lane.unsent.len());
+                if take > 0 {
+                    let bytes: Vec<u8> = lane.unsent.drain(..take).collect();
+                    if !lane.done {
+                        lane.flight.extend(bytes);
+                    }
+                    moved = true;
+                }
+                if lane.writing && lane.unsent.is_empty() {
+                    lane.writing = false;
+                    self.device.upload_written(s);
+                    moved = true;
+                }
+            }
+            moved |= self.take_server();
+            if !moved {
+                return;
+            }
+        }
+    }
+
+    /// Takes every output of the device's machine; whether there was one.
+    fn take_device(&mut self) -> bool {
+        let mut any = false;
+        loop {
+            let mut more = self.take_device_bytes();
+            while let Some(action) = self.device.next_action() {
+                self.carry_out(action);
+                more = true;
+            }
+            if !more {
+                return any;
+            }
+            any = true;
+        }
+    }
+
+    /// Takes the device's control bytes; whether there were any. Taken
+    /// first after every input, so that the bytes an input made are read
+    /// before the actions it gave.
+    fn take_device_bytes(&mut self) -> bool {
+        let bytes = self.device.take_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        self.dev_made_bytes(&bytes);
+        self.dev_unsent.extend_from_slice(&bytes);
+        self.dev_unwritten = true;
+        // The bound of the machine's doc.
+        let bound = self.limits.frame_body + 12 + 10 * self.limits.unsettled;
+        let unsent = self.dev_unsent.len();
+        self.ensure(unsent <= bound, || {
+            format!("{unsent} control bytes unwritten, bound {bound}")
+        });
+        true
+    }
+
+    /// The device's control bytes, read as the server will read them.
+    fn dev_made_bytes(&mut self, bytes: &[u8]) {
+        let mut input = bytes;
+        loop {
+            let message = match self.dev_decoder.next_message(&mut input) {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                Err(error) => {
+                    return self.ensure(false, || format!("the device sent bad bytes: {error:?}"));
+                }
+            };
+            let end = self.dev_made + (bytes.len() - input.len());
+            match message {
+                Message::Offer(offer) => {
+                    for (number, offered) in (offer.first..).zip(offer.pictures) {
+                        let handle = self.by_name[&(offered.album, offered.name)];
+                        self.offered.insert(number, handle);
+                        self.numbers.insert(handle, number);
+                    }
+                }
+                Message::GivenUp(GivenUp { picture }) => {
+                    self.gave_up.insert(picture);
+                    self.given_up_ends.push_back((end, picture));
+                }
+                _ => {}
+            }
+        }
+        self.dev_made += bytes.len();
+    }
+
+    fn carry_out(&mut self, action: Action) {
+        match action {
+            Action::Open {
+                stream,
+                handle,
+                header,
+            } => {
+                let mut reader = UploadHeaderReader::new();
+                let (head, rest) = reader.feed(&header).ok().flatten().expect("a whole header");
+                self.ensure(rest.is_empty(), || "bytes after the header".to_string());
+                let number = head.picture;
+                self.ensure(self.offered.get(&number) == Some(&handle), || {
+                    format!("an upload of {number} under {handle:?}, not offered so")
+                });
+                self.ensure(
+                    self.wants.get(&number) == Some(&Answer::Send { from: head.from }),
+                    || {
+                        format!(
+                            "an upload of {number} from {}, wanted {:?}",
+                            head.from,
+                            self.wants.get(&number)
+                        )
+                    },
+                );
+                self.ensure(!self.lanes.contains_key(&stream), || {
+                    format!("stream {stream} opened twice")
+                });
+                self.open.insert(handle);
+                self.ensure(self.open.len() <= self.limits.uploads, || {
+                    format!("{} uploads open", self.open.len())
+                });
+                self.lanes.insert(
+                    stream,
+                    Lane {
+                        handle,
+                        next: head.from,
+                        unsent: header.clone(),
+                        writing: true,
+                        reading: false,
+                        flight: Vec::new(),
+                        fin: false,
+                        reset: false,
+                        opened: false,
+                        done: false,
+                        header: header.len(),
+                        delivered: 0,
+                    },
+                );
+            }
+            Action::Read {
+                stream,
+                handle,
+                from,
+                len,
+            } => {
+                let read = self.carriage.read;
+                let lane = self.lanes.get(&stream);
+                let fits = lane.is_some_and(|l| {
+                    l.handle == handle && !l.reading && !l.writing && !l.fin && !l.reset
+                });
+                let next = lane.map(|l| l.next);
+                self.ensure(fits, || format!("a read of stream {stream} out of turn"));
+                self.ensure(next == Some(from), || {
+                    format!("a read from {from}, the next byte is {next:?}")
+                });
+                self.ensure(len >= 1 && len <= read, || format!("a read of {len}"));
+                let photo = &self.photos[&handle];
+                if photo.unreadable {
+                    self.device.read_failed(stream);
+                    self.take_device_bytes();
+                    return;
+                }
+                let start = (from as usize).min(photo.content.len());
+                let end = (start + len).min(photo.content.len());
+                let buffer = photo.content[start..end].to_vec();
+                let Some(transmit) = self.device.read(stream, &buffer) else {
+                    self.take_device_bytes();
+                    return;
+                };
+                let range = buffer.as_ptr_range();
+                let slice = transmit.bytes.as_ptr_range();
+                self.ensure(
+                    transmit.stream == stream
+                        && range.start <= slice.start
+                        && slice.end <= range.end
+                        && transmit.bytes.len() <= len,
+                    || "a transmit that is not a part of the bytes read".to_string(),
+                );
+                let sent = transmit.bytes.len();
+                let lane = self.lanes.get_mut(&stream).expect("a lane");
+                lane.unsent.extend_from_slice(transmit.bytes);
+                lane.writing = true;
+                lane.next += sent as u64;
+                self.events.push(Event::Sent {
+                    handle,
+                    from,
+                    len: sent,
+                });
+                let unsent = self.lanes[&stream].unsent.len();
+                self.ensure(unsent <= read.max(16), || {
+                    format!("{unsent} bytes unsent on one stream")
+                });
+            }
+            Action::Finish { stream } => {
+                let fits = self
+                    .lanes
+                    .get(&stream)
+                    .is_some_and(|l| !l.writing && !l.reading && !l.fin && !l.reset);
+                self.ensure(fits, || format!("a finish of stream {stream} out of turn"));
+                let lane = self.lanes.get_mut(&stream).expect("a lane");
+                let size = self.photos[&lane.handle].picture.size;
+                let next = lane.next;
+                lane.fin = true;
+                self.ensure(next == size, || format!("a finish at {next} of {size}"));
+            }
+            Action::Reset { stream } => {
+                let fits = self.lanes.get(&stream).is_some_and(|l| !l.fin && !l.reset);
+                self.ensure(fits, || format!("a reset of stream {stream} out of turn"));
+                let lane = self.lanes.get_mut(&stream).expect("a lane");
+                lane.reset = true;
+                lane.writing = false;
+                lane.unsent.clear();
+            }
+            Action::Ended { handle, ending } => self.on_ended(handle, ending),
+            Action::End(error) => self.ensure(false, || {
+                format!("the device ended with a protocol error: {error:?}")
+            }),
+        }
+    }
+
+    fn on_ended(&mut self, handle: Handle, ending: Ending) {
+        self.ensure(self.photos.contains_key(&handle), || {
+            format!("an ending for {handle:?}, not handed in")
+        });
+        let first = self.ended.insert(handle);
+        self.ensure(first, || format!("{handle:?} ended twice"));
+        self.open.remove(&handle);
+        let number = self.numbers.get(&handle).copied();
+        let why = match ending {
+            Ending::Archived => number.is_some_and(|n| self.receipted.contains(&n)),
+            Ending::CannotArchive => match number {
+                Some(n) => self.refused.get(&n) == Some(&Reason::CannotArchive),
+                None => true,
+            },
+            Ending::OfferAgainLater => number.is_some_and(|n| {
+                self.wants.get(&n) == Some(&Answer::Busy)
+                    || self.gave_up.contains(&n)
+                    || matches!(
+                        self.refused.get(&n),
+                        Some(Reason::Mismatch | Reason::Busy | Reason::NotNow)
+                    )
+            }),
+            Ending::NotEnded => self.hanging_up,
+        };
+        self.ensure(why, || {
+            format!("{handle:?} (picture {number:?}) ended {ending:?} without the word for it")
+        });
+        self.events.push(Event::Ended { handle, ending });
+    }
+
+    /// Takes the server's control bytes into the link and its stops;
+    /// whether there was any.
+    fn take_server(&mut self) -> bool {
+        let mut any = false;
+        if self.server.sent.len() > self.server_sent {
+            self.to_device
+                .extend_from_slice(&self.server.sent[self.server_sent..]);
+            self.server_sent = self.server.sent.len();
+            any = true;
+        }
+        while self.server_logged < self.server.log.len() {
+            let logged = self.server.log[self.server_logged].clone();
+            self.server_logged += 1;
+            if let Logged::Command(Command::StopReading { stream }) = logged {
+                let s = (stream - 1000) / 3;
+                if let Some(lane) = self.lanes.get_mut(&s) {
+                    lane.done = true;
+                    lane.flight.clear();
+                    self.stops.push_back(s);
+                }
+            }
+            any = true;
+        }
+        if let Some(error) = &self.server.ended {
+            let error = error.clone();
+            self.ensure(false, || {
+                format!("the server ended with a protocol error: {error:?}")
+            });
+        }
+        any
+    }
+
+    fn moves(&self) -> Vec<Move> {
+        let mut moves = Vec::new();
+        if !self.to_server.is_empty() {
+            moves.push(Move::ToServer);
+        }
+        if !self.to_device.is_empty() {
+            moves.push(Move::ToDevice);
+        }
+        let live = self
+            .lanes
+            .iter()
+            .filter(|(s, lane)| lane.opened && self.server.reads_stream(server_stream(**s)))
+            .count();
+        let mut first_unopened = true;
+        for (&s, lane) in &self.lanes {
+            if lane.done {
+                continue;
+            }
+            if !lane.opened {
+                // Streams are opened in their order, as credit allows.
+                if first_unopened && live < 2 * self.limits.uploads {
+                    moves.push(Move::Open(s));
+                }
+                first_unopened = false;
+                continue;
+            }
+            if !lane.flight.is_empty() {
+                moves.push(Move::Bytes(s));
+            }
+            if lane.flight.is_empty() && lane.fin {
+                moves.push(Move::End(s));
+            }
+            if lane.reset {
+                moves.push(Move::Reset(s));
+            }
+        }
+        if !self.stops.is_empty() {
+            moves.push(Move::Stop);
+        }
+        if self.server.held() > 0 {
+            moves.push(Move::Release);
+        }
+        moves
+    }
+
+    /// How many bytes the next delivery may carry.
+    fn budget(&self, available: usize) -> usize {
+        let mut n = available.min(self.carriage.piece);
+        if let Some(cut) = self.carriage.cut {
+            n = n.min(cut.saturating_sub(self.delivered));
+        }
+        n
+    }
+
+    fn make(&mut self, step: Move) {
+        match step {
+            Move::ToServer => {
+                let n = self.budget(self.to_server.len());
+                let piece: Vec<u8> = self.to_server.drain(..n).collect();
+                self.delivered += n;
+                self.dev_delivered += n;
+                while let Some(&(end, picture)) = self.given_up_ends.front() {
+                    if end > self.dev_delivered {
+                        break;
+                    }
+                    self.given_up_ends.pop_front();
+                    self.server.mark_given_up(end, picture);
+                }
+                self.server.control(&piece);
+            }
+            Move::ToDevice => {
+                let n = self.budget(self.to_device.len());
+                let piece: Vec<u8> = self.to_device.drain(..n).collect();
+                self.delivered += n;
+                self.srv_said(&piece);
+                self.device.control_bytes(&piece);
+            }
+            Move::Open(s) => {
+                let lane = self.lanes.get_mut(&s).expect("a lane");
+                lane.opened = true;
+                self.server.open(server_stream(s));
+            }
+            Move::Bytes(s) => {
+                let available = self.lanes[&s].flight.len();
+                let n = self.budget(available);
+                let lane = self.lanes.get_mut(&s).expect("a lane");
+                let piece: Vec<u8> = lane.flight.drain(..n).collect();
+                lane.delivered += n;
+                self.delivered += n;
+                self.server.upload(server_stream(s), &piece);
+            }
+            Move::End(s) => {
+                self.lanes.get_mut(&s).expect("a lane").done = true;
+                self.server.end(server_stream(s));
+            }
+            Move::Reset(s) => {
+                // The reset overtakes what is still on the way.
+                let lane = self.lanes.get_mut(&s).expect("a lane");
+                lane.done = true;
+                lane.flight.clear();
+                self.server.reset(server_stream(s));
+            }
+            Move::Stop => {
+                let s = self.stops.pop_front().expect("a stop");
+                self.device.upload_stopped(s);
+            }
+            Move::Release => {
+                let index = (self.counter.next() % self.server.held() as u64) as usize;
+                self.server.release_nth(index);
+            }
+        }
+    }
+
+    /// The server's control bytes, read as the device will read them.
+    fn srv_said(&mut self, piece: &[u8]) {
+        let mut input = piece;
+        while let Some(message) = self.srv_decoder.next_message(&mut input).ok().flatten() {
+            match message {
+                Message::Want(Want { first, answers }) => {
+                    for (number, answer) in (first..).zip(answers) {
+                        self.wants.insert(number, answer);
+                    }
+                }
+                Message::Receipt(receipt) => self.receipted.extend(receipt.pictures),
+                Message::Refusal(Refusal { picture, reason }) => {
+                    self.refused.insert(picture, reason);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// What a conversation over several connections came to.
+pub struct Conversation {
+    pub archive: Archive,
+    /// Per connection: its events, the content bytes delivered per picture,
+    /// the upload bytes delivered, and what the archive held of each hash
+    /// when it began (the length received, or the size when stored).
+    pub rounds: Vec<Round>,
+}
+
+pub struct Round {
+    pub events: Vec<Event>,
+    pub endings: BTreeMap<Handle, Ending>,
+    pub content: BTreeMap<Handle, usize>,
+    pub uploaded: usize,
+    pub delivered: usize,
+    pub held_before: BTreeMap<Hash, usize>,
+    pub cut: bool,
+    pub log: Vec<Logged>,
+}
+
+impl Conversation {
+    /// Every ending of a picture, over all connections, in order.
+    pub fn endings(&self, handle: Handle) -> Vec<Ending> {
+        self.rounds
+            .iter()
+            .filter_map(|r| r.endings.get(&handle).copied())
+            .collect()
+    }
+}
+
+/// Offers `photos` on connections one after the other, the way a phone's
+/// ledger would: a picture that ended archived or cannot be archived is
+/// done; one that is to be offered again later, or did not end, is offered
+/// on the next connection. Connection `i` is cut after `cuts[i]` bytes, if
+/// given. Stops when every picture is done, or after `rounds` connections.
+pub fn converse(
+    limits: Limits,
+    mut archive: Archive,
+    photos: &[Photo],
+    carriage: Carriage,
+    cuts: &[usize],
+    rounds: usize,
+) -> Conversation {
+    let mut left: Vec<Photo> = photos.to_vec();
+    let mut done = Vec::new();
+    for round in 0..rounds {
+        if left.is_empty() {
+            break;
+        }
+        let held_before = photos
+            .iter()
+            .map(|p| {
+                let hash = p.picture.hash;
+                let held = match archive.stored(hash) {
+                    Some(stored) => stored.len(),
+                    None => archive.received(hash).len(),
+                };
+                (hash, held)
+            })
+            .collect();
+        let carriage = Carriage {
+            cut: cuts.get(round).copied(),
+            ..carriage
+        };
+        let mut link = Link::new(limits, archive, &left, carriage);
+        let stopped = link.run();
+        if stopped == Stopped::Quiet {
+            link.ensure(link.all_ended(), || {
+                let open: Vec<_> = left
+                    .iter()
+                    .map(|p| p.picture.handle)
+                    .filter(|h| !link.ended.contains(h))
+                    .collect();
+                format!("quiet with {open:?} not ended")
+            });
+            link.ensure(link.server.held() == 0, || "answers held at the end".into());
+        }
+        archive = link.hang_up();
+        let endings = link.endings();
+        left.retain(|p| {
+            !matches!(
+                endings.get(&p.picture.handle),
+                Some(Ending::Archived | Ending::CannotArchive)
+            )
+        });
+        done.push(Round {
+            content: link.content_delivered(),
+            uploaded: link.upload_delivered(),
+            delivered: link.delivered,
+            events: std::mem::take(&mut link.events),
+            endings,
+            held_before,
+            cut: stopped == Stopped::Cut,
+            log: std::mem::take(&mut link.server.log),
+        });
+    }
+    Conversation {
+        archive,
+        rounds: done,
+    }
+}
+
+/// Runs `run`; a panic in it is told again with `what`, so that a failure
+/// names what replays it.
+pub fn replay<T>(what: impl std::fmt::Display, run: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(value) => value,
+        Err(_) => panic!("failed: {what}"),
     }
 }

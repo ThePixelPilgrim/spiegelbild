@@ -71,6 +71,7 @@ component SyncLedger @core
   promises restart_keeps(sync_ledger)
   promises leads(sync_ledger, waiting, archived)
   promises "a picture is confirmed by a receipt of the server and by nothing else: not by sent bytes, not by a closed stream"
+    at "crates/wire/src/device.rs#DeviceSession"
   promises "an archived picture is not offered again unless its fingerprint changes; a changed picture is a new one"
     see ARCH_D3
   unsaid   the store of the ledger, what happens to the ledger when the phone is paired anew
@@ -83,9 +84,12 @@ component Uploader @core
   owns     upload_stream  derives from own want, own media_item
 
   promises "pictures are offered in batches: one question and one answer cover many pictures"
+    at "crates/wire/src/device.rs#DeviceSession"
   promises "bytes are sent only for a content the server asked for, and only from the byte it named"
+    at "crates/wire/src/device.rs#DeviceSession"
   promises "the bytes sent are those of the media store, not recompressed, not resized, with their metadata"
   promises "several contents travel side by side, so that a large video does not hold up the photos behind it"
+    at "crates/wire/src/device.rs#DeviceSession"
   promises "memory in use does not grow with the size of a picture or with the number of pictures that wait"
   unsaid   batch size, how many streams side by side, the order in which pictures go
 

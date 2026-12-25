@@ -35,10 +35,11 @@ pub enum ProtocolError {
     /// An Offer or Want holds more pictures than [`Limits::offer`], or a
     /// Receipt more than [`Limits::unsettled`].
     TooManyPictures { count: u64, limit: usize },
-    /// A Hello with a version other than [`crate::VERSION`].
+    /// A Hello or Welcome with a version other than [`crate::VERSION`].
     UnsupportedVersion(u64),
     /// A message the receiver does not take in this state: anything before
-    /// Hello, a second Hello, a message only the other side sends.
+    /// Hello (Welcome), a second Hello (Welcome), a message only the other
+    /// side sends.
     UnexpectedMessage,
     /// An Offer whose `first` is not the next free number.
     WrongFirst { expected: u64, got: u64 },
@@ -52,10 +53,15 @@ pub enum ProtocolError {
     UnexpectedUpload { picture: u64 },
     /// An upload stream whose `from` is not the one the Want named.
     WrongFrom { picture: u64, wanted: u64, got: u64 },
-    /// A GivenUp for a number that was never offered.
+    /// A GivenUp, Receipt or Refusal for a number that was never offered.
     UnofferedPicture { picture: u64 },
     /// An upload stream with more bytes than the content has.
     ContentTooLong { picture: u64 },
+    /// A Want whose `first` and count are not those of the oldest Offer
+    /// still without its Want, or one with no such Offer.
+    UnexpectedWant { first: u64, count: u64 },
+    /// A Want that says send from a byte beyond the content's size.
+    FromBeyondSize { picture: u64, from: u64, size: u64 },
 }
 
 /// A message could not be encoded.
@@ -170,7 +176,7 @@ const GIVEN_UP: u8 = 0x14;
 const SMALLEST_OFFERED: usize = 32 + 4;
 
 /// The zigzag form of a signed number: 0, -1, 1, -2, ... become 0, 1, 2, 3, ...
-fn zigzag(value: i64) -> u64 {
+pub(crate) fn zigzag(value: i64) -> u64 {
     ((value << 1) ^ (value >> 63)) as u64
 }
 

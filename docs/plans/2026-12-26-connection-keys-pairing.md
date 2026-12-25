@@ -31,7 +31,7 @@
 | `0x21` | Paired | server → device | `person` (string), `device` (string): the names the operator gave |
 | `0x22` | NotPaired | server → device | one byte reason: `1` no such offer (wrong, used, expired: the three are not told apart) |
 
-The device's public key is the one it proved in the handshake. The server pairs it when the secret is that of an open offer: the offer is used up, the device's identity (person, device, key) is on the disk for good, and only then Paired is sent. A wrong secret counts against every open offer: after 5 wrong secrets since the last successful pairing all open offers are void and the operator makes a new one. Secrets are compared in constant time.
+The device's public key is the one it proved in the handshake. The server pairs it when the secret is that of an open offer: the offer is used up, the device's identity (person, device, key) is on the disk for good, and only then Paired is sent. A wrong secret counts against the open offers as a set: after 5 wrong secrets all offers open at that moment are void and the operator makes a new one. The count belongs to the time in which at least one offer is open: it starts at 0 when an offer is made while none is open, is not set back by a further offer made beside an open one, and is 0 again after a pairing and after the offers were voided. If the count cannot be read or written, the offers are voided: the limit fails closed. Secrets are compared in constant time.
 
 **The pairing code** is what the operator's command prints and the device is given: the letters `SB1-` and then the Crockford base32 form (no padding; shown in groups of five with `-` between; read without regard to case, `-` and spaces, and with `O` as `0`, `I` and `L` as `1`) of these bytes: the secret (16), the server's public key (32), the count of addresses (1 byte) and per address one byte kind (`4` or `6`), the address (4 or 16 bytes) and the port (2 bytes, big-endian), then a CRC-32 (IEEE) of all bytes before it (4 bytes, big-endian). A code with a wrong check, an unknown kind, no address, or bytes left over is refused with a reason a person can act on ("the code was mistyped", "this code is from a newer version").
 
@@ -43,7 +43,7 @@ The device's public key is the one it proved in the handshake. The server pairs 
 <root>/.spiegelbild/keys/server.key          the server's private key (0600, directory 0700)
 <root>/.spiegelbild/registry/devices/<person>/<device>   one file per paired device: its public key, "revoked" when it is
 <root>/.spiegelbild/registry/offers/<id>     one file per open offer: the BLAKE3 hash of its secret, person, device, the time it ends
-<root>/.spiegelbild/registry/wrong           the count of wrong secrets since the last pairing
+<root>/.spiegelbild/registry/wrong           the count of wrong secrets against the offers now open
 ```
 
 The operator's commands are separate runs of the program that write these files; the running server reads them. It looks at the registry when a connection comes and at least once a second while it runs, so that a revocation ends the device's open connection within about a second.

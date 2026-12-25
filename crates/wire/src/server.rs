@@ -20,8 +20,15 @@ pub enum Command {
     /// Answered with [`Outcome::Found`].
     LookUp { picture: u64, hash: Hash, size: u64 },
     /// Open the content for receiving and say from which byte it goes on.
-    /// Answered with [`Outcome::Began`].
-    Begin { picture: u64, hash: Hash, size: u64 },
+    /// Answered with [`Outcome::Began`]. `stream` is the upload stream the
+    /// content comes on: after the answer, its bytes not yet taken are to be
+    /// handed in again.
+    Begin {
+        picture: u64,
+        hash: Hash,
+        size: u64,
+        stream: u64,
+    },
     /// The content `picture` received is whole: store it if its bytes match
     /// its hash. Answered with [`Outcome::Finished`].
     Finish { picture: u64 },
@@ -130,13 +137,21 @@ pub enum Outcome {
 /// **A driver MUST:**
 /// - take every output after every input: [`take_bytes`], and
 ///   [`next_command`] until it gives `None`;
+/// - carry out the commands in the order given: a `LetGo` before a `Begin`
+///   that came after it, whose place the let-go freed;
+/// - hand in again what the machine left untaken, at these points and no
+///   others are needed: the bytes of upload stream `s` after it answered a
+///   `Begin` that names `s` or a write of `s`; the control bytes after any
+///   answer. New bytes for a stream may always be handed in with the old;
 /// - hand in no more control bytes while control bytes taken earlier are not
 ///   yet written to the transport. This bounds the bytes the machine holds
 ///   for a device that never reads; the transport's flow control does the
 ///   rest;
 /// - answer every command except `LetGo`, `StopReading` and `End`, and every
 ///   write, exactly once, under the picture's number. Pictures may be
-///   answered in any order; the writes of one content in the order given;
+///   answered in any order; the writes of one content in the order given.
+///   After `End` or [`gone`] the answer to a `Begin`, write or `Finish` that
+///   is out must still be given: the content is let go on it;
 /// - keep the bytes of a write in its own buffer, unchanged, until the write
 ///   is answered;
 /// - hand in the end of an upload stream only after all its bytes were
@@ -147,7 +162,12 @@ pub enum Outcome {
 ///   at once. The machine refuses one more as `TooManyUploads`. The room
 ///   above `uploads` is for streams the device reset and no longer counts
 ///   while the transport has not yet told of the reset, and for streams
-///   whose begin the machine holds back;
+///   whose begin the machine holds back. It rests on the device's count: a
+///   device counts an upload stream as open from opening it until its
+///   picture ends (Receipt, Refusal or its own GivenUp), and never
+///   has more than `uploads` open by that count. The transport's receive
+///   window must leave room for twice `uploads` streams whose bytes are not
+///   yet read, or a device that keeps to the protocol stalls;
 /// - keep a content it opened (`Began::Ready`) until `Finish` or `LetGo`
 ///   for that picture.
 ///
@@ -159,8 +179,15 @@ pub enum Outcome {
 ///
 /// **A driver may rely on:**
 /// - at most one command or write per picture unanswered at a time;
-/// - at most [`Limits::uploads`] contents held or being begun at once. The
-///   begin of another upload is held back until one is let go or finished;
+/// - at most [`Limits::uploads`] contents held, being begun or being
+///   finished at once. The begin of another upload is held back until one is
+///   let go or finished; when it goes out, the `Begin` names its stream;
+/// - at most `2 × unsettled + 4 × uploads + 1` (of [`Limits`]) commands
+///   queued and commands and writes unanswered, together. To keep this when
+///   a device gives up pictures faster than their look-ups or archive
+///   commands are answered, [`control_bytes`] stops reading (see there)
+///   until answers come; a driver that answers late slows the device and
+///   does not grow the machine;
 /// - exactly one `Finish` or `LetGo` for every content whose `Begin` was
 ///   answered `Ready`, and nothing more for a content after its `LetGo`;
 /// - upload bytes taken only when they can go to the disk. [`upload_bytes`]
@@ -172,9 +199,9 @@ pub enum Outcome {
 ///   and dropped;
 /// - after `End` or [`gone`], nothing sent and nothing commanded except a
 ///   `LetGo` for a content the driver holds or is about to hold;
-/// - picture numbers that are never reused. An answer for a picture the
-///   machine has forgotten (given up while its look-up or archive command
-///   was out) is ignored.
+/// - picture numbers that are never reused. An answer for a picture given up
+///   while its command was out is taken and ignored, and a command for a
+///   given-up picture that the driver has not yet taken is taken back.
 ///
 /// Memory is bounded by the [`Limits`]. Per picture that is unsettled, or
 /// that waits for an answer before its content is let go, the machine holds
@@ -197,7 +224,8 @@ pub struct ServerSession {
     welcomed: bool,
     /// The number the next Offer's `first` must be.
     next_picture: u64,
-    /// The Offers whose Want is not sent: `first` and count, in order.
+    /// The Offers whose Want is not sent: `first` and count, in order. While
+    /// there are [`Limits::unsettled`] of them, no control byte is read.
     offers: VecDeque<(u64, u64)>,
     pictures: BTreeMap<u64, Picture>,
     streams: BTreeMap<u64, Stream>,
@@ -207,6 +235,8 @@ pub struct ServerSession {
     unsettled: usize,
     /// Contents the driver holds or is being asked to begin.
     held: usize,
+    /// Pictures given up whose look-up or archive command is with the driver.
+    tombs: usize,
     commands: VecDeque<Command>,
     out: Vec<u8>,
     /// Pictures archived since the last message, for one Receipt, and the
@@ -282,6 +312,12 @@ enum State {
         awaiting: Awaiting,
         given_up: bool,
     },
+    /// Given up while its look-up (or, with `archive`, its archive command)
+    /// was with the driver: kept, without its strings, until that answer
+    /// comes.
+    Tomb {
+        archive: bool,
+    },
 }
 
 impl State {
@@ -295,7 +331,10 @@ impl State {
     }
 
     fn unsettled(&self) -> bool {
-        !matches!(self, State::Leaving { given_up: true, .. })
+        !matches!(
+            self,
+            State::Leaving { given_up: true, .. } | State::Tomb { .. }
+        )
     }
 }
 
@@ -318,6 +357,7 @@ impl ServerSession {
             queued: VecDeque::new(),
             unsettled: 0,
             held: 0,
+            tombs: 0,
             commands: VecDeque::new(),
             out: Vec::new(),
             receipt: Vec::new(),
@@ -327,13 +367,24 @@ impl ServerSession {
     }
 
     /// Bytes that arrived on the control stream, in pieces of any size.
-    pub fn control_bytes(&mut self, mut bytes: &[u8]) {
+    /// Advances `bytes` past what was taken. Reading stops, and the rest is
+    /// left, while [`Limits::unsettled`] pictures given up still wait for a
+    /// look-up or archive answer, or as many Offers wait for their Want
+    /// behind a look-up; the rest is to be handed in again after the next
+    /// answer.
+    pub fn control_bytes(&mut self, bytes: &mut &[u8]) {
         while !self.closed {
-            match self.decoder.next_message(&mut bytes) {
+            if self.reading_held() {
+                break;
+            }
+            match self.decoder.next_message(bytes) {
                 Ok(Some(message)) => self.on_message(message),
                 Ok(None) => break,
                 Err(error) => self.close(Some(error)),
             }
+        }
+        if self.closed {
+            *bytes = &[];
         }
         self.check();
     }
@@ -485,6 +536,15 @@ impl ServerSession {
             return;
         };
         match (&mut picture.state, outcome) {
+            (&mut State::Tomb { archive }, outcome) => {
+                if matches!(
+                    (archive, outcome),
+                    (false, Outcome::Found(_)) | (true, Outcome::Filed(_))
+                ) {
+                    self.pictures.remove(&number);
+                    self.tombs -= 1;
+                }
+            }
             (State::Leaving { awaiting, given_up }, outcome) => {
                 let fits = matches!(
                     (*awaiting, outcome),
@@ -624,11 +684,7 @@ impl ServerSession {
             }));
         }
         let count = offer.pictures.len();
-        // An empty Offer waiting behind another counts too, so that the
-        // queue of Offers is bounded.
-        if self.unsettled + count > self.limits.unsettled
-            || self.offers.len() >= self.limits.unsettled
-        {
+        if self.unsettled + count > self.limits.unsettled {
             let limit = self.limits.unsettled;
             return self.close(Some(ProtocolError::TooManyUnsettled { limit }));
         }
@@ -661,48 +717,64 @@ impl ServerSession {
     }
 
     /// The device gives the picture up: what it was receiving is let go, its
-    /// stream stopped, and nothing more is said about it.
+    /// stream stopped, a command for it not yet taken by the driver taken
+    /// back, and nothing more is said about it.
+    /// Whether no control byte is read until an answer comes.
+    fn reading_held(&self) -> bool {
+        let limit = self.limits.unsettled.max(1);
+        self.tombs >= limit || self.offers.len() >= limit
+    }
+
     fn on_given_up(&mut self, number: u64) {
         if number >= self.next_picture {
             return self.close(Some(ProtocolError::UnofferedPicture { picture: number }));
         }
-        let Some(picture) = self.pictures.get_mut(&number) else {
+        let Some(picture) = self.pictures.get(&number) else {
             // Ended already: its Receipt or Refusal crossed the GivenUp.
+            return;
+        };
+        let stream = match picture.state {
+            State::Leaving { given_up: true, .. } | State::Tomb { .. } => return,
+            State::Queued { stream, .. }
+            | State::Beginning { stream, .. }
+            | State::Receiving { stream, .. } => Some(stream),
+            _ => None,
+        };
+        if let Some(stream) = stream {
+            self.stop(stream);
+        }
+        self.unsettled -= 1;
+        if self.take_back(number) {
+            self.pictures.remove(&number);
+            return self.send_wants();
+        }
+        let Some(picture) = self.pictures.get_mut(&number) else {
             return;
         };
         let mut forget = false;
         match &mut picture.state {
-            State::Leaving { given_up: true, .. } => return,
             State::Leaving {
                 awaiting: Awaiting::Nothing,
                 ..
             } => forget = true,
             State::Leaving { given_up, .. } => *given_up = true,
-            &mut State::Queued { stream, .. } => {
+            State::Queued { .. } => {
                 self.queued.retain(|&n| n != number);
-                self.stop(stream);
                 forget = true;
             }
-            &mut State::Beginning { stream, .. } => {
+            State::Beginning { .. } => {
                 picture.state = State::Leaving {
                     awaiting: Awaiting::Begin,
                     given_up: true,
                 };
-                self.stop(stream);
             }
-            &mut State::Receiving {
-                stream,
-                writing: true,
-                ..
-            } => {
+            State::Receiving { writing: true, .. } => {
                 picture.state = State::Leaving {
                     awaiting: Awaiting::Write,
                     given_up: true,
                 };
-                self.stop(stream);
             }
-            &mut State::Receiving { stream, .. } => {
-                self.stop(stream);
+            State::Receiving { .. } => {
                 self.commands.push_back(Command::LetGo { picture: number });
                 self.pictures.remove(&number);
                 self.release_content();
@@ -713,19 +785,47 @@ impl ServerSession {
                     given_up: true,
                 };
             }
-            // An answer still out for it (look-up, archive) is ignored when
-            // it comes; its Want, if not yet sent, says busy.
-            State::LookingUp
-            | State::Decided
-            | State::Wanted { .. }
-            | State::Archiving
-            | State::Settled(_) => forget = true,
+            // Its look-up or archive command is with the driver: a tombstone
+            // waits for the answer. Its Want, if not yet sent, says busy.
+            &mut State::LookingUp | &mut State::Archiving => {
+                let archive = matches!(picture.state, State::Archiving);
+                picture.state = State::Tomb { archive };
+                picture.album = String::new();
+                picture.name = String::new();
+                self.tombs += 1;
+            }
+            State::Decided | State::Wanted { .. } | State::Settled(_) => forget = true,
+            State::Tomb { .. } => {}
         }
         if forget {
             self.pictures.remove(&number);
         }
-        self.unsettled -= 1;
         self.send_wants();
+    }
+
+    /// Takes back a command for the picture that waits for an answer and is
+    /// not yet taken by the driver. A begin taken back frees its place; a
+    /// finish taken back is for a content the driver holds and becomes its
+    /// let-go. Whether there was one.
+    fn take_back(&mut self, number: u64) -> bool {
+        let Some(at) = self.commands.iter().position(|command| match command {
+            Command::LookUp { picture, .. }
+            | Command::Begin { picture, .. }
+            | Command::Finish { picture }
+            | Command::Archive { picture, .. } => *picture == number,
+            _ => false,
+        }) else {
+            return false;
+        };
+        match self.commands.remove(at) {
+            Some(Command::Begin { .. }) => self.release_content(),
+            Some(Command::Finish { picture }) => {
+                self.commands.push_back(Command::LetGo { picture });
+                self.release_content();
+            }
+            _ => {}
+        }
+        true
     }
 
     fn on_header(&mut self, stream: u64, header: UploadHeader) {
@@ -790,6 +890,7 @@ impl ServerSession {
                 picture: number,
                 hash: picture.hash,
                 size: picture.size,
+                stream,
             });
         }
     }
@@ -830,15 +931,15 @@ impl ServerSession {
     }
 
     /// Sends the Wants of the Offers at the head whose look-ups are all
-    /// answered, in the order of the Offers. A picture given up before is
-    /// answered busy.
+    /// answered (or whose pictures were given up), in the order of the
+    /// Offers. A picture given up before is answered busy.
     fn send_wants(&mut self) {
         while let Some(&(first, count)) = self.offers.front() {
             let numbers = first..first.saturating_add(count);
             let decided = numbers.clone().all(|n| {
-                self.pictures
-                    .get(&n)
-                    .is_none_or(|picture| picture.answer.is_some())
+                self.pictures.get(&n).is_none_or(|picture| {
+                    picture.answer.is_some() || matches!(picture.state, State::Tomb { .. })
+                })
             });
             if !decided {
                 return;
@@ -849,6 +950,7 @@ impl ServerSession {
                 .map(|n| {
                     self.pictures
                         .get(&n)
+                        .filter(|p| !matches!(p.state, State::Tomb { .. }))
                         .and_then(|p| p.answer)
                         .unwrap_or(Answer::Busy)
                 })
@@ -860,6 +962,7 @@ impl ServerSession {
                 };
                 picture.want_sent = true;
                 match (picture.answer, &picture.state) {
+                    (_, State::Tomb { .. }) => {}
                     (Some(Answer::Send { from }), _) => picture.state = State::Wanted { from },
                     (Some(Answer::Stored), &State::Settled(reason)) => self.emit(number, reason),
                     (Some(Answer::Stored), _) => {}
@@ -979,6 +1082,7 @@ impl ServerSession {
         self.offers.clear();
         self.streams.clear();
         self.queued.clear();
+        self.tombs = 0;
         // Commands not yet taken are not carried out. A finish not taken is
         // for a content the driver holds: it becomes its let-go.
         for command in std::mem::take(&mut self.commands) {
@@ -1037,6 +1141,12 @@ impl ServerSession {
             let held = self.pictures.values().filter(|p| p.state.holds()).count();
             debug_assert_eq!(self.unsettled, unsettled, "unsettled counter");
             debug_assert_eq!(self.held, held, "held counter");
+            let tombs = self
+                .pictures
+                .values()
+                .filter(|p| matches!(p.state, State::Tomb { .. }))
+                .count();
+            debug_assert_eq!(self.tombs, tombs, "tomb counter");
             debug_assert!(self.held <= self.limits.uploads, "held over the limit");
         }
     }

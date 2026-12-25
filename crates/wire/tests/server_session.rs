@@ -6,8 +6,8 @@ use common::{
     Archive, Counter, Kind, Logged, Server, encode, hello, joined, messages, upload_header,
 };
 use spiegelbild_wire::{
-    Answer, Began, Command, Filed, Finished, Found, Hash, Hello, Limits, Message, Offer, Offered,
-    Outcome, ProtocolError, Reason, Receipt, Refusal, VERSION, Want, Welcome, Wrote,
+    Answer, Began, Command, Filed, Finished, Found, GivenUp, Hash, Hello, Limits, Message, Offer,
+    Offered, Outcome, ProtocolError, Reason, Receipt, Refusal, VERSION, Want, Welcome, Wrote,
 };
 
 // Pictures, messages and commands, short.
@@ -73,11 +73,12 @@ fn look_up(picture: u64, n: u8, size: u64) -> Command {
     }
 }
 
-fn begin(picture: u64, n: u8, size: u64) -> Command {
+fn begin(picture: u64, n: u8, size: u64, stream: u64) -> Command {
     Command::Begin {
         picture,
         hash: hash(n),
         size,
+        stream,
     }
 }
 
@@ -215,7 +216,7 @@ fn a_new_picture_is_wanted_from_0_sent_finished_archived_and_receipted() {
         joined(&server.log),
         vec![
             c(look_up(0, 3, 1000)),
-            c(begin(0, 3, 1000)),
+            c(begin(0, 3, 1000, 7)),
             write(0, &data),
             c(finish(0)),
             c(archive(0, 3)),
@@ -311,7 +312,9 @@ fn receipts_that_become_ready_together_go_out_in_one_message() {
         store.store(hash(n), &content(n, 10));
     }
     let mut server = welcomed(Limits::default(), store);
+    server.hold.insert(Kind::Archive);
     server.send(&offer(0, (1..=3).map(|n| offered(n, 10)).collect()));
+    server.release_all_at_once();
     assert_eq!(
         after_welcome(&server),
         vec![want(0, vec![Answer::Stored; 3]), receipt(vec![0, 1, 2])]
@@ -347,7 +350,7 @@ fn a_hash_mismatch_gives_refusal_1_and_no_archive_command() {
     server.upload_whole(4, 0, 0, &data);
     assert_eq!(
         server.commands(),
-        vec![look_up(0, 3, 100), begin(0, 3, 100), finish(0)]
+        vec![look_up(0, 3, 100), begin(0, 3, 100, 4), finish(0)]
     );
     assert_eq!(
         after_welcome(&server),
@@ -388,7 +391,7 @@ fn a_begin_at_another_offset_lets_go_stops_the_stream_and_refuses_3() {
     server.upload_whole(5, 0, 0, &data);
     assert_eq!(
         server.commands(),
-        vec![look_up(0, 3, 100), begin(0, 3, 100), let_go(0), stop(5)]
+        vec![look_up(0, 3, 100), begin(0, 3, 100, 5), let_go(0), stop(5)]
     );
     assert_eq!(
         after_welcome(&server),
@@ -405,7 +408,7 @@ fn a_begin_that_finds_the_content_busy_stops_the_stream_and_refuses_3() {
     server.upload_whole(5, 0, 0, &data);
     assert_eq!(
         server.commands(),
-        vec![look_up(0, 3, 100), begin(0, 3, 100), stop(5)]
+        vec![look_up(0, 3, 100), begin(0, 3, 100, 5), stop(5)]
     );
     assert_eq!(
         after_welcome(&server),
@@ -420,7 +423,12 @@ fn a_begin_that_finds_the_content_stored_stops_the_stream_and_archives_it() {
     server.upload_whole(5, 0, 0, &data);
     assert_eq!(
         server.commands(),
-        vec![look_up(0, 3, 100), begin(0, 3, 100), stop(5), archive(0, 3)]
+        vec![
+            look_up(0, 3, 100),
+            begin(0, 3, 100, 5),
+            stop(5),
+            archive(0, 3)
+        ]
     );
     assert_eq!(
         after_welcome(&server),
@@ -437,7 +445,7 @@ fn a_begin_that_failed_stops_the_stream_and_refuses_4() {
     server.upload_whole(5, 0, 0, &data);
     assert_eq!(
         server.commands(),
-        vec![look_up(0, 3, 100), begin(0, 3, 100), stop(5)]
+        vec![look_up(0, 3, 100), begin(0, 3, 100, 5), stop(5)]
     );
     assert_eq!(
         after_welcome(&server),
@@ -457,7 +465,7 @@ fn more_bytes_than_the_content_has_are_an_error_and_the_content_is_let_go() {
         server.log,
         vec![
             c(look_up(0, 3, 10)),
-            c(begin(0, 3, 10)),
+            c(begin(0, 3, 10, 1)),
             write(0, &data[..8]),
             c(let_go(0)),
             c(end(ProtocolError::ContentTooLong { picture: 0 })),
@@ -474,7 +482,7 @@ fn a_stream_that_ends_short_lets_go_says_nothing_and_is_asked_for_from_there_aga
     server.upload_whole(1, 0, 0, &data[..5]);
     assert_eq!(
         server.commands(),
-        vec![look_up(0, 3, 10), begin(0, 3, 10), let_go(0)]
+        vec![look_up(0, 3, 10), begin(0, 3, 10, 1), let_go(0)]
     );
     assert_eq!(after_welcome(&server), vec![want(0, vec![send(0)])]);
     assert_eq!(server.archive.received(hash(3)), &data[..5]);
@@ -497,7 +505,7 @@ fn a_write_or_finish_that_failed_refuses_4() {
         server.log,
         vec![
             c(look_up(0, 3, 10)),
-            c(begin(0, 3, 10)),
+            c(begin(0, 3, 10, 1)),
             write(0, &data),
             c(let_go(0)),
             c(stop(1)),
@@ -515,7 +523,7 @@ fn a_write_or_finish_that_failed_refuses_4() {
     server.upload_whole(1, 0, 0, &data);
     assert_eq!(
         server.commands(),
-        vec![look_up(0, 3, 10), begin(0, 3, 10), finish(0)]
+        vec![look_up(0, 3, 10), begin(0, 3, 10, 1), finish(0)]
     );
     assert_eq!(
         after_welcome(&server),
@@ -582,7 +590,7 @@ fn an_upload_for_a_picture_not_wanted_unknown_or_already_uploading_is_an_error()
         server.commands(),
         vec![
             look_up(0, 3, 10),
-            begin(0, 3, 10),
+            begin(0, 3, 10, 0),
             let_go(0),
             end(ProtocolError::UnexpectedUpload { picture: 0 })
         ]
@@ -633,7 +641,7 @@ fn results_for_a_picture_whose_stream_was_reset_meanwhile_give_no_second_command
     server.release_all();
     assert_eq!(
         server.commands(),
-        vec![look_up(0, 3, 10), begin(0, 3, 10), let_go(0)]
+        vec![look_up(0, 3, 10), begin(0, 3, 10, 5), let_go(0)]
     );
     assert!(!server.archive.held(hash(3)));
 
@@ -645,7 +653,10 @@ fn results_for_a_picture_whose_stream_was_reset_meanwhile_give_no_second_command
     server.reset(5);
     server.archive.store(hash(3), &data);
     server.release_all();
-    assert_eq!(server.commands(), vec![look_up(0, 3, 10), begin(0, 3, 10)]);
+    assert_eq!(
+        server.commands(),
+        vec![look_up(0, 3, 10), begin(0, 3, 10, 5)]
+    );
 
     // A write unanswered at the reset: let go once it is answered, no finish.
     let (mut server, data) = wanting_three(10);
@@ -653,13 +664,16 @@ fn results_for_a_picture_whose_stream_was_reset_meanwhile_give_no_second_command
     server.open(5);
     server.upload(5, &bytes);
     server.reset(5);
-    assert_eq!(server.commands(), vec![look_up(0, 3, 10), begin(0, 3, 10)]);
+    assert_eq!(
+        server.commands(),
+        vec![look_up(0, 3, 10), begin(0, 3, 10, 5)]
+    );
     server.release_all();
     assert_eq!(
         joined(&server.log),
         vec![
             c(look_up(0, 3, 10)),
-            c(begin(0, 3, 10)),
+            c(begin(0, 3, 10, 5)),
             write(0, &data),
             c(let_go(0))
         ]
@@ -675,7 +689,7 @@ fn results_for_a_picture_whose_stream_was_reset_meanwhile_give_no_second_command
     server.reset(5);
     assert_eq!(
         server.commands(),
-        vec![look_up(0, 3, 10), begin(0, 3, 10), let_go(0)]
+        vec![look_up(0, 3, 10), begin(0, 3, 10, 5), let_go(0)]
     );
     // And the server says nothing about any of them.
     assert_eq!(after_welcome(&server), vec![want(0, vec![send(0)])]);
@@ -690,12 +704,15 @@ fn no_content_byte_is_taken_while_begin_or_a_write_is_unanswered() {
     let mut bytes = upload_header(0, 0);
     bytes.extend_from_slice(&data[..4]);
     server.upload(1, &bytes);
-    assert_eq!(server.log, vec![c(look_up(0, 3, 10)), c(begin(0, 3, 10))]);
+    assert_eq!(
+        server.log,
+        vec![c(look_up(0, 3, 10)), c(begin(0, 3, 10, 1))]
+    );
     // Begin answered: the bytes held back are taken.
     server.release_one();
     let written = vec![
         c(look_up(0, 3, 10)),
-        c(begin(0, 3, 10)),
+        c(begin(0, 3, 10, 1)),
         write(0, &data[..4]),
     ];
     assert_eq!(server.log, written);
@@ -866,15 +883,15 @@ fn the_driver_holds_at_most_the_upload_limit_of_contents_and_a_begin_waits_its_t
     // Picture 0 begun, then given up while its begin is unanswered.
     server.open(0);
     server.upload(0, &upload_header(0, 0));
-    assert_eq!(server.commands()[3..], [begin(0, 1, 10)]);
+    assert_eq!(server.commands()[3..], [begin(0, 1, 10, 0)]);
     server.reset(0);
     server.give_up(0);
-    assert_eq!(server.commands()[3..], [begin(0, 1, 10)]);
+    assert_eq!(server.commands()[3..], [begin(0, 1, 10, 0)]);
     // Picture 1's begin waits: the driver may be about to hold picture 0's
     // content.
     server.open(1);
     server.upload(1, &upload_header(1, 0));
-    assert_eq!(server.commands()[3..], [begin(0, 1, 10)]);
+    assert_eq!(server.commands()[3..], [begin(0, 1, 10, 0)]);
     assert_eq!(server.ended, None);
     // Picture 2 too, behind it.
     server.open(2);
@@ -884,7 +901,7 @@ fn the_driver_holds_at_most_the_upload_limit_of_contents_and_a_begin_waits_its_t
     server.release_one();
     assert_eq!(
         server.commands()[3..],
-        [begin(0, 1, 10), let_go(0), begin(1, 2, 10)]
+        [begin(0, 1, 10, 0), let_go(0), begin(1, 2, 10, 1)]
     );
     // Picture 1 sent and finished: picture 2 begins.
     server.release_one();
@@ -892,7 +909,7 @@ fn the_driver_holds_at_most_the_upload_limit_of_contents_and_a_begin_waits_its_t
     server.end(1);
     assert_eq!(
         server.commands()[6..],
-        [finish(1), archive(1, 2), begin(2, 3, 10)]
+        [finish(1), archive(1, 2), begin(2, 3, 10, 2)]
     );
     server.release_one();
     server.upload(2, &content(3, 10));
@@ -1177,7 +1194,7 @@ fn a_finish_not_yet_taken_when_the_connection_goes_becomes_a_let_go() {
     let mut session = spiegelbild_wire::ServerSession::new(Limits::default());
     let mut bytes = hello();
     bytes.extend(encode(&offer(0, vec![offered(3, 4)])));
-    session.control_bytes(&bytes);
+    session.control_bytes(&mut &bytes[..]);
     assert_eq!(session.next_command(), Some(look_up(0, 3, 4)));
     session.answer(0, Outcome::Found(Found::Received(0)));
     session.upload_open(0);
@@ -1185,7 +1202,7 @@ fn a_finish_not_yet_taken_when_the_connection_goes_becomes_a_let_go() {
     upload.extend_from_slice(b"abcd");
     let mut input = &upload[..];
     assert_eq!(session.upload_bytes(0, &mut input), None);
-    assert_eq!(session.next_command(), Some(begin(0, 3, 4)));
+    assert_eq!(session.next_command(), Some(begin(0, 3, 4, 0)));
     session.answer(0, Outcome::Began(Began::Ready(0)));
     let write = session.upload_bytes(0, &mut input).expect("a write");
     assert_eq!(write.bytes, b"abcd");
@@ -1205,13 +1222,13 @@ fn a_picture_that_waits_to_be_let_go_takes_only_the_answer_it_waits_for() {
     let mut session = spiegelbild_wire::ServerSession::new(Limits::default());
     let mut bytes = hello();
     bytes.extend(encode(&offer(0, vec![offered(3, 4)])));
-    session.control_bytes(&bytes);
+    session.control_bytes(&mut &bytes[..]);
     session.next_command();
     session.answer(0, Outcome::Found(Found::Received(0)));
     session.upload_open(0);
     let mut input = &upload_header(0, 0)[..];
     session.upload_bytes(0, &mut input);
-    assert_eq!(session.next_command(), Some(begin(0, 3, 4)));
+    assert_eq!(session.next_command(), Some(begin(0, 3, 4, 0)));
     session.upload_reset(0);
     // An answer of another kind: a driver's mistake, ignored.
     session.answer(0, Outcome::Wrote(Wrote::Ok));
@@ -1244,6 +1261,144 @@ fn a_receipt_is_cut_so_that_it_fits_the_limit_of_a_frame() {
         }
     }
     assert_eq!(receipted, (0..100).collect::<Vec<u64>>());
+}
+
+#[test]
+fn a_flood_of_given_ups_stops_the_reading_of_control_bytes_until_answers_come() {
+    let limits = Limits {
+        unsettled: 4,
+        offer: 4,
+        ..Limits::default()
+    };
+    let mut server = welcomed(limits, Archive::new());
+    server.hold.insert(Kind::LookUp);
+    let four = |first: u64| offer(first, (0..4).map(|n| offered(n, 10)).collect());
+    let give_up = |pictures: std::ops::Range<u64>| {
+        pictures.map(|picture| Message::GivenUp(GivenUp { picture }))
+    };
+    // The driver holds four look-ups.
+    server.send(&four(0));
+    assert_eq!(server.held(), 4);
+    // In one input: their GivenUps, and more Offers and GivenUps.
+    let mut flood: Vec<Message> = give_up(0..4).collect();
+    for round in 1..10 {
+        flood.push(four(4 * round));
+        flood.extend(give_up(4 * round..4 * round + 4));
+    }
+    server.send_all(&flood);
+    // Four look-ups with the driver for pictures given up: reading stops.
+    assert!(server.control_untaken() > 0);
+    assert_eq!(server.commands().len(), 4);
+    assert_eq!(after_welcome(&server), vec![want(0, vec![Answer::Busy; 4])]);
+    // One answer: reading goes on. The look-ups of the pictures given up in
+    // the same input are never commanded.
+    server.release_one();
+    assert_eq!(server.control_untaken(), 0);
+    assert_eq!(server.ended, None);
+    assert_eq!(server.commands().len(), 4);
+    let mut wants = vec![want(0, vec![Answer::Busy; 4])];
+    for round in 1..10 {
+        wants.push(want(4 * round, vec![Answer::Busy; 4]));
+    }
+    assert_eq!(after_welcome(&server), wants);
+    // The device keeps to the limit: it may offer four more.
+    server.send(&four(40));
+    assert_eq!(server.ended, None);
+    assert_eq!(server.held(), 7);
+}
+
+#[test]
+fn offers_that_wait_for_their_want_behind_a_slow_look_up_hold_the_reading_back() {
+    // Seen in the seeded test (seed 162): a device that gives up what it
+    // offered keeps to its limit, and its Offers wait for their Wants, in
+    // order, behind one whose look-up is slow. Their number is bounded by
+    // holding the reading back, not by an error.
+    let limits = Limits {
+        unsettled: 2,
+        ..Limits::default()
+    };
+    let mut server = welcomed(limits, Archive::new());
+    server.hold.insert(Kind::LookUp);
+    server.send(&offer(0, vec![offered(1, 10)]));
+    let mut flood = Vec::new();
+    for first in 1..10 {
+        flood.push(offer(first, vec![offered(2, 10)]));
+        flood.push(Message::GivenUp(GivenUp { picture: first }));
+    }
+    server.send_all(&flood);
+    assert_eq!(server.ended, None);
+    assert!(server.control_untaken() > 0);
+    assert_eq!(after_welcome(&server), vec![]);
+    server.release_all();
+    assert_eq!(server.ended, None);
+    assert_eq!(server.control_untaken(), 0);
+    let mut wants = vec![want(0, vec![send(0)])];
+    wants.extend((1..10).map(|first| want(first, vec![Answer::Busy])));
+    assert_eq!(after_welcome(&server), wants);
+}
+
+#[test]
+fn a_given_up_that_follows_in_the_same_input_takes_back_what_was_queued() {
+    // [Offer, GivenUp]: the look-up is never commanded.
+    let mut server = welcomed(Limits::default(), Archive::new());
+    server.send_all(&[
+        offer(0, vec![offered(1, 10)]),
+        Message::GivenUp(GivenUp { picture: 0 }),
+    ]);
+    assert_eq!(server.commands(), vec![]);
+    assert_eq!(after_welcome(&server), vec![want(0, vec![Answer::Busy])]);
+
+    // [GivenUp(a), GivenUp(b)] while b's begin is held back: a's let-go
+    // lets b begin, and b's GivenUp takes that begin back.
+    let limits = Limits {
+        uploads: 1,
+        ..Limits::default()
+    };
+    let mut server = welcomed(limits, Archive::new());
+    server.send(&offer(0, vec![offered(1, 10), offered(2, 10)]));
+    server.open(0);
+    server.upload(0, &upload_header(0, 0));
+    server.open(1);
+    server.upload(1, &upload_header(1, 0));
+    assert_eq!(server.commands()[2..], [begin(0, 1, 10, 0)]);
+    server.send_all(&[
+        Message::GivenUp(GivenUp { picture: 0 }),
+        Message::GivenUp(GivenUp { picture: 1 }),
+    ]);
+    assert_eq!(server.commands()[3..], [stop(0), let_go(0), stop(1)]);
+}
+
+#[test]
+fn a_held_back_begin_names_its_stream_so_that_its_bytes_go_on() {
+    let limits = Limits {
+        uploads: 1,
+        ..Limits::default()
+    };
+    let mut store = Archive::new();
+    store.expect(hash(1), &content(1, 10));
+    store.expect(hash(2), &content(2, 10));
+    let mut server = welcomed(limits, store);
+    server.hold.insert(Kind::Begin);
+    server.send(&offer(0, vec![offered(1, 10), offered(2, 10)]));
+    // Both uploads whole, in one piece each; picture 1's begin is held back.
+    server.upload_whole(3, 0, 0, &content(1, 10));
+    server.upload_whole(4, 1, 0, &content(2, 10));
+    assert_eq!(server.commands()[2..], [begin(0, 1, 10, 3)]);
+    assert_eq!(server.upload_untaken(), 20);
+    server.release_one();
+    // Picture 0 went through; picture 1's begin names its stream.
+    assert_eq!(server.commands().last(), Some(&begin(1, 2, 10, 4)));
+    assert_eq!(server.upload_untaken(), 10);
+    server.release_one();
+    assert_eq!(server.upload_untaken(), 0);
+    assert_eq!(
+        after_welcome(&server),
+        vec![
+            want(0, vec![send(0), send(0)]),
+            receipt(vec![0]),
+            receipt(vec![1])
+        ]
+    );
 }
 
 // 10.
@@ -1432,14 +1587,28 @@ fn device_view(server: &Server) -> (BTreeMap<u64, Answer>, BTreeSet<u64>) {
     (answers, ended)
 }
 
-/// One run from `seed`: a paired device that mostly keeps to the protocol
-/// by its own count, now and then does not (a wrong `first`, a GivenUp for
-/// a number never offered, garbage, a header for a picture not wanted, a
-/// changed byte, a byte too many), and resets and gives up at will; and an
-/// archive that answers everything late and in any order. The driver
-/// checks the machine's promises after every step (see `common::Monitor`);
-/// the machine checks its counters against a recount after every input.
-/// Gives the number of steps taken before the session ended.
+/// A stream of the pretend device: its id, picture and the bytes not yet
+/// sent.
+struct Sending {
+    id: u64,
+    picture: u64,
+    bytes: Vec<u8>,
+}
+
+/// One run from `seed`: a paired device that keeps to the protocol by its
+/// own count (an upload is open from its opening until its picture ends by
+/// Receipt, Refusal, busy or its own GivenUp; never more than the limit
+/// open), and now and then makes a wrong move on purpose (a wrong `first`,
+/// a GivenUp for a number never offered, garbage, a header for a picture
+/// not wanted, a byte too many). It gives up at will, with or without a
+/// reset, sends several messages in one piece, and sometimes lets a header
+/// or a reset arrive after its GivenUp. The archive answers everything
+/// late and in any order. The driver keeps to the machine's doc and checks
+/// its promises after every input (see `common::Monitor`); the machine
+/// checks its counters against a recount. A protocol error may only follow
+/// a wrong move. A run without one ends with everything sent: then no byte
+/// may wait untaken, and every upload has ended, been let go or been given
+/// up. Gives the number of steps.
 fn hostile_run(seed: u64) -> usize {
     let limits = Limits {
         frame_body: 400,
@@ -1479,37 +1648,53 @@ fn hostile_run(seed: u64) -> usize {
     server.control(&hello());
     let mut next = 0u64;
     let mut pictures: Vec<u8> = Vec::new();
-    let mut given_up = BTreeSet::new();
-    let mut uploaded = BTreeSet::new();
-    // The device's open streams: id, picture, bytes not yet sent.
-    let mut streams: Vec<(u64, u64, Vec<u8>)> = Vec::new();
+    let mut given_up: BTreeSet<u64> = BTreeSet::new();
+    // Pictures the device opened an upload for, and those whose upload it
+    // counts as open.
+    let mut uploaded: BTreeSet<u64> = BTreeSet::new();
+    let mut open: BTreeSet<u64> = BTreeSet::new();
+    let mut sending: Vec<Sending> = Vec::new();
+    // Streams of pictures given up whose header or reset is still on the way.
+    let mut late: Vec<Sending> = Vec::new();
+    // Pictures whose upload the device reset without saying so yet.
+    let mut silent: Vec<u64> = Vec::new();
     let mut stream_id = 0u64;
+    let mut wrong = false;
     let mut steps = 0;
-    let rare = |counter: &mut Counter| counter.next() % 40 == 0;
-    while steps < 150 && server.ended.is_none() {
+    let mut garbled = false;
+    let rare = |counter: &mut Counter| counter.next() % 100 == 0;
+    while steps < 150 {
         steps += 1;
         let (answers, ended) = device_view(&server);
-        // Streams the server stopped are no longer the device's.
-        let stopped: BTreeSet<u64> = server
-            .commands()
-            .iter()
-            .filter_map(|c| match c {
-                Command::StopReading { stream } => Some(*stream),
-                _ => None,
-            })
-            .collect();
-        streams.retain(|(id, _, _)| !stopped.contains(id));
+        open.retain(|n| !ended.contains(n) && !given_up.contains(n));
         let unsettled = (0..next)
             .filter(|n| !ended.contains(n) && !given_up.contains(n))
             .count();
-        match counter.next() % 16 {
+        // A GivenUp, with or without a reset of its stream, which may come late.
+        let give_up_now = |picture: u64,
+                           counter: &mut Counter,
+                           sending: &mut Vec<Sending>,
+                           late: &mut Vec<Sending>,
+                           server: &mut Server| {
+            if let Some(at) = sending.iter().position(|s| s.picture == picture) {
+                let stream = sending.remove(at);
+                match counter.next() % 3 {
+                    0 => server.reset(stream.id),
+                    1 if late.len() < limits.uploads => late.push(stream),
+                    _ => {}
+                }
+            }
+        };
+        match counter.next() % 18 {
             0 | 1 => {
                 let room = limits.unsettled - unsettled;
-                if room == 0 && !rare(&mut counter) {
+                let over = room == 0;
+                if over && !rare(&mut counter) {
                     continue;
                 }
                 let k = 1 + counter.next() % (room.clamp(1, 3) as u64);
                 let first = if rare(&mut counter) { next + 1 } else { next };
+                wrong |= over || first != next;
                 let mut batch = Vec::new();
                 for _ in 0..k {
                     let n = (counter.next() % 6) as u8;
@@ -1520,24 +1705,42 @@ fn hostile_run(seed: u64) -> usize {
                         ..offered(n, size(n))
                     });
                 }
-                server.send(&offer(first, batch));
+                let mut messages = vec![offer(first, batch)];
+                // Now and then the Offer and GivenUps in one piece.
+                if counter.next() % 4 == 0 {
+                    let picture = counter.next() % (next + k);
+                    if !given_up.contains(&picture) {
+                        given_up.insert(picture);
+                        messages.push(Message::GivenUp(GivenUp { picture }));
+                    }
+                }
+                server.send_all(&messages);
                 next += k;
             }
-            2 => {
-                let picture = if rare(&mut counter) || next == 0 {
-                    next
-                } else {
-                    counter.next() % next
-                };
-                if picture < next || rare(&mut counter) {
+            2 | 3 => {
+                // GivenUps for one to three pictures, in one piece.
+                let mut messages = Vec::new();
+                for _ in 0..1 + counter.next() % 3 {
+                    let picture = if rare(&mut counter) {
+                        wrong = true;
+                        next
+                    } else if next == 0 {
+                        continue;
+                    } else {
+                        counter.next() % next
+                    };
                     given_up.insert(picture);
-                    server.give_up(picture);
+                    give_up_now(picture, &mut counter, &mut sending, &mut late, &mut server);
+                    messages.push(Message::GivenUp(GivenUp { picture }));
                 }
+                server.send_all(&messages);
             }
-            3 => {
+            4 => {
                 if rare(&mut counter) {
                     let garbage: Vec<u8> =
                         (0..counter.next() % 6).map(|_| counter.byte()).collect();
+                    wrong = true;
+                    garbled = true;
                     server.control(&garbage);
                     // What the server reads after garbage is not known to
                     // the device (a half frame swallows what follows): the
@@ -1545,8 +1748,8 @@ fn hostile_run(seed: u64) -> usize {
                     break;
                 }
             }
-            4 | 5 => {
-                if streams.len() >= limits.uploads {
+            5 | 6 => {
+                if open.len() >= limits.uploads {
                     continue;
                 }
                 let wanted: Vec<u64> = answers
@@ -1559,15 +1762,15 @@ fn hostile_run(seed: u64) -> usize {
                     })
                     .map(|(n, _)| *n)
                     .collect();
-                let picture = if rare(&mut counter) && next > 0 {
-                    counter.next() % next
+                let picture = if rare(&mut counter) {
+                    wrong = true;
+                    counter.next() % (next + 2)
                 } else if let Some(&n) = wanted.get(counter.next() as usize % wanted.len().max(1)) {
                     n
                 } else {
                     continue;
                 };
-                uploaded.insert(picture);
-                let n = pictures[picture as usize];
+                let n = pictures.get(picture as usize).copied().unwrap_or(0);
                 let from = match answers.get(&picture) {
                     Some(Answer::Send { from }) => *from,
                     _ => 0,
@@ -1581,53 +1784,110 @@ fn hostile_run(seed: u64) -> usize {
                     bytes[at] ^= 1;
                 }
                 if rare(&mut counter) {
+                    wrong = true;
                     bytes.push(7);
                 }
+                uploaded.insert(picture);
+                open.insert(picture);
                 server.open(stream_id);
-                streams.push((stream_id, picture, bytes));
+                sending.push(Sending {
+                    id: stream_id,
+                    picture,
+                    bytes,
+                });
                 stream_id += 1;
             }
-            6..=8 => {
-                if streams.is_empty() {
+            7..=9 => {
+                if sending.is_empty() {
                     continue;
                 }
-                let at = counter.next() as usize % streams.len();
+                let at = counter.next() as usize % sending.len();
                 let len = (1 + counter.next() % 6) as usize;
-                let (id, _, bytes) = &mut streams[at];
-                let piece: Vec<u8> = bytes.drain(..len.min(bytes.len())).collect();
-                let id = *id;
+                let stream = &mut sending[at];
+                let piece: Vec<u8> = stream.bytes.drain(..len.min(stream.bytes.len())).collect();
+                let id = stream.id;
                 server.upload(id, &piece);
             }
-            9 | 10 => {
-                if streams.is_empty() {
+            10 | 11 => {
+                if sending.is_empty() {
                     continue;
                 }
-                let at = counter.next() as usize % streams.len();
-                let all_sent = streams[at].2.is_empty();
-                let (id, picture, _) = streams.remove(at);
-                if all_sent && counter.next() % 3 != 0 {
-                    server.end(id);
+                let at = counter.next() as usize % sending.len();
+                if sending[at].bytes.is_empty() && counter.next() % 3 != 0 {
+                    let stream = sending.remove(at);
+                    server.end(stream.id);
                 } else {
                     // The device gives up: it resets, and mostly says so.
+                    let stream = sending.remove(at);
+                    server.reset(stream.id);
                     if counter.next() % 4 != 0 {
-                        server.reset(id);
-                    }
-                    if counter.next() % 4 != 0 {
-                        given_up.insert(picture);
-                        server.give_up(picture);
+                        given_up.insert(stream.picture);
+                        server.give_up(stream.picture);
+                    } else {
+                        silent.push(stream.picture);
                     }
                 }
             }
-            11..=14 => {
+            12 => {
+                // What was on the way for a picture given up arrives.
+                if late.is_empty() {
+                    continue;
+                }
+                let mut stream = late.remove(counter.next() as usize % late.len());
+                if counter.next() % 2 == 0 {
+                    let piece: Vec<u8> = stream.bytes.drain(..stream.bytes.len().min(4)).collect();
+                    server.upload(stream.id, &piece);
+                }
+                server.reset(stream.id);
+            }
+            13..=16 => {
                 if server.held() > 0 {
                     let at = counter.next() as usize % server.held();
                     server.release_nth(at);
                 }
             }
             _ => {
-                if counter.next() % 30 == 0 {
+                if counter.next() % 100 == 0 {
                     break;
                 }
+            }
+        }
+        if let Some(error) = &server.ended {
+            assert!(wrong, "seed {seed}: {error:?} without a wrong move");
+            break;
+        }
+    }
+    if server.ended.is_none() && !garbled {
+        // Everything sent and ended; everything answered.
+        for stream in std::mem::take(&mut sending) {
+            server.upload(stream.id, &stream.bytes);
+            server.end(stream.id);
+        }
+        for stream in std::mem::take(&mut late) {
+            server.reset(stream.id);
+        }
+        // A device that reset an upload gives the picture up in the end.
+        let silent: Vec<Message> = silent
+            .iter()
+            .filter(|picture| given_up.insert(**picture))
+            .map(|&picture| Message::GivenUp(GivenUp { picture }))
+            .collect();
+        server.send_all(&silent);
+        server.release_all();
+        if let Some(error) = &server.ended {
+            assert!(wrong, "seed {seed}: {error:?} without a wrong move");
+        } else {
+            assert_eq!(server.control_untaken(), 0, "seed {seed}: control stalled");
+            assert_eq!(server.upload_untaken(), 0, "seed {seed}: an upload stalled");
+            let (_, ended) = device_view(&server);
+            let commands = server.commands();
+            for picture in &uploaded {
+                assert!(
+                    given_up.contains(picture)
+                        || ended.contains(picture)
+                        || commands.contains(&Command::LetGo { picture: *picture }),
+                    "seed {seed}: the upload of picture {picture} did not end"
+                );
             }
         }
     }

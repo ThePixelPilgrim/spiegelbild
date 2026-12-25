@@ -148,6 +148,7 @@ impl Archive {
                 picture,
                 hash,
                 size,
+                ..
             } => Some(self.begin(*picture, *hash, *size)),
             Command::Finish { picture } => Some(self.finish(*picture)),
             Command::Archive {
@@ -318,13 +319,14 @@ struct Pending {
 struct Opened {
     next: u64,
     size: u64,
+    /// Its finish or let-go was given.
     closed: bool,
 }
 
 /// What the driver checks of the machine as it goes. A breach panics.
 #[derive(Debug, Default)]
 struct Monitor {
-    uploads: usize,
+    limits: Limits,
     /// The command or write unanswered per picture.
     outstanding: BTreeMap<u64, Kind>,
     /// The size each picture's begin named.
@@ -332,13 +334,24 @@ struct Monitor {
     opened: BTreeMap<u64, Opened>,
     let_go: BTreeSet<u64>,
     archived: BTreeSet<u64>,
+    /// Pictures whose GivenUp the machine has read: nothing but one
+    /// let-go may be commanded for them.
     given_up: BTreeSet<u64>,
+    /// The same, once the outputs of the input that read the GivenUp are
+    /// taken: no Receipt or Refusal may come for them.
+    given_up_told: BTreeSet<u64>,
     receipted: BTreeSet<u64>,
     decoder: Option<Decoder>,
     read: usize,
 }
 
 impl Monitor {
+    /// The most commands queued plus commands and writes unanswered, as the
+    /// machine's doc states it.
+    fn bound(&self) -> usize {
+        2 * self.limits.unsettled + 4 * self.limits.uploads + 1
+    }
+
     fn commanded(&mut self, command: &Command) {
         let picture = match command {
             Command::LookUp { picture, .. }
@@ -351,6 +364,10 @@ impl Monitor {
         assert!(
             !self.let_go.contains(&picture),
             "{command:?} after the let-go of picture {picture}"
+        );
+        assert!(
+            !self.given_up.contains(&picture) || matches!(command, Command::LetGo { .. }),
+            "{command:?} after picture {picture} was given up"
         );
         assert!(
             !self.outstanding.contains_key(&picture),
@@ -397,6 +414,10 @@ impl Monitor {
     fn wrote(&mut self, picture: u64, len: usize) {
         assert!(!self.let_go.contains(&picture), "a write after the let-go");
         assert!(
+            !self.given_up.contains(&picture),
+            "a write after picture {picture} was given up"
+        );
+        assert!(
             !self.outstanding.contains_key(&picture),
             "a write while another is unanswered"
         );
@@ -432,18 +453,27 @@ impl Monitor {
         self.check_held();
     }
 
-    /// Contents open and begins unanswered, together.
+    /// Contents open, begins unanswered and finishes unanswered, together.
     fn check_held(&self) {
         let open = self.opened.values().filter(|o| !o.closed).count();
-        let beginning = self
+        let out = self
             .outstanding
             .values()
-            .filter(|&&k| k == Kind::Begin)
+            .filter(|&&k| k == Kind::Begin || k == Kind::Finish)
             .count();
         assert!(
-            open + beginning <= self.uploads,
-            "{open} contents open and {beginning} begun, limit {}",
-            self.uploads
+            open + out <= self.limits.uploads,
+            "{open} contents open and {out} begun or finishing, limit {}",
+            self.limits.uploads
+        );
+    }
+
+    fn check_bound(&self, queued: usize) {
+        assert!(
+            queued + self.outstanding.len() <= self.bound(),
+            "{queued} commands queued and {} unanswered, bound {}",
+            self.outstanding.len(),
+            self.bound()
         );
     }
 
@@ -453,30 +483,81 @@ impl Monitor {
             .get_or_insert_with(|| Decoder::new(Limits::default()));
         let mut input = &sent[self.read..];
         while let Some(message) = decoder.next_message(&mut input).unwrap() {
-            if let Message::Receipt(receipt) = message {
-                for picture in receipt.pictures {
-                    assert!(
-                        self.archived.contains(&picture),
-                        "a Receipt for {picture}, not archived"
-                    );
-                    assert!(
-                        !self.given_up.contains(&picture),
-                        "a Receipt for {picture}, given up"
-                    );
-                    assert!(self.receipted.insert(picture), "a second Receipt");
+            match message {
+                Message::Receipt(receipt) => {
+                    for picture in receipt.pictures {
+                        assert!(
+                            self.archived.contains(&picture),
+                            "a Receipt for {picture}, not archived"
+                        );
+                        assert!(
+                            !self.given_up_told.contains(&picture),
+                            "a Receipt for {picture}, given up"
+                        );
+                        assert!(self.receipted.insert(picture), "a second Receipt");
+                    }
                 }
+                Message::Refusal(refusal) => assert!(
+                    !self.given_up_told.contains(&refusal.picture),
+                    "a Refusal for {}, given up",
+                    refusal.picture
+                ),
+                _ => {}
             }
         }
         self.read = sent.len();
     }
 }
 
-/// A driver of the server machine on the scripted archive. It answers each
-/// command at once, unless its kind is in `hold`; then it waits until a
-/// test releases it. Bytes of an upload stream the machine does not take
-/// yet are held back, as the transport would, and handed in again; the end
-/// of a stream is handed in once all its bytes are taken. It checks the
-/// machine's promises to a driver as it goes, and panics on a breach.
+/// Work the driver has before it: one input to the machine each.
+#[derive(Debug)]
+enum Work {
+    /// Carry out a command or write and give its answer.
+    Answer(Held),
+    /// Hand in the bytes of a stream not yet taken.
+    FeedStream(u64),
+    /// Hand in the control bytes not yet taken.
+    FeedControl,
+}
+
+/// A command or write that waits for its answer.
+#[derive(Debug)]
+enum Held {
+    Command(Command),
+    Write {
+        picture: u64,
+        bytes: Vec<u8>,
+        stream: u64,
+    },
+}
+
+impl Held {
+    fn kind(&self) -> Option<Kind> {
+        match self {
+            Held::Command(Command::LookUp { .. }) => Some(Kind::LookUp),
+            Held::Command(Command::Begin { .. }) => Some(Kind::Begin),
+            Held::Command(Command::Finish { .. }) => Some(Kind::Finish),
+            Held::Command(Command::Archive { .. }) => Some(Kind::Archive),
+            Held::Write { .. } => Some(Kind::Write),
+            Held::Command(_) => None,
+        }
+    }
+}
+
+/// A driver of the server machine on the scripted archive, which keeps to
+/// the machine's doc and to nothing more:
+/// - after every input it takes every output;
+/// - it answers each command at once, unless its kind is in `hold`; then it
+///   waits until a test releases it, in any order;
+/// - bytes of a stream the machine did not take are handed in again only
+///   when new bytes come for the stream, after the answer to a `Begin`
+///   naming the stream, or after the answer to a write of the stream; the
+///   end of a stream once all its bytes are taken;
+/// - control bytes the machine did not take are handed in again only when
+///   new ones come or after an answer.
+///
+/// It checks the machine's promises to a driver as it goes, and panics on a
+/// breach (see `Monitor`).
 pub struct Server {
     pub session: ServerSession,
     pub archive: Archive,
@@ -484,8 +565,14 @@ pub struct Server {
     /// Every byte the machine sent on the control stream.
     pub sent: Vec<u8>,
     pub hold: BTreeSet<Kind>,
-    held: VecDeque<Logged>,
+    held: VecDeque<Held>,
     streams: BTreeMap<u64, Pending>,
+    /// Control bytes not yet taken; the count taken so far; where the
+    /// GivenUps handed in end, by that count.
+    control: Vec<u8>,
+    control_taken: usize,
+    given_up_at: VecDeque<(usize, u64)>,
+    work: VecDeque<Work>,
     pub ended: Option<ProtocolError>,
     monitor: Monitor,
 }
@@ -500,33 +587,61 @@ impl Server {
             hold: BTreeSet::new(),
             held: VecDeque::new(),
             streams: BTreeMap::new(),
+            control: Vec::new(),
+            control_taken: 0,
+            given_up_at: VecDeque::new(),
+            work: VecDeque::new(),
             ended: None,
             monitor: Monitor {
-                uploads: limits.uploads,
+                limits,
                 ..Monitor::default()
             },
         }
     }
 
     pub fn control(&mut self, bytes: &[u8]) {
-        self.session.control_bytes(bytes);
-        self.pump();
+        self.control.extend_from_slice(bytes);
+        self.work.push_back(Work::FeedControl);
+        self.run();
     }
 
     pub fn send(&mut self, message: &Message) {
-        self.control(&encode(message));
+        self.send_all(std::slice::from_ref(message));
+    }
+
+    /// Sends messages in one piece of control bytes.
+    pub fn send_all(&mut self, messages: &[Message]) {
+        let mut bytes = Vec::new();
+        for message in messages {
+            message.encode(&mut bytes).unwrap();
+            if let Message::GivenUp(GivenUp { picture }) = message {
+                let end = self.control_taken + self.control.len() + bytes.len();
+                self.given_up_at.push_back((end, *picture));
+            }
+        }
+        self.control(&bytes);
     }
 
     /// Sends GivenUp for `picture`.
     pub fn give_up(&mut self, picture: u64) {
-        self.monitor.given_up.insert(picture);
         self.send(&Message::GivenUp(GivenUp { picture }));
+    }
+
+    /// Control bytes handed in and not yet taken.
+    pub fn control_untaken(&self) -> usize {
+        self.control.len()
+    }
+
+    /// Upload bytes handed in and not yet taken, over all streams.
+    pub fn upload_untaken(&self) -> usize {
+        self.streams.values().map(|p| p.bytes.len()).sum()
     }
 
     pub fn open(&mut self, stream: u64) {
         self.session.upload_open(stream);
+        self.drain();
         self.streams.insert(stream, Pending::default());
-        self.pump();
+        self.run();
     }
 
     pub fn upload(&mut self, stream: u64, bytes: &[u8]) {
@@ -535,7 +650,8 @@ impl Server {
             .or_default()
             .bytes
             .extend_from_slice(bytes);
-        self.pump();
+        self.work.push_back(Work::FeedStream(stream));
+        self.run();
     }
 
     /// Opens a stream and sends a header and content on it, in one piece.
@@ -549,19 +665,23 @@ impl Server {
 
     pub fn end(&mut self, stream: u64) {
         self.streams.entry(stream).or_default().end = true;
-        self.pump();
+        self.work.push_back(Work::FeedStream(stream));
+        self.run();
     }
 
     pub fn reset(&mut self, stream: u64) {
         self.streams.remove(&stream);
         self.session.upload_reset(stream);
-        self.pump();
+        self.drain();
+        self.run();
     }
 
     pub fn gone(&mut self) {
         self.streams.clear();
+        self.control.clear();
         self.session.gone();
-        self.pump();
+        self.drain();
+        self.run();
     }
 
     /// The connection gone and every held answer given: every content the
@@ -604,117 +724,172 @@ impl Server {
     /// Answers the held command or write at `index` (in the order they
     /// came), if there is one.
     pub fn release_nth(&mut self, index: usize) {
-        if let Some(logged) = self.held.remove(index) {
-            self.carry_out(logged);
+        if let Some(held) = self.held.remove(index) {
+            self.work.push_front(Work::Answer(held));
         }
-        self.pump();
+        self.run();
     }
 
     /// Answers every held command and write, also those that come of them.
     pub fn release_all(&mut self) {
         let hold = std::mem::take(&mut self.hold);
-        while let Some(logged) = self.held.pop_front() {
-            self.carry_out(logged);
-            self.pump();
+        while !self.held.is_empty() {
+            self.release_one();
         }
         self.hold = hold;
     }
 
-    /// Answers every held command and write, then takes the outputs once.
+    /// Answers every held command and write without taking the outputs in
+    /// between, then takes them once: a test of what the machine does with
+    /// answers that come together. (A driver that keeps to the doc takes
+    /// the outputs after each.)
     pub fn release_all_at_once(&mut self) {
-        while let Some(logged) = self.held.pop_front() {
-            self.carry_out(logged);
+        while let Some(held) = self.held.pop_front() {
+            self.answer(held);
         }
-        self.pump();
+        self.drain();
+        self.run();
     }
 
-    fn carry_out(&mut self, logged: Logged) {
-        let (picture, outcome) = match logged {
-            Logged::Command(command) => {
+    fn run(&mut self) {
+        while let Some(work) = self.work.pop_front() {
+            match work {
+                Work::Answer(held) => {
+                    let follow = self.answer(held);
+                    self.drain();
+                    if let Some(stream) = follow {
+                        self.work.push_back(Work::FeedStream(stream));
+                    }
+                    self.work.push_back(Work::FeedControl);
+                }
+                Work::FeedStream(stream) => self.feed_stream(stream),
+                Work::FeedControl => self.feed_control(),
+            }
+        }
+    }
+
+    /// Carries out a command or write and answers it; gives the stream to
+    /// hand in again, if the doc says so.
+    fn answer(&mut self, held: Held) -> Option<u64> {
+        let (picture, outcome, follow) = match held {
+            Held::Command(command) => {
                 let (Some(picture), Some(outcome)) =
                     (picture_of(&command), self.archive.carry_out(&command))
                 else {
-                    return;
+                    return None;
                 };
-                (picture, outcome)
+                let follow = match command {
+                    Command::Begin { stream, .. } => Some(stream),
+                    _ => None,
+                };
+                (picture, outcome, follow)
             }
-            Logged::Write { picture, bytes } => (picture, self.archive.write(picture, &bytes)),
+            Held::Write {
+                picture,
+                bytes,
+                stream,
+            } => (picture, self.archive.write(picture, &bytes), Some(stream)),
         };
         self.monitor.answered(picture, outcome);
         self.session.answer(picture, outcome);
+        follow
     }
 
-    fn pump(&mut self) {
-        loop {
-            let mut progressed = false;
-            self.sent.extend(self.session.take_bytes());
-            self.monitor.sent(&self.sent);
-            while let Some(command) = self.session.next_command() {
-                progressed = true;
-                self.monitor.commanded(&command);
-                let logged = Logged::Command(command.clone());
-                self.log.push(logged.clone());
-                match &command {
-                    Command::StopReading { stream } => {
-                        self.streams.remove(stream);
-                    }
-                    Command::End(error) => {
-                        assert!(self.ended.is_none(), "a second End: {error:?}");
-                        self.ended = Some(error.clone());
-                    }
-                    Command::LetGo { .. } => {
-                        self.archive.carry_out(&command);
-                    }
-                    _ if logged.kind().is_some_and(|k| self.hold.contains(&k)) => {
-                        self.held.push_back(logged);
-                    }
-                    _ => self.carry_out(logged),
-                }
-            }
-            let ids: Vec<u64> = self.streams.keys().copied().collect();
-            for id in ids {
-                let Some(mut pending) = self.streams.remove(&id) else {
-                    continue;
-                };
-                let mut input = &pending.bytes[..];
-                loop {
-                    let before = input.len();
-                    let write = self.session.upload_bytes(id, &mut input);
-                    if input.len() != before {
-                        progressed = true;
-                    }
-                    let Some(write) = write else { break };
-                    let range = pending.bytes.as_ptr_range();
-                    let slice = write.bytes.as_ptr_range();
-                    assert!(
-                        range.start <= slice.start && slice.end <= range.end,
-                        "a write that is not a slice of the bytes handed in"
-                    );
-                    self.monitor.wrote(write.picture, write.bytes.len());
-                    let logged = Logged::Write {
-                        picture: write.picture,
-                        bytes: write.bytes.to_vec(),
-                    };
-                    self.log.push(logged.clone());
-                    if self.hold.contains(&Kind::Write) {
-                        self.held.push_back(logged);
-                    } else {
-                        let outcome = self.archive.write(write.picture, write.bytes);
-                        self.monitor.answered(write.picture, outcome);
-                        self.session.answer(write.picture, outcome);
-                    }
-                }
-                let taken = pending.bytes.len() - input.len();
-                pending.bytes.drain(..taken);
-                if pending.bytes.is_empty() && pending.end {
-                    self.session.upload_end(id);
-                    progressed = true;
-                } else {
-                    self.streams.insert(id, pending);
-                }
-            }
-            if !progressed {
+    fn feed_control(&mut self) {
+        if self.control.is_empty() {
+            return;
+        }
+        let mut input = &self.control[..];
+        self.session.control_bytes(&mut input);
+        let taken = self.control.len() - input.len();
+        self.control.drain(..taken);
+        self.control_taken += taken;
+        // Messages the machine queued before it read a GivenUp may still
+        // name the picture (they crossed it); those after may not.
+        self.sent.extend(self.session.take_bytes());
+        self.monitor.sent(&self.sent);
+        while let Some(&(end, picture)) = self.given_up_at.front() {
+            if end > self.control_taken {
                 break;
+            }
+            self.given_up_at.pop_front();
+            self.monitor.given_up.insert(picture);
+            self.monitor.given_up_told.insert(picture);
+        }
+        self.drain();
+    }
+
+    fn feed_stream(&mut self, id: u64) {
+        let Some(mut pending) = self.streams.remove(&id) else {
+            return;
+        };
+        let mut input = &pending.bytes[..];
+        let write = self.session.upload_bytes(id, &mut input);
+        let taken = pending.bytes.len() - input.len();
+        if let Some(write) = write {
+            let range = pending.bytes.as_ptr_range();
+            let slice = write.bytes.as_ptr_range();
+            assert!(
+                range.start <= slice.start && slice.end <= range.end,
+                "a write that is not a slice of the bytes handed in"
+            );
+            self.monitor.wrote(write.picture, write.bytes.len());
+            self.log.push(Logged::Write {
+                picture: write.picture,
+                bytes: write.bytes.to_vec(),
+            });
+            let held = Held::Write {
+                picture: write.picture,
+                bytes: write.bytes.to_vec(),
+                stream: id,
+            };
+            if self.hold.contains(&Kind::Write) {
+                self.held.push_back(held);
+            } else {
+                self.work.push_front(Work::Answer(held));
+            }
+        }
+        pending.bytes.drain(..taken);
+        self.drain();
+        if pending.bytes.is_empty() && pending.end {
+            self.session.upload_end(id);
+            self.drain();
+        } else {
+            self.streams.insert(id, pending);
+        }
+    }
+
+    /// Takes every output of the machine.
+    fn drain(&mut self) {
+        self.sent.extend(self.session.take_bytes());
+        self.monitor.sent(&self.sent);
+        let mut queued = Vec::new();
+        while let Some(command) = self.session.next_command() {
+            queued.push(command);
+        }
+        self.monitor.check_bound(queued.len());
+        for command in queued {
+            self.monitor.commanded(&command);
+            self.log.push(Logged::Command(command.clone()));
+            match &command {
+                Command::StopReading { stream } => {
+                    self.streams.remove(stream);
+                }
+                Command::End(error) => {
+                    assert!(self.ended.is_none(), "a second End: {error:?}");
+                    self.ended = Some(error.clone());
+                }
+                Command::LetGo { .. } => {
+                    self.archive.carry_out(&command);
+                }
+                _ => {
+                    let held = Held::Command(command);
+                    if held.kind().is_some_and(|k| self.hold.contains(&k)) {
+                        self.held.push_back(held);
+                    } else {
+                        self.work.push_back(Work::Answer(held));
+                    }
+                }
             }
         }
     }

@@ -55,6 +55,10 @@ fn paths_of_a_content_are_computed_from_its_hash_alone() {
         root.join(format!(".spiegelbild/contents/ab/{hex}.shared"))
     );
     assert_eq!(
+        layout.device_note_path(&hash),
+        root.join(format!(".spiegelbild/contents/ab/{hex}.devices"))
+    );
+    assert_eq!(
         layout.partial_path(&hash),
         root.join(format!(".spiegelbild/partial/{hex}.part"))
     );

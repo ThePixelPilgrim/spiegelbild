@@ -121,6 +121,11 @@ impl Layout {
         let hex = hash.to_hex();
         self.contents.join(&hex[..2]).join(format!("{hex}.shared"))
     }
+
+    pub fn device_note_path(&self, hash: &ContentHash) -> PathBuf {
+        let hex = hash.to_hex();
+        self.contents.join(&hex[..2]).join(format!("{hex}.devices"))
+    }
 }
 
 impl fmt::Display for LayoutError {

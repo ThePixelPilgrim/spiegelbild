@@ -110,6 +110,31 @@ fn archiving_the_same_picture_again_gives_the_same_receipt_and_changes_nothing()
 }
 
 #[test]
+fn an_archived_picture_has_its_device_entry_noted_beside_its_content() {
+    let root = common::fresh_dir("archive-device-note");
+    let layout = Layout::open(&root).unwrap();
+    let hash = store(&layout, b"a picture");
+
+    let receipt = archive_picture(
+        &layout,
+        &DeviceId::new("christoph", "pixel-9"),
+        &Picture {
+            hash,
+            album: "DCIM/Camera",
+            name: "IMG_1.jpg",
+            reported_unix: DECEMBER_2026,
+        },
+    )
+    .unwrap();
+
+    let relative = receipt.device_entry.strip_prefix(layout.devices()).unwrap();
+    assert_eq!(
+        common::device_note_lines(&layout, &hash),
+        [relative.to_str().unwrap()]
+    );
+}
+
+#[test]
 fn a_picture_whose_content_is_not_stored_is_not_archived() {
     let root = common::fresh_dir("archive-not-stored");
     let layout = Layout::open(&root).unwrap();

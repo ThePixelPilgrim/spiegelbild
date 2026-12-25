@@ -1,7 +1,9 @@
-use std::io;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
-use crate::links::{create_dirs, link_under_name};
+use crate::links::{create_dirs, link_under_name, sync_dir};
 use crate::names::{clean_component, clean_relative};
 use crate::{ContentHash, Layout};
 
@@ -30,7 +32,8 @@ impl DeviceId {
 }
 
 /// Links a stored content into the tree of the device that sent it, under
-/// the album and the name the device knows it by.
+/// the album and the name the device knows it by, and notes the entry's place
+/// beside the content: one line, relative to `devices/`, once.
 pub fn link_device_entry(
     layout: &Layout,
     device: &DeviceId,
@@ -39,9 +42,93 @@ pub fn link_device_entry(
     hash: &ContentHash,
 ) -> io::Result<PathBuf> {
     let content = layout.content_path(hash);
+    // The lock `link_shared_entry` takes: held to the end of the call, so
+    // that two calls for one content read and extend its note one by one.
+    let lock = File::open(&content)?;
+    lock.lock()?;
+    let note = layout.device_note_path(hash);
+    let noted = read_device_note(&note)?;
+
     let relative = Path::new(&device.person)
         .join(&device.device)
         .join(clean_relative(album));
     let dir = create_dirs(layout.devices(), &relative)?;
-    link_under_name(&content, &dir, &clean_component(name), hash)
+    let entry = link_under_name(&content, &dir, &clean_component(name), hash)?;
+
+    let line = entry
+        .strip_prefix(layout.devices())
+        .expect("an entry lies in the device trees")
+        .to_str()
+        .expect("an entry is named from UTF-8");
+    let noted = noted.unwrap_or_default();
+    let mut text = String::new();
+    if !noted.lines().any(|noted| noted == line) {
+        // A last line a crash cut short stays a line of its own.
+        if !noted.is_empty() && !noted.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    // Flushed on every call: an earlier call may have written the line, or
+    // made the note, and failed on the flush.
+    let mut file = OpenOptions::new().append(true).create(true).open(&note)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    sync_dir(note.parent().expect("a note stands beside its content"))?;
+    Ok(entry)
+}
+
+/// The places, relative to `devices/`, that the note of a content names and
+/// that hold this content now. The trees are the truth: a noted place that
+/// is gone or holds another file is left out. No note: no places.
+pub fn device_entries(layout: &Layout, hash: &ContentHash) -> io::Result<Vec<PathBuf>> {
+    let Some(noted) = read_device_note(&layout.device_note_path(hash))? else {
+        return Ok(Vec::new());
+    };
+    let content = fs::metadata(layout.content_path(hash))?;
+    let mut found = Vec::new();
+    for relative in noted.lines().map(Path::new) {
+        let plain = relative.components().next().is_some()
+            && relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)));
+        if !plain {
+            continue;
+        }
+        match fs::symlink_metadata(layout.devices().join(relative)) {
+            Ok(there) if (there.dev(), there.ino()) == (content.dev(), content.ino()) => {
+                found.push(relative.to_path_buf());
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(found)
+}
+
+/// The text of a note of device entries. No note is `None`; a note that
+/// cannot be read or is not UTF-8 is an error that names it.
+fn read_device_note(note: &Path) -> io::Result<Option<String>> {
+    let bytes = match fs::read(note) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("the note {} cannot be read: {error}", note.display()),
+            ));
+        }
+    };
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the note {} is not UTF-8", note.display()),
+        )
+    })
 }

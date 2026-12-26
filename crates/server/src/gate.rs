@@ -252,6 +252,7 @@ enum Look<'a> {
 }
 
 /// What the gate says to a sync connection after its handshake.
+#[must_use = "a connection taken in is served, and one turned away is closed with `Away::close`"]
 pub(crate) enum Taken {
     /// Taken in, with a place counted against the cap: a free one, or the
     /// place of the device's older connection, which
@@ -263,6 +264,7 @@ pub(crate) enum Taken {
 
 /// Why a sync connection is not taken in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "a connection turned away is closed with `Away::close`, so that it is told why"]
 pub(crate) enum Away {
     /// Paired in a snapshot too old: a fault of the server, not a refusal.
     Stale,

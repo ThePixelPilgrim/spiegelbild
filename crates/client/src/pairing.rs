@@ -202,25 +202,16 @@ impl RecordError {
     }
 }
 
-/// A file of the pairing that this phone could not read or write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoredFile {
-    /// The device's key.
-    Key,
-    /// The pairing record.
-    Record,
-    /// The directory they lie in.
-    Directory,
-}
-
 listed! {
-    /// A file of the pairing that the app keeps and reads.
+    /// A file of the pairing that this phone keeps, reads and writes.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum KeptFile {
+    pub enum StoredFile {
         /// The device's key.
         Key,
         /// The pairing record.
         Record,
+        /// The directory they lie in.
+        Directory,
     }
 }
 
@@ -237,7 +228,7 @@ pub enum StorageFault {
     /// permission, an error of input or output): which, and the system's
     /// words. Trying again does not help while it stays so; removing the
     /// pairing does.
-    Unreadable(KeptFile, String),
+    Unreadable(StoredFile, String),
 }
 
 impl StorageFault {
@@ -280,10 +271,7 @@ impl fmt::Display for StorageFault {
                 "This phone cannot keep its pairing: {why}. Free some space and try again."
             ),
             StorageFault::Unreadable(file, why) => {
-                let file = match file {
-                    KeptFile::Key => "the key this app keeps",
-                    KeptFile::Record => "the pairing kept on this phone",
-                };
+                let file = file.in_words();
                 write!(
                     f,
                     "This phone cannot read {file}: {why}. Check the phone's storage. If this \
@@ -291,17 +279,24 @@ impl fmt::Display for StorageFault {
                 )
             }
             StorageFault::File(file, why) => {
-                let file = match file {
-                    StoredFile::Key => "the key this app keeps",
-                    StoredFile::Record => "the pairing kept on this phone",
-                    StoredFile::Directory => "the folder of this app's pairing",
-                };
+                let file = file.in_words();
                 write!(
                     f,
                     "This phone cannot read or write {file}: {why}. Check the phone's storage, \
                      then try again."
                 )
             }
+        }
+    }
+}
+
+impl StoredFile {
+    /// The file, as a part of a sentence for the person.
+    fn in_words(self) -> &'static str {
+        match self {
+            StoredFile::Key => "the key this app keeps",
+            StoredFile::Record => "the pairing kept on this phone",
+            StoredFile::Directory => "the folder of this app's pairing",
         }
     }
 }
@@ -1219,7 +1214,7 @@ pub(crate) enum State {
     /// The key or the record is there, and the app may not read it (a
     /// permission, an error of input or output): nothing is known of the
     /// pairing. The files are kept; [`forget`] removes them.
-    Unreadable { what: KeptFile, fault: String },
+    Unreadable { what: StoredFile, fault: String },
 }
 
 listed! {
@@ -1266,13 +1261,13 @@ impl State {
             Err(error) if error.is_not_a_record() => return State::DamagedRecord,
             Err(error) => {
                 return State::Unreadable {
-                    what: KeptFile::Record,
+                    what: StoredFile::Record,
                     fault: error.why,
                 };
             }
         };
         let unreadable = |error: String| State::Unreadable {
-            what: KeptFile::Key,
+            what: StoredFile::Key,
             fault: error,
         };
         let key = match Identity::load(dir) {
@@ -1575,7 +1570,7 @@ mod tests {
             Closed::DeviceError(ProtocolError::UnexpectedMessage.to_string()),
             Closed::Unworkable("a read must take at least one byte".into()),
             Closed::Storage(StorageFault::Unreadable(
-                KeptFile::Key,
+                StoredFile::Key,
                 "Permission denied (os error 13)".into(),
             )),
             Closed::Storage(StorageFault::File(
@@ -1658,11 +1653,11 @@ mod tests {
                 "Read-only file system (os error 30)".into(),
             )),
             PairingFailed::Storage(StorageFault::Unreadable(
-                KeptFile::Key,
+                StoredFile::Key,
                 "Permission denied (os error 13)".into(),
             )),
             PairingFailed::Storage(StorageFault::Unreadable(
-                KeptFile::Record,
+                StoredFile::Record,
                 "Input/output error (os error 5)".into(),
             )),
             PairingFailed::Unworkable("no socket".into()),
@@ -1910,7 +1905,7 @@ mod tests {
                 WayOn::UpdateApp,
             ),
             (
-                PairingFailed::Storage(StorageFault::Unreadable(KeptFile::Record, "x".into())),
+                PairingFailed::Storage(StorageFault::Unreadable(StoredFile::Record, "x".into())),
                 WayOn::RemovePairing,
             ),
             (
@@ -2163,7 +2158,7 @@ mod tests {
         PairedKeyLost(KeyLost),
         DamagedRecord(RecordDamage),
         DamagedKey,
-        Unreadable(KeptFile, Beside),
+        Unreadable(StoredFile, Beside),
     }
 
     impl Build {
@@ -2197,8 +2192,14 @@ mod tests {
                             .map(Build::DamagedRecord)
                             .collect(),
                         StateKind::DamagedKey => vec![Build::DamagedKey],
-                        StateKind::Unreadable => KeptFile::ALL
+                        StateKind::Unreadable => StoredFile::ALL
                             .iter()
+                            .filter(|file| match file {
+                                StoredFile::Key | StoredFile::Record => true,
+                                // A directory that cannot be read fails
+                                // every call before its state is read.
+                                StoredFile::Directory => false,
+                            })
                             .flat_map(|file| {
                                 Beside::ALL
                                     .iter()
@@ -2361,8 +2362,9 @@ mod tests {
                 });
                 Identity::load_or_make(dir).unwrap();
                 unreadable(match file {
-                    KeptFile::Key => identity::KEY_FILE,
-                    KeptFile::Record => RECORD_FILE,
+                    StoredFile::Key => identity::KEY_FILE,
+                    StoredFile::Record => RECORD_FILE,
+                    StoredFile::Directory => unreachable!("not built"),
                 });
             }
         }

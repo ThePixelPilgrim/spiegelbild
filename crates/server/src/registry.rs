@@ -122,7 +122,7 @@ pub enum Meanwhile {
 
 /// Why an offer to pair a device anew, met with its right secret, was
 /// void.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Void {
     /// The archive holds pictures of the device since the offer was made
     /// (its old phone was only switched off).
@@ -134,8 +134,8 @@ pub enum Void {
     /// The device's file names another key than the one the offer
     /// replaces, and not the phone's (it was changed by hand).
     KeyChanged,
-    /// The phone's key is paired as another device.
-    KeyIsAnotherDevice,
+    /// The phone's key is paired as another device: `other`.
+    KeyIsAnotherDevice { other: DeviceId },
 }
 
 /// Why the registry refused or failed, in a sentence for the operator.
@@ -390,13 +390,14 @@ pub fn pair(
     let devices = registry.devices()?;
     let key_of_another = devices
         .iter()
-        .any(|device| device.key == *key && device.id != id);
+        .find(|device| device.key == *key && device.id != id)
+        .map(|device| device.id.clone());
     // What lies at the offer's path, and not what the list of devices
     // calls by this name: a file system that ignores case finds another
     // device's file there, which is never written over.
     let path = registry.device_path(id.person(), id.device());
     let paired = match &offer.kind {
-        OfferKind::New if key_of_another => return registry.no_such_offer(&offers),
+        OfferKind::New if key_of_another.is_some() => return registry.no_such_offer(&offers),
         OfferKind::New => match read_device(&path) {
             // The crash between writing the device and removing the offer.
             Ok(device) => match device.standing {
@@ -421,26 +422,28 @@ pub fn pair(
         },
         // The secret was right: an offer that can no longer pair is void,
         // and nothing is counted.
-        OfferKind::Replaces(old) => match replace(layout, &path, &id, *old, key, key_of_another)? {
-            Replacing::Done => {
-                // Looked at again: a first picture of the old phone may
-                // have arrived between the check and the write.
-                let meanwhile = match spiegelbild_archive::holds_anything_of(layout, &id) {
-                    Ok(false) => Meanwhile::Nothing,
-                    Ok(true) => Meanwhile::Pictures,
-                    Err(error) => Meanwhile::Unknown(error.to_string()),
-                };
-                Pairing::Replaced {
-                    device: id,
-                    old: *old,
-                    meanwhile,
+        OfferKind::Replaces(old) => {
+            match replace(layout, &path, &id, *old, key, key_of_another.as_ref())? {
+                Replacing::Done => {
+                    // Looked at again: a first picture of the old phone may
+                    // have arrived between the check and the write.
+                    let meanwhile = match spiegelbild_archive::holds_anything_of(layout, &id) {
+                        Ok(false) => Meanwhile::Nothing,
+                        Ok(true) => Meanwhile::Pictures,
+                        Err(error) => Meanwhile::Unknown(error.to_string()),
+                    };
+                    Pairing::Replaced {
+                        device: id,
+                        old: *old,
+                        meanwhile,
+                    }
+                }
+                Replacing::Void(why) => {
+                    remove_all(std::slice::from_ref(offer))?;
+                    return Ok(Pairing::OfferVoid { device: id, why });
                 }
             }
-            Replacing::Void(why) => {
-                remove_all(std::slice::from_ref(offer))?;
-                return Ok(Pairing::OfferVoid { device: id, why });
-            }
-        },
+        }
     };
     remove_all(std::slice::from_ref(offer))?;
     // The device is on the disk for good: it is paired whatever follows. A
@@ -467,10 +470,12 @@ fn replace(
     id: &DeviceId,
     old: PublicKey,
     key: &PublicKey,
-    key_of_another: bool,
+    key_of_another: Option<&DeviceId>,
 ) -> Result<Replacing, RegistryError> {
-    if key_of_another {
-        return Ok(Replacing::Void(Void::KeyIsAnotherDevice));
+    if let Some(other) = key_of_another {
+        return Ok(Replacing::Void(Void::KeyIsAnotherDevice {
+            other: other.clone(),
+        }));
     }
     let device = match read_device(path) {
         Ok(device) => device,

@@ -1359,7 +1359,7 @@ fn void_after(name: &str, change: impl FnOnce(&Path, &Layout), why: Void) {
         pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
         Pairing::OfferVoid {
             device: DeviceId::new("anna", "Pixel"),
-            why
+            why: why.clone()
         }
     );
     assert_eq!(read_count(&root), count, "{why:?}: no wrong secret counted");
@@ -1412,7 +1412,9 @@ fn an_offer_to_pair_anew_is_void_when_the_phone_s_key_is_another_device() {
             enrol(layout, "carl", "tablet", &secret, at(T + 2)).unwrap();
             pair(layout, &secret, &NEW_KEY, at(T + 2)).unwrap();
         },
-        Void::KeyIsAnotherDevice,
+        Void::KeyIsAnotherDevice {
+            other: DeviceId::new("carl", "tablet"),
+        },
     );
 }
 

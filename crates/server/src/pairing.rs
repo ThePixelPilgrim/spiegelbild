@@ -318,7 +318,7 @@ fn notes_of(paired: &Result<Pairing, RegistryError>) -> Vec<Note> {
         }
         Ok(Pairing::OfferVoid { device, why }) => vec![Note::OfferVoid {
             device: device.clone(),
-            why: *why,
+            why: why.clone(),
         }],
         Ok(Pairing::NoSuchOffer) | Err(_) => Vec::new(),
     }

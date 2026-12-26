@@ -618,10 +618,15 @@ fn line_of(note: Note) -> String {
                 "{} names another key since --again; its offer is void; give --again anew",
                 name(&device)
             ),
-            Void::KeyIsAnotherDevice => format!(
-                "the phone that gave the code of {} --again is paired as another device; the \
-                 offer is void; remove that phone's pairing, then give --again anew",
-                name(&device)
+            // Told that the code was not taken, the phone discards its
+            // key: the other device's key is now no phone's.
+            Void::KeyIsAnotherDevice { other } => format!(
+                "the phone that gave the code of {} --again is paired as {}; the offer is void; \
+                 give --again anew; {} now holds a key no phone has and can be revoked if it is \
+                 not used",
+                name(&device),
+                name(&other),
+                name(&other)
             ),
         },
         Note::Fault { device, fault } => {
@@ -1213,6 +1218,23 @@ mod tests {
             "whether pictures are under anna/phone just after its new key was written cannot \
              be told: Permission denied (os error 13)"
         );
+    }
+
+    #[test]
+    fn an_offer_void_because_the_phone_is_another_device_names_that_device() {
+        let line = line_of(Note::OfferVoid {
+            device: DeviceId::new("anna", "phone"),
+            why: Void::KeyIsAnotherDevice {
+                other: DeviceId::new("carl", "tablet"),
+            },
+        });
+        assert_eq!(
+            line,
+            "the phone that gave the code of anna/phone --again is paired as carl/tablet; the \
+             offer is void; give --again anew; carl/tablet now holds a key no phone has and can \
+             be revoked if it is not used"
+        );
+        assert!(!line.contains("remove"), "{line}");
     }
 
     #[test]

@@ -641,10 +641,12 @@ impl fmt::Display for PairingFailed {
                  no address. Remove the pairing in the app, then pair again with a pairing \
                  code.",
             ),
+            // Only `pair` with a code of the pending record's own server
+            // gives it: a code of a server set up anew names another key.
             PairingFailed::Unsettled(Closed::NotTheServer) => f.write_str(
-                "An earlier pairing is not settled yet: another server answers at the paired \
-                 server's address now. If the server was set up anew, remove the pairing in \
-                 the app and pair again with a pairing code from it.",
+                "Something else answers at the server's addresses, so the earlier pairing \
+                 could not be checked. Check that this phone is in the right network, then \
+                 try again.",
             ),
             PairingFailed::Unsettled(why) => {
                 let cause = match why {
@@ -721,8 +723,8 @@ impl PairingFailed {
             | PairingFailed::Unworkable(_)
             | PairingFailed::PairingUnderWay => WayOn::TryAgain,
             PairingFailed::Unsettled(Closed::BadRecord) => WayOn::RemovePairing,
-            // A code from the server set up anew pairs at once.
-            PairingFailed::Unsettled(Closed::NotTheServer) => WayOn::PairingCode,
+            // The same code would meet the same answer: the network is
+            // what to check.
             PairingFailed::Unsettled(_) => WayOn::TryAgain,
             PairingFailed::BadRecord | PairingFailed::BadKey(_) => WayOn::PairingCode,
         }
@@ -1392,6 +1394,11 @@ mod tests {
             PairingFailed::BadCode(spiegelbild_wire::CodeError::Mistyped),
             PairingFailed::BadCode(spiegelbild_wire::CodeError::BadCharacter('*')),
             PairingFailed::BadCode(spiegelbild_wire::CodeError::NoAddress),
+            PairingFailed::BadCode(spiegelbild_wire::CodeError::NotACode),
+            PairingFailed::BadCode(spiegelbild_wire::CodeError::NewerVersion),
+            PairingFailed::BadCode(spiegelbild_wire::CodeError::UnknownKind(3)),
+            PairingFailed::BadCode(spiegelbild_wire::CodeError::TooShort),
+            PairingFailed::BadCode(spiegelbild_wire::CodeError::TooLong),
             PairingFailed::AlreadyPaired,
             PairingFailed::Unreachable,
             PairingFailed::SomebodyElse,
@@ -1542,15 +1549,47 @@ mod tests {
         );
     }
 
-    /// What a sentence says for the way on it names.
-    fn says(way: WayOn) -> &'static str {
+    /// What a sentence says for the way on it names: phrases that only
+    /// the sentences of that way have.
+    fn says(way: WayOn) -> &'static [&'static str] {
         match way {
-            WayOn::TryAgain => "try again",
-            WayOn::PairingCode => "code",
-            WayOn::RemovePairing => "remove the pairing",
-            WayOn::AskOperator => "on the server",
-            WayOn::Nothing => "nothing needs to be done",
+            WayOn::TryAgain => &["try again"],
+            WayOn::PairingCode => &[
+                "pair it with a pairing code",
+                "pair it first, with a pairing code",
+                "pair again with a pairing code: the app then",
+                "pair it again with a pairing code from the server",
+                "type it again",
+                "type the code again",
+                "a pairing code begins with",
+                "which no pairing code has",
+                "is cut short",
+                "is too long",
+            ],
+            WayOn::RemovePairing => &[
+                "remove the pairing in the app first",
+                "remove the pairing in the app, then",
+            ],
+            WayOn::AskOperator => &["on the server"],
+            WayOn::Nothing => &["nothing needs to be done"],
         }
+    }
+
+    const EVERY_WAY: [WayOn; 5] = [
+        WayOn::TryAgain,
+        WayOn::PairingCode,
+        WayOn::RemovePairing,
+        WayOn::AskOperator,
+        WayOn::Nothing,
+    ];
+
+    /// The ways whose phrases `sentence` has.
+    fn ways_said(sentence: &str) -> Vec<WayOn> {
+        let sentence = sentence.to_lowercase();
+        EVERY_WAY
+            .into_iter()
+            .filter(|way| says(*way).iter().any(|phrase| sentence.contains(phrase)))
+            .collect()
     }
 
     #[test]
@@ -1563,11 +1602,15 @@ mod tests {
                     .into_iter()
                     .map(|failed| (format!("{failed:?}"), failed.to_string(), failed.way_on())),
             );
+        let mut wrong = Vec::new();
         for (debug, sentence, way) in ways {
-            assert!(
-                sentence.to_lowercase().contains(says(way)),
-                "{debug}: {way:?}, and the sentence says {sentence:?}"
-            );
+            // Its own way's phrase, and no other way's.
+            let said = ways_said(&sentence);
+            if said != [way] {
+                wrong.push(format!(
+                    "{debug}: {way:?}, and the sentence says {said:?}: {sentence:?}"
+                ));
+            }
             if way == WayOn::Nothing {
                 assert!(
                     matches!(debug.as_str(), "Done" | "Replaced"),
@@ -1575,6 +1618,7 @@ mod tests {
                 );
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         // The ways the app must show as they are.
         for (failed, way) in [
             (PairingFailed::AlreadyPaired, WayOn::RemovePairing),
@@ -1583,6 +1627,12 @@ mod tests {
             (PairingFailed::BadRecord, WayOn::PairingCode),
             (PairingFailed::PairingUnderWay, WayOn::TryAgain),
             (PairingFailed::Unsettled(Closed::Busy), WayOn::TryAgain),
+            // The same code again meets the same answer: the network is
+            // what to check.
+            (
+                PairingFailed::Unsettled(Closed::NotTheServer),
+                WayOn::TryAgain,
+            ),
             (
                 PairingFailed::BadCode(spiegelbild_wire::CodeError::NoAddress),
                 WayOn::AskOperator,

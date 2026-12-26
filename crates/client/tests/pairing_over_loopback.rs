@@ -13,7 +13,7 @@ use std::time::Duration;
 use common::*;
 use spiegelbild_archive::DeviceId;
 use spiegelbild_client::{
-    Closed, Identity, Paired, PairingFailed, Record, Settings, connect_paired, forget, pair,
+    Closed, Identity, Paired, PairingFailed, Record, Settings, WayOn, connect_paired, forget, pair,
 };
 use spiegelbild_transport::{
     ConnectFailed, Connected, DeviceEnd, KeyPair, Protocol, PublicKey, quinn,
@@ -1273,8 +1273,14 @@ fn settling_where_another_server_answers_now_says_so() {
         let failed = paired.err().unwrap();
         assert_eq!(failed, PairingFailed::Unsettled(Closed::NotTheServer));
         let sentence = failed.to_string();
-        assert!(sentence.contains("another server answers"), "{sentence}");
-        assert!(sentence.contains("remove the pairing"), "{sentence}");
+        // The same code meets the same answer: no code is offered, the
+        // network is what to check.
+        assert_eq!(
+            sentence,
+            "Something else answers at the server's addresses, so the earlier pairing could \
+             not be checked. Check that this phone is in the right network, then try again."
+        );
+        assert_eq!(failed.way_on(), WayOn::TryAgain);
         assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
         test.stop().await;
     });

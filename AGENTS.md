@@ -43,6 +43,13 @@ Given by the user on 2026-12-24; they hold for every session here.
   `sdlint check design --deny-warnings --source .`; and the first line
   of `sdlint progress design --source .` says `0 missing` (`check` does
   not report an `at` place that does not exist; found 2026-12-25).
+- **States are explicit enums.** A thing that has states is one enum
+  with a variant per state, read in one place and decided on by an
+  exhaustive `match` without a catch-all arm; no booleans, options or
+  files-that-happen-to-exist that together mean a state. The design names
+  the same states (`states`, `moves`), so that `sdlint` finds a state
+  with no way out. (user, 2026-12-26: "Use explicit enums to represent
+  the states. Don't write implicit state machines.")
 - **Never build under `/tmp`.** A build outside the project's own
   directory goes to `~/.cache/claude-builds/<name>` or sets
   `CARGO_TARGET_DIR` to such a directory; every brief that lets an agent

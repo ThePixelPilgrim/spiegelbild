@@ -1,0 +1,10 @@
+language 2
+
+# The standing orders of the build of Spiegelbild. Each is held by a
+# finding of the checker, by a guard outside the model, or by both.
+
+order pairing_goes_on @standing("in force")
+  "an interrupted pairing always leaves the phone in a state it can go on from: no state of the pairing record is a dead end"
+  see "docs/decisions.md#ARCH_D15"
+  checked by stuck-state, unreachable-state
+  verified by "crates/client/src/pairing.rs"

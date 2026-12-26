@@ -10,6 +10,18 @@ component Pairing @core
   owns     device_key       derives from pairing_offer
   owns     pairing_request  derives from pairing_offer, device_key
   owns     pairing_record   derives from pairing_offer, device_identity
+    states unpaired, key_never_sent, pending, paired, pending_key_lost, paired_key_lost, damaged_record, damaged_key
+    moves  unpaired -> key_never_sent on pairing_offer
+    moves  unpaired, key_never_sent -> pending on pairing_request
+    moves  pending -> paired on device_identity
+    moves  pending -> unpaired on pairing_offer
+    moves  pending -> pending_key_lost on device_key
+    moves  paired -> paired_key_lost on device_key
+    moves  unpaired, key_never_sent -> damaged_key on device_key
+    moves  unpaired, key_never_sent, pending, paired -> damaged_record on pairing_record
+    moves  pending_key_lost, paired_key_lost, damaged_record, damaged_key -> pending on pairing_request
+    moves  paired, paired_key_lost, pending_key_lost, damaged_record, damaged_key -> unpaired on pairing_offer
+    ends   paired
 
   promises restart_keeps(device_key)
   promises restart_keeps(pairing_record)

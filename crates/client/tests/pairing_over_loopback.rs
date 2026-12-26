@@ -565,7 +565,7 @@ fn a_pending_record_the_server_did_not_pair_is_deleted_and_a_new_code_pairs() {
             connect_paired(&dir, Files::new(&[]), Settings::default()),
         )
         .await;
-        assert_eq!(refused.err(), Some(Closed::Refused));
+        assert_eq!(refused.err(), Some(Closed::EarlierPairingRefused));
         assert!(Record::load(&dir).unwrap().is_none(), "deleted");
         assert_eq!(key_in(&dir), None, "the key went with it");
         pending_by_hand(&dir, &test.server().key(), test.server().addr());

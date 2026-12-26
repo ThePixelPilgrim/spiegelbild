@@ -621,13 +621,13 @@ impl fmt::Display for PairingFailed {
             ),
             PairingFailed::Unsettled(Closed::BadRecord) => f.write_str(
                 "An earlier pairing is not settled yet: the pairing kept on this phone names \
-                 no address. Remove the pairing in the app, then pair again with a new pairing \
+                 no address. Remove the pairing in the app, then pair again with a pairing \
                  code.",
             ),
             PairingFailed::Unsettled(Closed::NotTheServer) => f.write_str(
                 "An earlier pairing is not settled yet: another server answers at the paired \
                  server's address now. If the server was set up anew, remove the pairing in \
-                 the app and pair again with a new pairing code.",
+                 the app and pair again with a pairing code from it.",
             ),
             PairingFailed::Unsettled(why) => {
                 let cause = match why {
@@ -650,12 +650,11 @@ impl fmt::Display for PairingFailed {
             }
             PairingFailed::BadKey(_) => f.write_str(
                 "The key this app keeps on the phone is damaged, or open to other apps, so it \
-                 is not used. Remove the pairing in the app, then pair again with a new \
-                 pairing code.",
+                 is not used. Pair again with a pairing code: the app then makes a new key.",
             ),
             PairingFailed::BadRecord => f.write_str(
-                "The pairing kept on this phone cannot be read. Remove the pairing in the \
-                 app, then pair again with a new pairing code.",
+                "The pairing kept on this phone cannot be read. Pair again with a pairing \
+                 code: the app then replaces it.",
             ),
         }
     }
@@ -1218,6 +1217,7 @@ mod tests {
             Closed::BadRecord,
             Closed::PairingUnderWay,
             Closed::PairingBroken,
+            Closed::EarlierPairingRefused,
         ]
         .into_iter()
         .chain(connection_errors().into_iter().flat_map(|error| {
@@ -1377,6 +1377,32 @@ mod tests {
                  connecting at once."
             ),
             "{replaced}"
+        );
+    }
+
+    #[test]
+    fn sentences_say_the_step_that_helps_and_no_new_code_where_nothing_was_sent() {
+        for failed in [
+            PairingFailed::BadKey("the key file holds 3 bytes".into()).to_string(),
+            PairingFailed::BadRecord.to_string(),
+            PairingFailed::Unsettled(Closed::BadRecord).to_string(),
+            Closed::BadRecord.to_string(),
+        ] {
+            assert!(!failed.contains("new pairing code"), "{failed}");
+            assert!(failed.contains("pairing code"), "{failed}");
+        }
+        assert_eq!(
+            Closed::EarlierPairingRefused.to_string(),
+            "This phone is not paired: the earlier pairing did not go through. Pair it with a \
+             pairing code."
+        );
+        let other = Closed::NotTheServer.to_string();
+        assert!(
+            other.ends_with(
+                "If the server was set up anew, remove the pairing in the app and pair again \
+                 with a pairing code from it."
+            ),
+            "{other}"
         );
     }
 

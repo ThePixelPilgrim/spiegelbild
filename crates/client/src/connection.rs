@@ -154,6 +154,10 @@ pub enum Closed {
     /// The device's key is damaged beside a full pairing record: the
     /// pairing cannot be used, and was removed.
     PairingBroken,
+    /// A pending pairing was settled, and the server had not paired this
+    /// device: the key and the record were removed, and the phone is not
+    /// paired.
+    EarlierPairingRefused,
 }
 
 impl fmt::Display for Closed {
@@ -167,7 +171,8 @@ impl fmt::Display for Closed {
             ),
             Closed::NotTheServer => f.write_str(
                 "Somebody else answered at the server's address: it is not the server this \
-                 phone is paired with. Check the network.",
+                 phone is paired with. Check the network. If the server was set up anew, \
+                 remove the pairing in the app and pair again with a pairing code from it.",
             ),
             Closed::Refused => f.write_str(
                 "The server does not accept this phone any more: it was revoked, or never \
@@ -224,12 +229,16 @@ impl fmt::Display for Closed {
                  Try again in a moment.",
             ),
             Closed::BadRecord => f.write_str(
-                "The pairing kept on this phone cannot be read. Remove the pairing in the app, \
-                 then pair again with a new pairing code.",
+                "The pairing kept on this phone cannot be read. Pair again with a pairing code: \
+                 the app then replaces it.",
             ),
             Closed::PairingBroken => f.write_str(
                 "The pairing of this phone is broken: the key it kept is damaged, so the \
                  pairing was removed. Pair it again with a pairing code from the server.",
+            ),
+            Closed::EarlierPairingRefused => f.write_str(
+                "This phone is not paired: the earlier pairing did not go through. Pair it \
+                 with a pairing code.",
             ),
             Closed::NotPaired => f.write_str(
                 "This phone is not paired with a server. Pair it first, with a pairing code \
@@ -369,7 +378,7 @@ pub async fn connect(
 /// names; a record that cannot be written stays pending and is settled
 /// again next time) and the connection is given; refused, the pending
 /// record is deleted with its key, which went out in a request the server
-/// did not confirm, and [`Closed::Refused`] given; anything else leaves it
+/// did not confirm, and [`Closed::EarlierPairingRefused`] given; anything else leaves it
 /// pending. The settling connection counts on the server as the device's
 /// one connection: an older one of the same device is closed.
 ///
@@ -430,7 +439,7 @@ pub async fn connect_paired(
         State::Pending { record, identity } => {
             match settle(&identity, &record, &[], dir, source, settings).await {
                 Settled::Paired(connection, _) => Ok(connection),
-                Settled::NotPaired(_) => Err(Closed::Refused),
+                Settled::NotPaired(_) => Err(Closed::EarlierPairingRefused),
                 Settled::Unsettled(why) => Err(why),
             }
         }

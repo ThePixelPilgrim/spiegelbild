@@ -475,13 +475,29 @@ const LOOK_AGAIN: Duration = Duration::from_millis(50);
 /// thread: a call that finds it held looks again every [`LOOK_AGAIN`],
 /// awaiting between, so that a holder on the same runtime goes on.
 ///
+/// **Dropped, it is let go at once**, guaranteed: when [`pair`],
+/// [`forget`] or the settling part of
+/// [`connect_paired`](crate::connect_paired) return, the directory is
+/// free. The drop unlocks the file before it closes it. Closing alone is
+/// not enough: a lock belongs to the open file, and a process that another
+/// thread of the app starts in the meantime has that open file too until
+/// it runs its program, so the lock would outlive the holder until then.
+///
 /// `File::try_lock` reaches Android only in newer toolchains: the std of
 /// 1.92 leaves Android out and gives "unsupported" at run time, and the
 /// std of 1.101, which builds this workspace, lists it. No installed
 /// source shows an earlier stable that does, so the crate's
 /// `rust-version` is 1.101.
 pub(crate) struct Held {
-    _file: File,
+    file: File,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Let go of the open file, which a child process may share for a
+        // moment; an error leaves it to the close, as before.
+        let _ = self.file.unlock();
+    }
 }
 
 /// How a wait for the directory ended.
@@ -509,7 +525,7 @@ impl Held {
         let until = tokio::time::Instant::now() + within;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Waited::Held(Held { _file: file })),
+                Ok(()) => return Ok(Waited::Held(Held { file })),
                 Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < until => {
                     tokio::time::sleep(LOOK_AGAIN).await;
                 }
@@ -523,7 +539,7 @@ impl Held {
     pub(crate) fn try_now(dir: &Path) -> io::Result<Option<Held>> {
         let file = Held::open(dir)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Held { _file: file })),
+            Ok(()) => Ok(Some(Held { file })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error),
         }
@@ -1884,6 +1900,52 @@ mod tests {
             .unwrap();
         let sentence = PairingFailed::Unsettled(why).to_string();
         assert!(sentence.contains("names no address"), "{sentence}");
+    }
+
+    #[test]
+    fn the_directory_is_free_once_its_holder_is_dropped_while_another_thread_starts_a_process() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        let dir = fresh_dir("pairing-held-fork");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let Waited::Held(held) = runtime
+            .block_on(Held::wait(&dir, Duration::from_secs(20)))
+            .unwrap()
+        else {
+            panic!("the directory is free");
+        };
+        // Another thread of the app starts a process while the directory
+        // is held. Until the child runs its program, it has this process's
+        // open files, the lock file among them; here it lingers there.
+        let (mut told, mut tells) = UnixStream::pair().unwrap();
+        let starter = std::thread::spawn(move || {
+            let mut command = std::process::Command::new("true");
+            // SAFETY: the closure runs in the child between fork and exec
+            // and calls only write and nanosleep, which are safe there.
+            unsafe {
+                command.pre_exec(move || {
+                    told.write_all(b"x")?;
+                    std::thread::sleep(Duration::from_secs(3));
+                    Ok(())
+                });
+            }
+            command.status().unwrap()
+        });
+        let mut byte = [0u8; 1];
+        tells.read_exact(&mut byte).unwrap();
+        // The pairing ends: its holder is dropped while the child lingers.
+        drop(held);
+        let free = Held::try_now(&dir).unwrap();
+        assert!(
+            free.is_some(),
+            "the directory is still held after its holder was dropped"
+        );
+        drop(free);
+        assert!(starter.join().unwrap().success());
     }
 
     #[test]

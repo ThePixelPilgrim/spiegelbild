@@ -102,6 +102,10 @@ struct Snapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Completeness {
     Complete,
+    /// The last read could not list the devices at all (that error was
+    /// told): this is the snapshot before it, and a key it does not know
+    /// may have been paired since.
+    Unlisted,
     /// A device file or a person's directory could not be read: a key
     /// this snapshot does not know may be that device's. Whether that was
     /// told since the registry was last complete.
@@ -268,9 +272,17 @@ struct Open {
     place: bool,
 }
 
+/// What the gate knows of the registry.
+enum Registry {
+    /// Never read: every sync key is a fault of the server. Whether a read
+    /// that could not list the devices was told.
+    Unread(Telling),
+    /// The last snapshot taken.
+    Read(Snapshot),
+}
+
 struct State {
-    /// `None` until the registry was read once.
-    snapshot: Option<Snapshot>,
+    registry: Registry,
     /// The sync connections open, by a number of their own: a later one
     /// has a higher number.
     open: BTreeMap<u64, Open>,
@@ -278,10 +290,8 @@ struct State {
     /// The places taken, and the most there are.
     placed: usize,
     most: usize,
-    /// The bad files reported and still bad, and whether the directory of
-    /// the devices could not be read the last time.
+    /// The bad files reported and still bad.
     reported: BTreeSet<PathBuf>,
-    unreadable: bool,
     /// The snapshot's growing too old was told, and it was not read since.
     stale_told: bool,
 }
@@ -319,7 +329,7 @@ fn refuse(connection: &quinn::Connection) {
 
 fn path_of(error: &RegistryError) -> Option<PathBuf> {
     match error {
-        RegistryError::Io { path, .. } => Some(path.clone()),
+        RegistryError::Io { path, .. } | RegistryError::NoSuchDevice { path } => Some(path.clone()),
         _ => None,
     }
 }
@@ -355,13 +365,12 @@ impl Gate {
     pub(crate) fn new(most: usize) -> Arc<Gate> {
         Arc::new(Gate {
             state: Mutex::new(State {
-                snapshot: None,
+                registry: Registry::Unread(Telling::Untold),
                 open: BTreeMap::new(),
                 next: 0,
                 placed: 0,
                 most,
                 reported: BTreeSet::new(),
-                unreadable: false,
                 stale_told: false,
             }),
         })
@@ -390,14 +399,17 @@ impl Gate {
             Ok(listing) => listing,
             Err(error) => {
                 let mut state = self.lock();
-                let first = !state.unreadable;
-                state.unreadable = true;
-                // The snapshot kept says nothing of a device paired since.
-                if let Some(snapshot) = state.snapshot.as_mut()
-                    && snapshot.completeness == Completeness::Complete
-                {
-                    snapshot.completeness = Completeness::Incomplete(Telling::Untold);
-                }
+                // Told once while it stays so. The snapshot kept says
+                // nothing of a device paired since.
+                let first = match &mut state.registry {
+                    Registry::Unread(telling) => {
+                        std::mem::replace(telling, Telling::Told) == Telling::Untold
+                    }
+                    Registry::Read(snapshot) => {
+                        std::mem::replace(&mut snapshot.completeness, Completeness::Unlisted)
+                            != Completeness::Unlisted
+                    }
+                };
                 return if first { vec![error] } else { Vec::new() };
             }
         };
@@ -420,22 +432,18 @@ impl Gate {
         // A read begun before the one taken last says less: a pairing
         // refreshes the snapshot beside the refresh thread, and what it
         // read must not be undone by a read the thread began before it.
-        if state
-            .snapshot
-            .as_ref()
-            .is_some_and(|taken| taken.read_at > read.read_at)
-        {
-            return Vec::new();
-        }
-        state.unreadable = false;
-        if let Some(last) = state.snapshot.as_ref() {
-            snapshot.keep_faults(last, &read.devices, &unreadable);
-            // Told while it stays incomplete.
-            if let (Completeness::Incomplete(now), Completeness::Incomplete(was)) =
-                (&mut snapshot.completeness, last.completeness)
-            {
-                *now = was;
+        match &state.registry {
+            Registry::Read(taken) if taken.read_at > read.read_at => return Vec::new(),
+            Registry::Read(last) => {
+                snapshot.keep_faults(last, &read.devices, &unreadable);
+                // Told while it stays incomplete.
+                if let (Completeness::Incomplete(now), Completeness::Incomplete(was)) =
+                    (&mut snapshot.completeness, last.completeness)
+                {
+                    *now = was;
+                }
             }
+            Registry::Unread(_) => {}
         }
         let new: Vec<RegistryError> = bad
             .into_iter()
@@ -451,7 +459,7 @@ impl Gate {
                 Look::No => refuse(&open.connection),
             }
         }
-        state.snapshot = Some(snapshot);
+        state.registry = Registry::Read(snapshot);
         state.stale_told = false;
         new
     }
@@ -460,21 +468,27 @@ impl Gate {
     /// the tests.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn pairing_open(&self) -> bool {
-        self.lock()
-            .snapshot
-            .as_ref()
-            .is_some_and(Snapshot::pairing_open)
+        match &self.lock().registry {
+            Registry::Read(snapshot) => snapshot.pairing_open(),
+            Registry::Unread(_) => false,
+        }
     }
 
     /// True the first time the snapshot is found incomplete since it was
     /// last complete, for the caller to tell.
     pub(crate) fn incomplete_news(&self) -> bool {
         let mut state = self.lock();
-        match state.snapshot.as_mut().map(|s| &mut s.completeness) {
-            Some(Completeness::Incomplete(telling)) => {
-                std::mem::replace(telling, Telling::Told) == Telling::Untold
-            }
-            Some(Completeness::Complete) | None => false,
+        match &mut state.registry {
+            Registry::Read(Snapshot {
+                completeness: Completeness::Incomplete(telling),
+                ..
+            }) => std::mem::replace(telling, Telling::Told) == Telling::Untold,
+            // A read that could not list the devices told its error.
+            Registry::Read(Snapshot {
+                completeness: Completeness::Complete | Completeness::Unlisted,
+                ..
+            })
+            | Registry::Unread(_) => false,
         }
     }
 
@@ -484,9 +498,10 @@ impl Gate {
     /// old since it was read, for the caller to tell.
     pub(crate) fn sweep_stale(&self) -> bool {
         let mut state = self.lock();
-        let Some(snapshot) = state.snapshot.as_ref() else {
+        let snapshot = match &state.registry {
+            Registry::Read(snapshot) => snapshot,
             // Never read: told as unreadable, and nothing is open.
-            return false;
+            Registry::Unread(_) => return false,
         };
         if snapshot.fresh() {
             return false;
@@ -508,12 +523,16 @@ impl Gate {
     /// [`Ticket::close_older`].
     pub(crate) fn take(self: &Arc<Gate>, key: &PublicKey, connection: &quinn::Connection) -> Taken {
         let mut state = self.lock();
-        let device = match state.snapshot.as_ref().map(|s| s.look(key)) {
-            Some(Look::Fresh(device)) => device.clone(),
-            Some(Look::Stale) => return Taken::Stale,
+        let look = match &state.registry {
+            Registry::Read(snapshot) => snapshot.look(key),
             // Never read: nothing says the key is not paired.
-            Some(Look::Fault) | None => return Taken::Fault,
-            Some(Look::No) => return Taken::Refused,
+            Registry::Unread(_) => Look::Fault,
+        };
+        let device = match look {
+            Look::Fresh(device) => device.clone(),
+            Look::Stale => return Taken::Stale,
+            Look::Fault => return Taken::Fault,
+            Look::No => return Taken::Refused,
         };
         // A device that reconnects (a phone that changed networks) takes
         // the place of its older connection; any other takes a free one.
@@ -575,13 +594,17 @@ impl Judge for Gate {
         // A paired key in a snapshot too old, and any key before the first
         // read, passes the handshake, to be told of the server's fault
         // before its grant, not refused.
-        let sync = match state.snapshot.as_ref().map(|s| s.look(key)) {
-            Some(Look::Fresh(_) | Look::Stale | Look::Fault) | None => Verdict::Accept,
-            Some(Look::No) => Verdict::Refuse,
+        let (look, pairing_open) = match &state.registry {
+            Registry::Read(snapshot) => (snapshot.look(key), snapshot.pairing_open()),
+            Registry::Unread(_) => (Look::Fault, false),
+        };
+        let sync = match look {
+            Look::Fresh(_) | Look::Stale | Look::Fault => Verdict::Accept,
+            Look::No => Verdict::Refuse,
         };
         // Any key may pair while an offer is open, in a snapshot fresh
         // enough.
-        let pairing = if state.snapshot.as_ref().is_some_and(Snapshot::pairing_open) {
+        let pairing = if pairing_open {
             Verdict::Accept
         } else {
             Verdict::Refuse
@@ -742,11 +765,19 @@ mod tests {
         );
     }
 
+    /// Changes the snapshot the gate took.
+    fn change_snapshot(gate: &Gate, change: impl FnOnce(&mut Snapshot)) {
+        match &mut gate.lock().registry {
+            Registry::Read(snapshot) => change(snapshot),
+            Registry::Unread(_) => panic!("the gate never read the registry"),
+        }
+    }
+
     fn age(gate: &Gate) {
         let old = Instant::now()
             .checked_sub(MOST_AGE + Duration::from_millis(100))
             .unwrap();
-        gate.lock().snapshot.as_mut().unwrap().read_at = old;
+        change_snapshot(gate, |snapshot| snapshot.read_at = old);
     }
 
     #[test]
@@ -1143,8 +1174,9 @@ mod tests {
         let old = Instant::now()
             .checked_sub(MOST_AGE + Duration::from_millis(100))
             .unwrap();
-        gate.lock().snapshot.as_mut().unwrap().read_at =
-            old.checked_sub(Duration::from_millis(1)).unwrap();
+        change_snapshot(&gate, |snapshot| {
+            snapshot.read_at = old.checked_sub(Duration::from_millis(1)).unwrap()
+        });
         let mut read = Read::of(&layout, SystemTime::now());
         read.read_at = old;
         assert!(gate.take_read(read).is_empty());

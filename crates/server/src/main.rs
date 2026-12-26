@@ -49,7 +49,9 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
-use spiegelbild_server::{Note, RegistryError, ServeError, Server, Settings, Step, Took};
+use spiegelbild_server::{
+    Enrolment, Note, RegistryError, ServeError, Server, Settings, Step, Took,
+};
 use spiegelbild_transport::{KeyPair, fill_random};
 use spiegelbild_wire::{PairingCode, Secret};
 use tokio::signal::unix::{SignalKind, signal};
@@ -635,7 +637,10 @@ fn name(device: &DeviceId) -> String {
 
 fn enrol(args: &[OsString]) -> Result<(), Exit> {
     // The one option without a value.
-    let again = args.iter().any(|arg| arg == "--again");
+    let enrolment = match args.iter().any(|arg| arg == "--again") {
+        true => Enrolment::Again,
+        false => Enrolment::New,
+    };
     let args: Vec<OsString> = args
         .iter()
         .filter(|arg| *arg != "--again")
@@ -682,10 +687,13 @@ fn enrol(args: &[OsString]) -> Result<(), Exit> {
     let secret = Secret::new(bytes);
     let code =
         PairingCode::new(secret.clone(), *keys.public().as_bytes(), addresses).map_err(failed)?;
-    let ends = if again {
-        spiegelbild_server::enrol_again(&layout, &person, &device, &secret, SystemTime::now())
-    } else {
-        spiegelbild_server::enrol(&layout, &person, &device, &secret, SystemTime::now())
+    let ends = match enrolment {
+        Enrolment::New => {
+            spiegelbild_server::enrol(&layout, &person, &device, &secret, SystemTime::now())
+        }
+        Enrolment::Again => {
+            spiegelbild_server::enrol_again(&layout, &person, &device, &secret, SystemTime::now())
+        }
     }
     .map_err(failed)?;
     std::thread::sleep(OFFER_SEEN_WITHIN);

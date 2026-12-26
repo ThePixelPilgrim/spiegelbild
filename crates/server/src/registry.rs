@@ -94,6 +94,11 @@ pub enum RegistryError {
         path: PathBuf,
         source: io::Error,
     },
+    /// No device's file lies at `path`: there is no such device (or its
+    /// file was removed while it was read).
+    NoSuchDevice {
+        path: PathBuf,
+    },
     /// A person or a device was given no name.
     EmptyName {
         what: &'static str,
@@ -166,9 +171,12 @@ enum OfferKind {
 }
 
 /// Which enrolment the operator asked for.
-#[derive(Clone, Copy)]
-enum Enrolment {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Enrolment {
+    /// A device under a name no device has ([`enrol`]).
     New,
+    /// A device of which the archive holds nothing, paired anew under its
+    /// name (`--again`, [`enrol_again`]).
     Again,
 }
 
@@ -222,7 +230,7 @@ fn make_offer(
         }
         Enrolment::New => OfferKind::New,
         Enrolment::Again => match read_device(&file) {
-            Err(RegistryError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Err(RegistryError::NoSuchDevice { .. }) => {
                 let (person, device) = names();
                 return Err(RegistryError::NothingToReplace { person, device });
             }
@@ -330,7 +338,6 @@ pub fn pair(
     // calls by this name: a file system that ignores case finds another
     // device's file there, which is never written over.
     let path = registry.device_path(id.person(), id.device());
-    let not_found = |error: &RegistryError| matches!(error, RegistryError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound);
     let paired = match (&offer.kind, read_device(&path)) {
         // The crash between writing the device and removing the offer.
         (OfferKind::New, Ok(device)) if device.key == *key && !device.revoked => {
@@ -342,7 +349,7 @@ pub fn pair(
                 old: *old,
             }
         }
-        (OfferKind::New, Err(error)) if not_found(&error) => {
+        (OfferKind::New, Err(RegistryError::NoSuchDevice { .. })) => {
             registry.dir("devices")?;
             make_dir(
                 path.parent()
@@ -368,7 +375,7 @@ pub fn pair(
             }
         }
         (OfferKind::New | OfferKind::Replaces(_), Ok(_)) => return registry.no_such_offer(&offers),
-        (OfferKind::Replaces(_), Err(error)) if not_found(&error) => {
+        (OfferKind::Replaces(_), Err(RegistryError::NoSuchDevice { .. })) => {
             return registry.no_such_offer(&offers);
         }
         (OfferKind::New | OfferKind::Replaces(_), Err(error)) => return Err(error),
@@ -406,9 +413,7 @@ pub fn revoke(layout: &Layout, person: &str, device: &str) -> Result<(), Registr
     let _lock = registry.lock()?;
     let known = match read_device(&path) {
         Ok(known) => known,
-        Err(RegistryError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            return Err(unknown());
-        }
+        Err(RegistryError::NoSuchDevice { .. }) => return Err(unknown()),
         Err(error) => return Err(error),
     };
     if !known.revoked {
@@ -710,7 +715,12 @@ fn same_in_constant_time(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 fn read_device(path: &Path) -> Result<Device, RegistryError> {
-    let text = fs::read_to_string(path).map_err(|source| io_error(path, source))?;
+    let text = fs::read_to_string(path).map_err(|source| match source.kind() {
+        io::ErrorKind::NotFound => RegistryError::NoSuchDevice {
+            path: path.to_path_buf(),
+        },
+        _ => io_error(path, source),
+    })?;
     let mut lines = text.lines();
     let key = lines
         .next()
@@ -750,7 +760,7 @@ fn read_offer(path: &Path) -> Result<Option<Offer>, RegistryError> {
         Err(source) => return Err(io_error(path, source)),
     };
     let (mut secret, mut person, mut device, mut ends) = (None, None, None, None);
-    let mut kind = Some(OfferKind::New);
+    let mut replaces = ReplacesLine::Absent;
     for line in text.lines() {
         if let Some(hex) = line.strip_prefix("secret ") {
             secret = ContentHash::from_hex(hex).map(|hash| *hash.as_bytes());
@@ -761,12 +771,20 @@ fn read_offer(path: &Path) -> Result<Option<Offer>, RegistryError> {
         } else if let Some(time) = line.strip_prefix("ends ") {
             ends = time.parse().ok();
         } else if let Some(hex) = line.strip_prefix("replaces ") {
-            kind = ContentHash::from_hex(hex)
-                .map(|hash| OfferKind::Replaces(PublicKey::from_bytes(*hash.as_bytes())));
+            replaces = match ContentHash::from_hex(hex) {
+                Some(hash) => ReplacesLine::Key(PublicKey::from_bytes(*hash.as_bytes())),
+                None => ReplacesLine::Unparseable,
+            };
         }
     }
-    match (secret, person, device, ends, kind) {
-        (Some(secret), Some(person), Some(device), Some(ends), Some(kind)) => Ok(Some(Offer {
+    let kind = match replaces {
+        // An offer written before there were offers to pair anew.
+        ReplacesLine::Absent => OfferKind::New,
+        ReplacesLine::Key(key) => OfferKind::Replaces(key),
+        ReplacesLine::Unparseable => return Err(invalid(path, "this is no pairing offer")),
+    };
+    match (secret, person, device, ends) {
+        (Some(secret), Some(person), Some(device), Some(ends)) => Ok(Some(Offer {
             path: path.to_path_buf(),
             secret,
             person,
@@ -776,6 +794,16 @@ fn read_offer(path: &Path) -> Result<Option<Offer>, RegistryError> {
         })),
         _ => Err(invalid(path, "this is no pairing offer")),
     }
+}
+
+/// What an offer's `replaces` line says.
+enum ReplacesLine {
+    /// There is none: the offer pairs a new device.
+    Absent,
+    /// The key whose place the paired key takes.
+    Key(PublicKey),
+    /// It holds no key: the file is no pairing offer.
+    Unparseable,
 }
 
 /// Removes the files of `offers` and flushes their directory.
@@ -850,6 +878,12 @@ impl fmt::Display for RegistryError {
                 f,
                 "the device registry cannot use {}: {source}. \
                  The server needs to read and write its archive directory.",
+                path.display()
+            ),
+            Self::NoSuchDevice { path } => write!(
+                f,
+                "the device registry has no device's file {}; the list of devices shows the \
+                 names.",
                 path.display()
             ),
             Self::EmptyName { what } => write!(f, "the {what} needs a name."),

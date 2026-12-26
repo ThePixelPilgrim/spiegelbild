@@ -157,16 +157,26 @@ pub struct Record {
 pub struct RecordError {
     path: PathBuf,
     why: String,
-    /// The kind of the error that kept the file from being read; none when
-    /// it was read and is no record.
-    kind: Option<io::ErrorKind>,
+    fault: RecordFault,
+}
+
+/// What is wrong with a pairing record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordFault {
+    /// It was read, and is no pairing record.
+    NotARecord,
+    /// It could not be read; the kind of the error.
+    Unreadable(io::ErrorKind),
 }
 
 impl RecordError {
     /// Whether the file could be read and is no pairing record (rather
     /// than a file that could not be read).
     pub fn is_not_a_record(&self) -> bool {
-        self.kind.is_none()
+        match self.fault {
+            RecordFault::NotARecord => true,
+            RecordFault::Unreadable(_) => false,
+        }
     }
 }
 
@@ -289,7 +299,7 @@ impl Record {
                 return Err(RecordError {
                     path,
                     why: error.to_string(),
-                    kind: Some(error.kind()),
+                    fault: RecordFault::Unreadable(error.kind()),
                 });
             }
         };
@@ -298,7 +308,7 @@ impl Record {
             None => Err(RecordError {
                 path,
                 why: "it is not a pairing record".into(),
-                kind: None,
+                fault: RecordFault::NotARecord,
             }),
         }
     }
@@ -463,6 +473,14 @@ pub(crate) struct Held {
     _file: File,
 }
 
+/// How a wait for the directory ended.
+pub(crate) enum Waited {
+    /// The directory is held.
+    Held(Held),
+    /// Another still held it when the wait's bound was reached.
+    TimedOut,
+}
+
 impl Held {
     fn open(dir: &Path) -> io::Result<File> {
         OpenOptions::new()
@@ -474,18 +492,17 @@ impl Held {
             .open(dir.join(LOCK_FILE))
     }
 
-    /// Holds `dir`, waiting while another holds it, at most `within`;
-    /// `None` when another still holds it then.
-    pub(crate) async fn wait(dir: &Path, within: Duration) -> io::Result<Option<Held>> {
+    /// Holds `dir`, waiting while another holds it, at most `within`.
+    pub(crate) async fn wait(dir: &Path, within: Duration) -> io::Result<Waited> {
         let file = Held::open(dir)?;
         let until = tokio::time::Instant::now() + within;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Some(Held { _file: file })),
+                Ok(()) => return Ok(Waited::Held(Held { _file: file })),
                 Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < until => {
                     tokio::time::sleep(LOOK_AGAIN).await;
                 }
-                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::WouldBlock) => return Ok(Waited::TimedOut),
                 Err(TryLockError::Error(error)) => return Err(error),
             }
         }
@@ -519,11 +536,12 @@ pub async fn forget(dir: &Path, settings: Settings) -> Result<(), PairingFailed>
     if !dir.try_exists().map_err(storage)? {
         return Ok(());
     }
-    let Some(_held) = Held::wait(dir, settings.wait_for_directory)
+    let _held = match Held::wait(dir, settings.wait_for_directory)
         .await
         .map_err(storage)?
-    else {
-        return Err(PairingFailed::PairingUnderWay);
+    {
+        Waited::Held(held) => held,
+        Waited::TimedOut => return Err(PairingFailed::PairingUnderWay),
     };
     // Every state goes to unpaired, a record or key that cannot be read
     // too; in the unpaired one, the part files a writer left are removed.
@@ -929,11 +947,12 @@ pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Paired, 
         .mode(0o700)
         .create(dir)
         .map_err(storage)?;
-    let Some(_held) = Held::wait(dir, settings.wait_for_directory)
+    let _held = match Held::wait(dir, settings.wait_for_directory)
         .await
         .map_err(storage)?
-    else {
-        return Err(PairingFailed::PairingUnderWay);
+    {
+        Waited::Held(held) => held,
+        Waited::TimedOut => return Err(PairingFailed::PairingUnderWay),
     };
     pair_held(code, dir, settings).await
 }
@@ -953,34 +972,36 @@ async fn pair_held(
         state = match state {
             State::Unpaired => State::make_key(dir)?,
             State::KeyNeverSent(identity) => return request(identity, &code, dir, settings).await,
-            // An earlier pairing with the code's server: settled first, at
-            // the record's addresses and the code's.
-            State::Pending { record, identity } if record.server() == server => {
-                match settle(
-                    &identity,
-                    &record,
-                    code.addresses(),
-                    dir,
-                    Arc::new(Nothing),
-                    settings,
-                )
-                .await
-                {
-                    Settled::Paired(connection, written) => {
-                        close_quietly(connection).await;
-                        return written.map(Paired::Earlier).map_err(storage);
+            State::Pending { record, identity } => match CodeNames::of(&record, server) {
+                // An earlier pairing with the code's server: settled first,
+                // at the record's addresses and the code's.
+                CodeNames::RecordsServer => {
+                    match settle(
+                        &identity,
+                        &record,
+                        code.addresses(),
+                        dir,
+                        Arc::new(Nothing),
+                        settings,
+                    )
+                    .await
+                    {
+                        Settled::Paired(connection, written) => {
+                            close_quietly(connection).await;
+                            return written.map(Paired::Earlier).map_err(storage);
+                        }
+                        Settled::NotPaired(forgotten) => {
+                            forgotten.map_err(storage)?;
+                            State::Unpaired
+                        }
+                        Settled::Unsettled(why) => return Err(PairingFailed::Unsettled(why)),
                     }
-                    Settled::NotPaired(forgotten) => {
-                        forgotten.map_err(storage)?;
-                        State::Unpaired
-                    }
-                    Settled::Unsettled(why) => return Err(PairingFailed::Unsettled(why)),
                 }
-            }
-            // An earlier pairing with another server: the code names the
-            // server the person wants now. The key went out, so it goes
-            // with the record, and the code pairs under a new key.
-            State::Pending { .. } => State::discard(dir).map_err(storage)?,
+                // An earlier pairing with another server: the code names
+                // the server the person wants now. The key went out, so it
+                // goes with the record, and the code pairs under a new key.
+                CodeNames::AnotherServer => State::discard(dir).map_err(storage)?,
+            },
             // A crash inside `forget`, a key or a record damaged: the
             // valid code repairs it. What is there goes, and the code
             // pairs under a new key; a damaged key is never sent.
@@ -995,6 +1016,24 @@ async fn pair_held(
                 )));
             }
         };
+    }
+}
+
+/// Which server a code names, beside a pending record.
+enum CodeNames {
+    /// The pending record's own server.
+    RecordsServer,
+    /// Another server.
+    AnotherServer,
+}
+
+impl CodeNames {
+    fn of(record: &Record, server: PublicKey) -> CodeNames {
+        if record.server() == server {
+            CodeNames::RecordsServer
+        } else {
+            CodeNames::AnotherServer
+        }
     }
 }
 

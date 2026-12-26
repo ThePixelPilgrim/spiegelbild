@@ -76,7 +76,9 @@ anything (`devices` shows its device `empty`) is paired anew under the
 same name with `enrol … --again`: when a phone pairs with that code, its
 key takes the place of the old one, which is refused from then on; until
 then the old key stays valid. A device that is revoked or has pictures
-is not paired anew: a phone that replaces it gets a new name.
+is not paired anew: a phone that replaces it gets a new name. Between the
+check that a device holds nothing and the pairing, a first picture of the
+old phone can still arrive; the server then voids the offer and says so.
 
 ## License
 

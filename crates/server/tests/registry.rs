@@ -1199,9 +1199,13 @@ fn a_device_with_nothing_in_the_archive_is_paired_anew_under_its_name() {
     let old = who_is(&layout, &KEY).unwrap().expect("still admitted");
     assert_eq!(old.id, DeviceId::new("anna", "Pixel"));
     assert!(!old.revoked);
+    // Paired, and told as taking the old key's place.
     assert_eq!(
         pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
-        Pairing::Paired(DeviceId::new("anna", "Pixel"))
+        Pairing::Replaced {
+            device: DeviceId::new("anna", "Pixel"),
+            old: KEY
+        }
     );
     assert_eq!(who_is(&layout, &KEY).unwrap(), None, "the old key is gone");
     let new = who_is(&layout, &NEW_KEY).unwrap().expect("the new key");
@@ -1231,17 +1235,32 @@ fn a_device_with_a_directory_in_the_archive_is_not_paired_anew() {
 }
 
 #[test]
-fn an_offer_to_pair_anew_pairs_nothing_once_the_device_has_pictures() {
+fn an_offer_to_pair_anew_is_void_once_the_device_has_pictures_and_counts_no_wrong_secret() {
     let (root, layout) = paired_anna("registry-again-pictures-later");
     enrol_again(&layout, "anna", "Pixel", &AGAIN_SECRET, at(T + 2)).unwrap();
+    // Somebody else's offer, open beside it.
+    enrol(&layout, "ben", "phone", &OTHER_SECRET, at(T + 2)).unwrap();
+    let count = read_count(&root);
     // The old phone sent a picture after all.
     fs::create_dir_all(root.join("devices/anna/Pixel/DCIM")).unwrap();
+    // The new phone's secret is right: the offer is void, not wrong.
+    assert_eq!(
+        pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
+        Pairing::OfferVoid(DeviceId::new("anna", "Pixel"))
+    );
+    assert_eq!(who_is(&layout, &KEY).unwrap().unwrap().key, KEY);
+    assert_eq!(who_is(&layout, &NEW_KEY).unwrap(), None);
+    assert_eq!(read_count(&root), count, "no wrong secret counted");
+    // The void offer is gone, and the other stays open.
+    assert_eq!(offers_of(&root).len(), 1, "{:?}", offers_of(&root));
     assert_eq!(
         pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
         Pairing::NoSuchOffer
     );
-    assert_eq!(who_is(&layout, &KEY).unwrap().unwrap().key, KEY);
-    assert_eq!(who_is(&layout, &NEW_KEY).unwrap(), None);
+    assert_eq!(
+        pair(&layout, &OTHER_SECRET, &OTHER_KEY, at(T + 3)).unwrap(),
+        Pairing::Paired(DeviceId::new("ben", "phone"))
+    );
 }
 
 #[test]

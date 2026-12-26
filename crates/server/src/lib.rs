@@ -14,5 +14,5 @@ pub use registry::{
     revoke, who_is,
 };
 
-pub use serve::{Clock, Note, ServeError, Server, Settings, Sink, serve};
+pub use serve::{Clock, Note, ServeError, Server, Settings, Sink, Took, serve};
 pub use session::{Fault, Order, Session, Step, UnworkableLimits};

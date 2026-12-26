@@ -96,12 +96,28 @@ pub enum Note {
     /// A device connected and was taken. Told on the session's thread,
     /// before any other note of the connection.
     Connected { device: DeviceId },
-    /// A device paired as `device`.
-    Paired { device: DeviceId },
+    /// A device paired as `device`; `took` says whether its key took the
+    /// place of an earlier key of that name.
+    Paired { device: DeviceId, took: Took },
+    /// The offer to pair `device` anew (`enrol --again`) was void when a
+    /// phone gave its secret: the archive holds pictures of the device
+    /// since. The phone was told no such offer; a new phone is enrolled
+    /// under a new name.
+    OfferVoid { device: DeviceId },
     /// The registry failed while a device paired (its look-up of the
     /// secret); the device was told the server failed. Only a device let
     /// in while an offer is open can come so far, at most four at once.
     PairingFault(RegistryError),
+}
+
+/// What a key paired in took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Took {
+    /// A name no device had.
+    NewName,
+    /// The name of a device paired anew (`enrol --again`): the place of
+    /// this earlier key, which is no longer admitted.
+    PlaceOf(PublicKey),
 }
 
 /// Where the server's notes go. Called on the sessions' threads, the

@@ -49,7 +49,7 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
-use spiegelbild_server::{Note, RegistryError, ServeError, Server, Settings, Step};
+use spiegelbild_server::{Note, RegistryError, ServeError, Server, Settings, Step, Took};
 use spiegelbild_transport::{KeyPair, fill_random};
 use spiegelbild_wire::{PairingCode, Secret};
 use tokio::signal::unix::{SignalKind, signal};
@@ -575,7 +575,19 @@ fn tell(note: Note) {
     let line = match note {
         Note::Connected { device } => format!("connected {}", name(&device)),
         Note::Ended { device } => format!("disconnected {}", name(&device)),
-        Note::Paired { device } => format!("paired {}", name(&device)),
+        Note::Paired { device, took } => match took {
+            Took::NewName => format!("paired {}", name(&device)),
+            Took::PlaceOf(old) => format!(
+                "paired {} in the place of its earlier key {}",
+                name(&device),
+                &old.to_string()[..16]
+            ),
+        },
+        Note::OfferVoid { device } => format!(
+            "{} has pictures since --again; its offer is void; enrol the new phone under a new \
+             name",
+            name(&device)
+        ),
         Note::Fault { device, fault } => {
             let doing = match fault.step {
                 Step::LookUp => "looking it up",

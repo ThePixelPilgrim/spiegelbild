@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use spiegelbild_archive::{ContentHash, Layout};
 use spiegelbild_client::{
-    Closed, Ending, Event, Handle, Hash, Identity, Paired, Picture, Record, Settings, Source,
-    connect, connect_paired, pair,
+    Closed, Ending, Event, Handle, Hash, Identity, Paired, PairingFailed, Picture, Record,
+    Settings, Source, connect, connect_paired, pair,
 };
 use spiegelbild_transport::KeyPair;
 use spiegelbild_wire::PairingCode;
@@ -1408,7 +1408,12 @@ fn a_phone_that_lost_its_pairing_before_it_sent_anything_is_paired_anew_under_it
         .await;
         syncs(&new_phone, &root, 7).await;
     });
-    server.line_where("the pairing's line", |line| line == "paired anna/phone");
+    // Told as taking the earlier key's place.
+    let took = format!(
+        "paired anna/phone in the place of its earlier key {}",
+        &old_key[..16]
+    );
+    server.line_where("the pairing's line", |line| line == took);
     let new_key = Identity::load_or_make(&new_phone)
         .unwrap()
         .public()
@@ -1425,5 +1430,50 @@ fn a_phone_that_lost_its_pairing_before_it_sent_anything_is_paired_anew_under_it
         sentence.contains("has pictures in the archive"),
         "{sentence}"
     );
+    stops_on(server, "TERM");
+}
+
+#[test]
+fn an_offer_to_pair_anew_whose_device_sent_a_picture_since_is_void_and_the_operator_is_told() {
+    let dir = fresh_dir("enrol-again-void");
+    let root = dir.join("archive");
+    let (old_phone, new_phone) = (dir.join("old-phone"), dir.join("new-phone"));
+    let (mut server, _, at) = serve(&root, "127.0.0.1:0");
+    let address = at.to_string();
+    let enrol = ["enrol", path(&root), "anna", "phone", "--address", &address];
+    let enrolled = run(&enrol);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    let code = code_in(&enrolled.out);
+    on_runtime(async {
+        let paired = within("the pairing", pair(&code, &old_phone, Settings::default())).await;
+        assert!(matches!(paired, Ok(Paired::New(_))), "{paired:?}");
+    });
+    let again = [
+        "enrol",
+        path(&root),
+        "anna",
+        "phone",
+        "--again",
+        "--address",
+        &address,
+    ];
+    let enrolled = run(&again);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    let code = code_in(&enrolled.out);
+    on_runtime(async {
+        // The old phone was only switched off: its first picture arrives
+        // between the check and the pairing.
+        syncs(&old_phone, &root, 9).await;
+        let paired = within("the pairing", pair(&code, &new_phone, Settings::default())).await;
+        // The same answer as for an offer that is gone.
+        assert_eq!(paired.err(), Some(PairingFailed::NoSuchOffer));
+        connects(&old_phone)
+            .await
+            .expect("the old phone still connects");
+    });
+    server.line_where("the void offer's line", |line| {
+        line == "anna/phone has pictures since --again; its offer is void; enrol the new phone \
+                 under a new name"
+    });
     stops_on(server, "TERM");
 }

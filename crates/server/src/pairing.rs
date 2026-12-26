@@ -52,7 +52,7 @@ use spiegelbild_wire::{LookedUp, PairingCommand, Secret, ServerPairing, close};
 
 use crate::gate::Gate;
 use crate::registry::{self, Pairing, RegistryError};
-use crate::serve::{Clock, Note, Settings, Sink};
+use crate::serve::{Clock, Note, Settings, Sink, Took};
 
 /// The most pairings under way at once.
 pub(crate) const MOST_PAIRINGS: usize = 4;
@@ -302,11 +302,23 @@ async fn look_up(
     let joined = tokio::task::spawn_blocking(move || {
         let _place = place;
         let paired = registry::pair(&pairings.layout, &secret, &key, (pairings.clock)());
-        if let Ok(Pairing::Paired(device)) = &paired {
-            let device = device.clone();
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (pairings.sink)(Note::Paired { device })
-            }));
+        let note = match &paired {
+            Ok(Pairing::Paired(device)) => Some(Note::Paired {
+                device: device.clone(),
+                took: Took::NewName,
+            }),
+            Ok(Pairing::Replaced { device, old }) => Some(Note::Paired {
+                device: device.clone(),
+                took: Took::PlaceOf(*old),
+            }),
+            Ok(Pairing::OfferVoid(device)) => Some(Note::OfferVoid {
+                device: device.clone(),
+            }),
+            Ok(Pairing::NoSuchOffer) | Err(_) => None,
+        };
+        if let Some(note) = note {
+            let _ =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (pairings.sink)(note)));
         }
         if paired.is_ok() {
             for error in pairings.gate.refresh(&pairings.layout, (pairings.clock)()) {
@@ -324,11 +336,14 @@ async fn look_up(
     })
     .await;
     match joined {
-        Ok(Ok(Pairing::Paired(device))) => Ok(LookedUp::PairAs {
-            person: device.person().to_string(),
-            device: device.device().to_string(),
-        }),
-        Ok(Ok(Pairing::NoSuchOffer)) => Ok(LookedUp::NoSuchOffer),
+        Ok(Ok(Pairing::Paired(device) | Pairing::Replaced { device, .. })) => {
+            Ok(LookedUp::PairAs {
+                person: device.person().to_string(),
+                device: device.device().to_string(),
+            })
+        }
+        // A void offer is answered as one that is gone.
+        Ok(Ok(Pairing::NoSuchOffer | Pairing::OfferVoid(_))) => Ok(LookedUp::NoSuchOffer),
         Ok(Err(error)) => Err(Failed::Registry(error)),
         Err(_) => Err(Failed::Thread),
     }

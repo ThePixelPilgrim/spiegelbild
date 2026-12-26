@@ -73,9 +73,18 @@ pub struct Device {
 /// What a pairing came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pairing {
+    /// Paired as a device under a name no device had.
     Paired(DeviceId),
+    /// Paired anew under the name of `device` (`enrol --again`): the key
+    /// took the place of `old`, which is no longer admitted.
+    Replaced { device: DeviceId, old: PublicKey },
     /// Wrong, used or expired: the three are not told apart.
     NoSuchOffer,
+    /// The offer to pair `device` anew, whose secret was given, is void:
+    /// the archive holds pictures of the device since it was made (its
+    /// old phone was only switched off). The offer is removed and no
+    /// wrong secret is counted; the phone is told no such offer.
+    OfferVoid(DeviceId),
 }
 
 /// Why the registry refused or failed, in a sentence for the operator.
@@ -281,6 +290,10 @@ fn holds_anything(layout: &Layout, device: &DeviceId) -> Result<bool, RegistryEr
 /// the first two, the offer pairs the same key again, to the same answer,
 /// and no other key.
 ///
+/// An offer to pair a device anew pairs as [`Pairing::Replaced`]; when the
+/// archive holds pictures of the device since the offer was made, the
+/// offer is removed and nothing is counted ([`Pairing::OfferVoid`]).
+///
 /// Every other case is [`Pairing::NoSuchOffer`] and is handled alike, so
 /// that its answer and what it leaves behind do not tell a wrong secret from
 /// a used or ended offer or a key paired as another device.
@@ -318,9 +331,17 @@ pub fn pair(
     // device's file there, which is never written over.
     let path = registry.device_path(id.person(), id.device());
     let not_found = |error: &RegistryError| matches!(error, RegistryError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound);
-    match (&offer.kind, read_device(&path)) {
+    let paired = match (&offer.kind, read_device(&path)) {
         // The crash between writing the device and removing the offer.
-        (_, Ok(device)) if device.key == *key && !device.revoked => {}
+        (OfferKind::New, Ok(device)) if device.key == *key && !device.revoked => {
+            Pairing::Paired(id)
+        }
+        (OfferKind::Replaces(old), Ok(device)) if device.key == *key && !device.revoked => {
+            Pairing::Replaced {
+                device: id,
+                old: *old,
+            }
+        }
         (OfferKind::New, Err(error)) if not_found(&error) => {
             registry.dir("devices")?;
             make_dir(
@@ -328,21 +349,30 @@ pub fn pair(
                     .expect("a device lies in its person's directory"),
             )?;
             write_whole(&path, format!("key {key}\n").as_bytes())?;
+            Pairing::Paired(id)
         }
         // The phone that lost its pairing: the new key takes the old one's
         // place, in one write, while the device is still not revoked and
-        // the archive still holds nothing of it.
-        (OfferKind::Replaces(old), Ok(device))
-            if device.key == *old && !device.revoked && !holds_anything(layout, &id)? =>
-        {
+        // the archive still holds nothing of it. Its old phone may have
+        // sent a picture since the offer was made: the offer is void, the
+        // secret was right, and nothing is counted.
+        (OfferKind::Replaces(old), Ok(device)) if device.key == *old && !device.revoked => {
+            if holds_anything(layout, &id)? {
+                remove_all(std::slice::from_ref(offer))?;
+                return Ok(Pairing::OfferVoid(id));
+            }
             write_whole(&path, format!("key {key}\n").as_bytes())?;
+            Pairing::Replaced {
+                device: id,
+                old: *old,
+            }
         }
         (OfferKind::New | OfferKind::Replaces(_), Ok(_)) => return registry.no_such_offer(&offers),
         (OfferKind::Replaces(_), Err(error)) if not_found(&error) => {
             return registry.no_such_offer(&offers);
         }
         (OfferKind::New | OfferKind::Replaces(_), Err(error)) => return Err(error),
-    }
+    };
     remove_all(std::slice::from_ref(offer))?;
     // The device is on the disk for good: it is paired whatever follows. A
     // count that cannot be set back voids the other offers instead.
@@ -354,7 +384,7 @@ pub fn pair(
             .collect();
         let _ = remove_all(&others);
     }
-    Ok(Pairing::Paired(id))
+    Ok(paired)
 }
 
 /// Marks `person`'s `device` revoked: it stays listed under its name, and

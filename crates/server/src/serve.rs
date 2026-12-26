@@ -116,8 +116,8 @@ pub enum Note {
 /// What the look after the write of a device paired anew found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
-    /// Pictures, of its earlier phone: both phones' pictures are under the
-    /// device's name.
+    /// Pictures: most likely of its earlier phone, then both phones'
+    /// pictures are under the device's name.
     Pictures,
     /// The archive could not be read; the error in words.
     Unknown(String),

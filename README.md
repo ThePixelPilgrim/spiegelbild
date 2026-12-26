@@ -79,13 +79,15 @@ then the old key stays valid. A device that is revoked or has pictures
 is not paired anew: a phone that replaces it gets a new name. Between the
 check that a device holds nothing and the pairing, a first picture of the
 old phone can still arrive; the server then voids the offer and says so.
-The last of those checks and the writing of the new key are not one step
-either: a picture that arrives just between them is not stopped. The
-server looks at the device again after the write and says so in its
-output; both phones' pictures are then under the device's name.
 It does the same when the device was revoked or its entry removed in the
 meantime: the phone is told the code was not taken, and the server's
-output says why.
+output says why. The last of those checks and the writing of the new key
+are not one step either: a picture of the old phone that arrives just
+between them is not stopped. The server looks at the device once more
+just after the write and says in its output when it finds pictures
+there. The old phone is shut out only a moment after that look, and a
+picture it is storing then still lands: such a picture goes unreported.
+Either way, both phones' pictures are then under the one name.
 
 ## License
 

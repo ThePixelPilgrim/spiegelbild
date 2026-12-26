@@ -108,9 +108,12 @@ pub enum Pairing {
 /// arrive between them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Meanwhile {
-    /// Nothing: the device's pictures are the new phone's.
+    /// Nothing at the look; a picture the old phone was storing at that
+    /// moment can still land after it.
     Nothing,
-    /// Pictures, of the earlier phone: both phones' pictures are under the
+    /// Pictures: most likely of the earlier phone (in a pairing that
+    /// crashed between the write and the removal of the offer, they can
+    /// be the new phone's). Both phones' pictures are then under the
     /// device's name.
     Pictures,
     /// It could not be read; the error in words.

@@ -659,14 +659,17 @@ fn line_of(note: Note) -> String {
             if sessions == 1 { "" } else { "s" }
         ),
         Note::FoundMeanwhile { device, found } => match found {
+            // The look comes after the write: a picture of the new phone
+            // may be there too, and one of the earlier phone that lands
+            // later is not seen (see the README).
             Found::Pictures => format!(
-                "{} received pictures of its earlier phone while the new one was paired; both \
-                 phones' pictures are under this name",
+                "pictures were found under {} just after its new key was written; most likely \
+                 they are its earlier phone's",
                 name(&device)
             ),
             Found::Unknown(why) => format!(
-                "whether {} received pictures of its earlier phone while the new one was paired \
-                 cannot be told: {why}",
+                "whether pictures are under {} just after its new key was written cannot be \
+                 told: {why}",
                 name(&device)
             ),
         },
@@ -1192,23 +1195,23 @@ mod tests {
     }
 
     #[test]
-    fn pictures_found_after_a_device_was_paired_anew_are_told_as_both_phones_pictures() {
+    fn pictures_found_after_a_device_was_paired_anew_are_told_as_most_likely_the_earlier_phones() {
         let device = DeviceId::new("anna", "phone");
         assert_eq!(
             line_of(Note::FoundMeanwhile {
                 device: device.clone(),
                 found: Found::Pictures
             }),
-            "anna/phone received pictures of its earlier phone while the new one was paired; \
-             both phones' pictures are under this name"
+            "pictures were found under anna/phone just after its new key was written; most \
+             likely they are its earlier phone's"
         );
         assert_eq!(
             line_of(Note::FoundMeanwhile {
                 device,
                 found: Found::Unknown("Permission denied (os error 13)".into())
             }),
-            "whether anna/phone received pictures of its earlier phone while the new one was \
-             paired cannot be told: Permission denied (os error 13)"
+            "whether pictures are under anna/phone just after its new key was written cannot \
+             be told: Permission denied (os error 13)"
         );
     }
 

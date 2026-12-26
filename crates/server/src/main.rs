@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! spiegelbild serve <archive directory> [--listen <address:port>]
-//! spiegelbild enrol <archive directory> <person> <device> --address <address[:port]>...
+//! spiegelbild enrol <archive directory> <person> <device> [--again] --address <address[:port]>...
 //! spiegelbild devices <archive directory>
 //! spiegelbild revoke <archive directory> <person> <device>
 //! ```
@@ -60,7 +60,7 @@ spiegelbild: a self-hosted photo and video backup for phones.
 
 usage:
   spiegelbild serve <archive directory> [--listen <address:port>]
-  spiegelbild enrol <archive directory> <person> <device>
+  spiegelbild enrol <archive directory> <person> <device> [--again]
                     --address <address[:port]> [--address ...]
   spiegelbild devices <archive directory>
   spiegelbild revoke <archive directory> <person> <device>
@@ -69,8 +69,10 @@ serve    keeps the archive and takes pictures from the paired phones;
          by default on UDP port 47474 of all addresses, IPv6 and IPv4;
          --listen with port 0 lets the system choose the port
 enrol    makes a pairing code for one phone, valid for 10 minutes;
-         --address is where the phone reaches the server (at most 8)
-devices  lists the phones: person, device, key, and whether revoked
+         --address is where the phone reaches the server (at most 8);
+         --again: anew for a device of which the archive holds nothing
+devices  lists the phones: person, device, key, paired or revoked,
+         and whether the archive holds pictures of it
 revoke   stops a phone's key from being accepted; its pictures stay
 ";
 
@@ -329,7 +331,7 @@ fn reachable(text: &str, at: SocketAddr) -> Result<SocketAddr, Exit> {
 
 const SERVE: &str = "spiegelbild serve <archive directory> [--listen <address:port>]";
 const ENROL: &str =
-    "spiegelbild enrol <archive directory> <person> <device> --address <address[:port]>";
+    "spiegelbild enrol <archive directory> <person> <device> [--again] --address <address[:port]>";
 const DEVICES: &str = "spiegelbild devices <archive directory>";
 const REVOKE: &str = "spiegelbild revoke <archive directory> <person> <device>";
 
@@ -620,6 +622,14 @@ fn name(device: &DeviceId) -> String {
 }
 
 fn enrol(args: &[OsString]) -> Result<(), Exit> {
+    // The one option without a value.
+    let again = args.iter().any(|arg| arg == "--again");
+    let args: Vec<OsString> = args
+        .iter()
+        .filter(|arg| *arg != "--again")
+        .cloned()
+        .collect();
+    let args = &args[..];
     let parsed = parse(
         "enrol",
         ENROL,
@@ -660,8 +670,12 @@ fn enrol(args: &[OsString]) -> Result<(), Exit> {
     let secret = Secret::new(bytes);
     let code =
         PairingCode::new(secret.clone(), *keys.public().as_bytes(), addresses).map_err(failed)?;
-    let ends = spiegelbild_server::enrol(&layout, &person, &device, &secret, SystemTime::now())
-        .map_err(failed)?;
+    let ends = if again {
+        spiegelbild_server::enrol_again(&layout, &person, &device, &secret, SystemTime::now())
+    } else {
+        spiegelbild_server::enrol(&layout, &person, &device, &secret, SystemTime::now())
+    }
+    .map_err(failed)?;
     std::thread::sleep(OFFER_SEEN_WITHIN);
     let mut text = String::from("pairing code:\n\n");
     let shown = code.to_string();
@@ -699,16 +713,23 @@ fn devices(args: &[OsString]) -> Result<(), Exit> {
     // Tab-separated: names may hold spaces.
     for device in &devices {
         let key = device.key.to_string();
-        let mut line = format!(
-            "{}\t{}\t{}",
+        let state = if device.revoked { "revoked" } else { "paired" };
+        let held = match spiegelbild_archive::holds_anything_of(&layout, &device.id) {
+            Ok(true) => "has pictures",
+            Ok(false) => "empty",
+            Err(error) => {
+                return Err(failed(format!(
+                    "the archive's tree of {} cannot be read: {error}",
+                    name(&device.id)
+                )));
+            }
+        };
+        say(&format!(
+            "{}\t{}\t{}\t{state}\t{held}",
             device.id.person(),
             device.id.device(),
             &key[..16]
-        );
-        if device.revoked {
-            line.push_str("\trevoked");
-        }
-        say(&line);
+        ));
     }
     let Some(last) = bad.last() else {
         return Ok(());

@@ -31,6 +31,17 @@ impl DeviceId {
     }
 }
 
+/// Whether the archive holds anything of `device`: whether its tree has
+/// a directory of it. Reads, and makes or changes nothing.
+pub fn holds_anything_of(layout: &Layout, device: &DeviceId) -> io::Result<bool> {
+    let tree = layout.devices().join(&device.person).join(&device.device);
+    match fs::symlink_metadata(tree) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Links a stored content into the tree of the device that sent it, under
 /// the album and the name the device knows it by, and notes the entry's place
 /// beside the content: one line, relative to `devices/`, once.

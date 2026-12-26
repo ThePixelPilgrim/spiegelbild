@@ -36,6 +36,8 @@ component DeviceRegistry
   promises "a peer that tries pairing secrets learns nothing from the answers and is slowed until guessing is hopeless"
     see ARCH_D6
     at "crates/server/src/registry.rs#pair", "crates/server/src/pairing.rs#drive"
+  promises "a device of which the archive holds nothing can be paired anew under its name by the operator's word; the earlier key is admitted until the new one is paired and never after"
+    at "crates/server/src/registry.rs#enrol_again", "crates/server/src/registry.rs#pair", "crates/archive/src/device_tree.rs#holds_anything_of", "crates/server/src/main.rs#enrol"
   unsaid   the operator's commands, the form of the code, how long an offer is valid, where identities are kept
 
 component Announcer

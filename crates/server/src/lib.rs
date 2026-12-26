@@ -10,8 +10,8 @@ mod serve;
 mod session;
 
 pub use registry::{
-    Device, Pairing, RegistryError, enrol, is_pairing_open, list, list_readable, pair, revoke,
-    who_is,
+    Device, Pairing, RegistryError, enrol, enrol_again, is_pairing_open, list, list_readable, pair,
+    revoke, who_is,
 };
 
 pub use serve::{Clock, Note, ServeError, Server, Settings, Sink, serve};

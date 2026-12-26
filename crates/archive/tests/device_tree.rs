@@ -6,7 +6,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use spiegelbild_archive::{
-    ContentHash, ContentStore, DeviceId, Layout, device_entries, link_device_entry,
+    ContentHash, ContentStore, DeviceId, Layout, device_entries, holds_anything_of,
+    link_device_entry,
 };
 
 fn store(layout: &Layout, bytes: &[u8]) -> ContentHash {
@@ -666,4 +667,26 @@ fn a_call_waits_for_the_lock_on_the_stored_content() {
         common::device_note_lines(&layout, &hash),
         ["christoph/pixel-9/Camera/IMG_1.jpg"]
     );
+}
+
+#[test]
+fn the_archive_holds_something_of_a_device_once_its_tree_has_a_directory() {
+    let root = common::fresh_dir("device-holds-anything");
+    let layout = Layout::open(&root).unwrap();
+    let pixel = DeviceId::new("christoph", "pixel-9");
+    let other = DeviceId::new("christoph", "pixel-8");
+    assert!(!holds_anything_of(&layout, &pixel).unwrap(), "nothing yet");
+    let hash = store(&layout, b"a picture");
+    link_device_entry(&layout, &pixel, "DCIM/Camera", "IMG_1.jpg", &hash).unwrap();
+    assert!(holds_anything_of(&layout, &pixel).unwrap());
+    assert!(
+        !holds_anything_of(&layout, &other).unwrap(),
+        "another device"
+    );
+    // Its directory alone, emptied by hand, still counts: the archive
+    // only grows, so a directory there was made for a picture.
+    let tree = root.join("devices/christoph/pixel-9");
+    fs::remove_dir_all(&tree).unwrap();
+    fs::create_dir_all(&tree).unwrap();
+    assert!(holds_anything_of(&layout, &pixel).unwrap());
 }

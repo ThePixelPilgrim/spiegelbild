@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! registry/devices/<person>/<device>   "key <64 hex digits>", then "revoked" when it is
-//! registry/offers/<id>                 "secret <hash>", "person …", "device …", "ends <seconds>"
+//! registry/offers/<id>                 "secret <hash>", "person …", "device …", "ends <seconds>",
+//!                                      and "replaces <key>" for an offer that pairs a device anew
 //! registry/wrong                       the count of wrong secrets against the offers now open
 //! registry/lock                        locked by every change, never by a read
 //! ```
@@ -33,7 +34,7 @@
 //! renamed into place, and its directory flushed, so that after a crash it
 //! is whole or absent. The reads ([`who_is`], [`is_pairing_open`], [`list`])
 //! take no lock and make, change or remove nothing. The changes ([`enrol`],
-//! [`pair`], [`revoke`]) wait for the lock without limit: an operator's
+//! [`enrol_again`], [`pair`], [`revoke`]) wait for the lock without limit: an operator's
 //! command suspended while it holds the lock holds them up, so a caller on
 //! an async runtime runs them off the runtime (a blocking thread).
 //!
@@ -115,6 +116,22 @@ pub enum RegistryError {
         person: String,
         device: String,
     },
+    /// A device to be paired anew has pictures in the archive.
+    HasPictures {
+        person: String,
+        device: String,
+    },
+    /// A device to be paired anew is revoked.
+    Revoked {
+        person: String,
+        device: String,
+    },
+    /// A device to be paired anew is not there: the plain enrolment is
+    /// the one.
+    NothingToReplace {
+        person: String,
+        device: String,
+    },
 }
 
 /// An open or ended offer as its file says.
@@ -124,6 +141,26 @@ struct Offer {
     person: String,
     device: String,
     ends: u64,
+    kind: OfferKind,
+}
+
+/// What an offer pairs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OfferKind {
+    /// A device under a name no device has.
+    New,
+    /// The device of its name, paired with this key, for a phone that lost
+    /// its pairing before it sent anything: the key of the phone that pairs
+    /// takes this one's place. Its file has the line `replaces <key>`; an
+    /// offer written before there were such offers has none and is new.
+    Replaces(PublicKey),
+}
+
+/// Which enrolment the operator asked for.
+#[derive(Clone, Copy)]
+enum Enrolment {
+    New,
+    Again,
 }
 
 /// Makes an offer that pairs one device as `person`'s `device` with
@@ -135,6 +172,17 @@ pub fn enrol(
     device: &str,
     secret: &Secret,
     now: SystemTime,
+) -> Result<SystemTime, RegistryError> {
+    make_offer(layout, person, device, secret, now, Enrolment::New)
+}
+
+fn make_offer(
+    layout: &Layout,
+    person: &str,
+    device: &str,
+    secret: &Secret,
+    now: SystemTime,
+    enrolment: Enrolment,
 ) -> Result<SystemTime, RegistryError> {
     check_name("person", person)?;
     check_name("device", device)?;
@@ -157,18 +205,42 @@ pub fn enrol(
         });
     }
     let file = registry.device_path(person, device);
-    if exists(&file)? {
-        return Err(RegistryError::NameTaken {
-            person: person.to_string(),
-            device: device.to_string(),
-        });
-    }
+    let names = || (person.to_string(), device.to_string());
+    let kind = match enrolment {
+        Enrolment::New if exists(&file)? => {
+            let (person, device) = names();
+            return Err(RegistryError::NameTaken { person, device });
+        }
+        Enrolment::New => OfferKind::New,
+        Enrolment::Again => match read_device(&file) {
+            Err(RegistryError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                let (person, device) = names();
+                return Err(RegistryError::NothingToReplace { person, device });
+            }
+            Err(error) => return Err(error),
+            Ok(known) if known.revoked => {
+                let (person, device) = names();
+                return Err(RegistryError::Revoked { person, device });
+            }
+            Ok(known) => {
+                if holds_anything(layout, &known.id)? {
+                    let (person, device) = names();
+                    return Err(RegistryError::HasPictures { person, device });
+                }
+                OfferKind::Replaces(known.key)
+            }
+        },
+    };
 
     let ends = now.saturating_add(OFFER_VALID);
-    let text = format!(
+    let mut text = format!(
         "secret {}\nperson {person}\ndevice {device}\nends {ends}\n",
         hash_of(secret).to_hex()
     );
+    match kind {
+        OfferKind::New => {}
+        OfferKind::Replaces(key) => text.push_str(&format!("replaces {key}\n")),
+    }
     let dir = registry.dir("offers")?;
     let id = ContentHash::of_reader(format!("{person}\n{device}").as_bytes())
         .expect("hashing bytes in memory cannot fail")
@@ -176,6 +248,31 @@ pub fn enrol(
         .to_hex();
     write_whole(&dir.join(id), text.as_bytes())?;
     Ok(UNIX_EPOCH + Duration::from_secs(ends))
+}
+
+/// Makes an offer that pairs a phone anew as `person`'s `device`, a device
+/// that is paired, not revoked, and of which the archive holds nothing
+/// (a phone that lost its pairing before it sent anything): when a phone
+/// pairs with it, its key takes the place of the device's key. Until then
+/// the device's key stays admitted.
+pub fn enrol_again(
+    layout: &Layout,
+    person: &str,
+    device: &str,
+    secret: &Secret,
+    now: SystemTime,
+) -> Result<SystemTime, RegistryError> {
+    make_offer(layout, person, device, secret, now, Enrolment::Again)
+}
+
+/// Whether the archive holds anything of `device`.
+fn holds_anything(layout: &Layout, device: &DeviceId) -> Result<bool, RegistryError> {
+    spiegelbild_archive::holds_anything_of(layout, device).map_err(|source| {
+        io_error(
+            &layout.devices().join(device.person()).join(device.device()),
+            source,
+        )
+    })
 }
 
 /// Pairs the device that proved `key` with the open offer whose secret is
@@ -220,11 +317,11 @@ pub fn pair(
     // calls by this name: a file system that ignores case finds another
     // device's file there, which is never written over.
     let path = registry.device_path(id.person(), id.device());
-    match read_device(&path) {
+    let not_found = |error: &RegistryError| matches!(error, RegistryError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound);
+    match (&offer.kind, read_device(&path)) {
         // The crash between writing the device and removing the offer.
-        Ok(device) if device.key == *key && !device.revoked => {}
-        Ok(_) => return registry.no_such_offer(&offers),
-        Err(RegistryError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+        (_, Ok(device)) if device.key == *key && !device.revoked => {}
+        (OfferKind::New, Err(error)) if not_found(&error) => {
             registry.dir("devices")?;
             make_dir(
                 path.parent()
@@ -232,7 +329,19 @@ pub fn pair(
             )?;
             write_whole(&path, format!("key {key}\n").as_bytes())?;
         }
-        Err(error) => return Err(error),
+        // The phone that lost its pairing: the new key takes the old one's
+        // place, in one write, while the device is still not revoked and
+        // the archive still holds nothing of it.
+        (OfferKind::Replaces(old), Ok(device))
+            if device.key == *old && !device.revoked && !holds_anything(layout, &id)? =>
+        {
+            write_whole(&path, format!("key {key}\n").as_bytes())?;
+        }
+        (OfferKind::New | OfferKind::Replaces(_), Ok(_)) => return registry.no_such_offer(&offers),
+        (OfferKind::Replaces(_), Err(error)) if not_found(&error) => {
+            return registry.no_such_offer(&offers);
+        }
+        (OfferKind::New | OfferKind::Replaces(_), Err(error)) => return Err(error),
     }
     remove_all(std::slice::from_ref(offer))?;
     // The device is on the disk for good: it is paired whatever follows. A
@@ -611,6 +720,7 @@ fn read_offer(path: &Path) -> Result<Option<Offer>, RegistryError> {
         Err(source) => return Err(io_error(path, source)),
     };
     let (mut secret, mut person, mut device, mut ends) = (None, None, None, None);
+    let mut kind = Some(OfferKind::New);
     for line in text.lines() {
         if let Some(hex) = line.strip_prefix("secret ") {
             secret = ContentHash::from_hex(hex).map(|hash| *hash.as_bytes());
@@ -620,15 +730,19 @@ fn read_offer(path: &Path) -> Result<Option<Offer>, RegistryError> {
             device = Some(name.to_string());
         } else if let Some(time) = line.strip_prefix("ends ") {
             ends = time.parse().ok();
+        } else if let Some(hex) = line.strip_prefix("replaces ") {
+            kind = ContentHash::from_hex(hex)
+                .map(|hash| OfferKind::Replaces(PublicKey::from_bytes(*hash.as_bytes())));
         }
     }
-    match (secret, person, device, ends) {
-        (Some(secret), Some(person), Some(device), Some(ends)) => Ok(Some(Offer {
+    match (secret, person, device, ends, kind) {
+        (Some(secret), Some(person), Some(device), Some(ends), Some(kind)) => Ok(Some(Offer {
             path: path.to_path_buf(),
             secret,
             person,
             device,
             ends,
+            kind,
         })),
         _ => Err(invalid(path, "this is no pairing offer")),
     }
@@ -724,12 +838,28 @@ impl fmt::Display for RegistryError {
             Self::NameTaken { person, device } => write!(
                 f,
                 "the person \"{person}\" already has a device named \"{device}\" (paired or \
-                 revoked); names are not given twice, so choose another name."
+                 revoked); names are not given twice, so choose another name; if that phone \
+                 lost its pairing before it sent anything, give the same command with --again."
             ),
             Self::OfferOpen { person, device } => write!(
                 f,
                 "a pairing for {person}'s \"{device}\" is already open; \
                  use its code, or wait until it ends."
+            ),
+            Self::HasPictures { person, device } => write!(
+                f,
+                "the person \"{person}\"'s device \"{device}\" has pictures in the archive; a \
+                 phone that replaces it gets a new name."
+            ),
+            Self::Revoked { person, device } => write!(
+                f,
+                "the person \"{person}\"'s device \"{device}\" is revoked, and a revoked device \
+                 is not paired again; a phone that replaces it gets a new name."
+            ),
+            Self::NothingToReplace { person, device } => write!(
+                f,
+                "the person \"{person}\" has no device named \"{device}\", so --again is not \
+                 needed: give the same command without it."
             ),
             Self::UnknownDevice { person, device } => write!(
                 f,

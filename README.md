@@ -40,7 +40,7 @@ binary with the switches of the tests in it.
 
 ```
 spiegelbild serve <archive directory> [--listen <address:port>]
-spiegelbild enrol <archive directory> <person> <device> --address <address[:port]> [--address …]
+spiegelbild enrol <archive directory> <person> <device> [--again] --address <address[:port]> [--address …]
 spiegelbild devices <archive directory>
 spiegelbild revoke <archive directory> <person> <device>
 ```
@@ -66,8 +66,17 @@ where a path was mistyped.
 is typed into the phone's app. For now the server cannot find its own
 address: give `--address` the address the phone reaches it at, such as
 `--address 192.168.1.20`, up to 8 times. `devices` lists the phones, one
-per line, tab-separated. Run every command as the user `serve` runs as;
-one run as another user is refused.
+per line, tab-separated: the person, the device, the start of its key,
+`paired` or `revoked`, and `empty` or `has pictures`, whether the archive
+holds anything of the device. Run every command as the user `serve` runs
+as; one run as another user is refused.
+
+A name is given once. A phone that lost its pairing before it sent
+anything (`devices` shows its device `empty`) is paired anew under the
+same name with `enrol … --again`: when a phone pairs with that code, its
+key takes the place of the old one, which is refused from then on; until
+then the old key stays valid. A device that is revoked or has pictures
+is not paired anew: a phone that replaces it gets a new name.
 
 ## License
 

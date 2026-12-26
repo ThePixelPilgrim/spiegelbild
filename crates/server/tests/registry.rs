@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_server::{
-    Device, Pairing, RegistryError, enrol, is_pairing_open, list, list_readable, pair, revoke,
-    who_is,
+    Device, Pairing, RegistryError, enrol, enrol_again, is_pairing_open, list, list_readable, pair,
+    revoke, who_is,
 };
 use spiegelbild_transport::PublicKey;
 use spiegelbild_wire::Secret;
@@ -1183,5 +1183,127 @@ fn a_listing_of_the_readable_gives_the_good_devices_and_each_bad_file_apart() {
     assert!(
         matches!(&bad[0], RegistryError::Io { path, .. } if *path == stray),
         "{bad:?}"
+    );
+}
+
+// --- enrol again ---------------------------------------------------------
+
+const NEW_KEY: PublicKey = PublicKey::from_bytes([0x4E; 32]);
+const AGAIN_SECRET: Secret = Secret::new([9; 16]);
+
+#[test]
+fn a_device_with_nothing_in_the_archive_is_paired_anew_under_its_name() {
+    let (_root, layout) = paired_anna("registry-again");
+    enrol_again(&layout, "anna", "Pixel", &AGAIN_SECRET, at(T + 2)).unwrap();
+    // Until a phone pairs, the old key stays.
+    let old = who_is(&layout, &KEY).unwrap().expect("still admitted");
+    assert_eq!(old.id, DeviceId::new("anna", "Pixel"));
+    assert!(!old.revoked);
+    assert_eq!(
+        pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
+        Pairing::Paired(DeviceId::new("anna", "Pixel"))
+    );
+    assert_eq!(who_is(&layout, &KEY).unwrap(), None, "the old key is gone");
+    let new = who_is(&layout, &NEW_KEY).unwrap().expect("the new key");
+    assert_eq!(new.id, DeviceId::new("anna", "Pixel"));
+    assert!(!new.revoked);
+    assert_eq!(list(&layout).unwrap(), [new], "one device of the name");
+    // The offer is used up.
+    assert!(!is_pairing_open(&layout, at(T + 3)).unwrap());
+}
+
+#[test]
+fn a_device_with_a_directory_in_the_archive_is_not_paired_anew() {
+    let (root, layout) = paired_anna("registry-again-pictures");
+    fs::create_dir_all(root.join("devices/anna/Pixel/DCIM")).unwrap();
+    match enrol_again(&layout, "anna", "Pixel", &AGAIN_SECRET, at(T + 2)) {
+        Err(error @ RegistryError::HasPictures { .. }) => {
+            let sentence = error.to_string();
+            assert!(
+                sentence.contains("has pictures in the archive"),
+                "{sentence}"
+            );
+            assert!(sentence.contains("gets a new name"), "{sentence}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!is_pairing_open(&layout, at(T + 2)).unwrap());
+}
+
+#[test]
+fn an_offer_to_pair_anew_pairs_nothing_once_the_device_has_pictures() {
+    let (root, layout) = paired_anna("registry-again-pictures-later");
+    enrol_again(&layout, "anna", "Pixel", &AGAIN_SECRET, at(T + 2)).unwrap();
+    // The old phone sent a picture after all.
+    fs::create_dir_all(root.join("devices/anna/Pixel/DCIM")).unwrap();
+    assert_eq!(
+        pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
+        Pairing::NoSuchOffer
+    );
+    assert_eq!(who_is(&layout, &KEY).unwrap().unwrap().key, KEY);
+    assert_eq!(who_is(&layout, &NEW_KEY).unwrap(), None);
+}
+
+#[test]
+fn a_revoked_device_is_not_paired_anew() {
+    let (_root, layout) = paired_anna("registry-again-revoked");
+    revoke(&layout, "anna", "Pixel").unwrap();
+    match enrol_again(&layout, "anna", "Pixel", &AGAIN_SECRET, at(T + 2)) {
+        Err(error @ RegistryError::Revoked { .. }) => {
+            assert!(error.to_string().contains("revoked"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Revoked after the offer: it pairs nothing.
+    let (_root, layout) = paired_anna("registry-again-revoked-later");
+    enrol_again(&layout, "anna", "Pixel", &AGAIN_SECRET, at(T + 2)).unwrap();
+    revoke(&layout, "anna", "Pixel").unwrap();
+    assert_eq!(
+        pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
+        Pairing::NoSuchOffer
+    );
+    assert!(who_is(&layout, &KEY).unwrap().unwrap().revoked);
+}
+
+#[test]
+fn pairing_anew_a_device_there_is_not_says_the_plain_command_is_the_one() {
+    let (_root, layout) = archive("registry-again-unknown");
+    match enrol_again(&layout, "anna", "Pixel", &AGAIN_SECRET, at(T)) {
+        Err(error @ RegistryError::NothingToReplace { .. }) => {
+            let sentence = error.to_string();
+            assert!(sentence.contains("--again is not needed"), "{sentence}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_taken_name_says_how_a_phone_that_lost_its_pairing_is_paired_again() {
+    let (_root, layout) = paired_anna("registry-again-told");
+    let error = enrol(&layout, "anna", "Pixel", &OTHER_SECRET, at(T + 2)).unwrap_err();
+    let sentence = error.to_string();
+    assert!(
+        sentence.ends_with(
+            "if that phone lost its pairing before it sent anything, give the same command \
+             with --again."
+        ),
+        "{sentence}"
+    );
+}
+
+#[test]
+fn an_offer_to_pair_anew_is_kept_in_its_file_and_an_offer_written_before_reads_as_new() {
+    let (root, layout) = paired_anna("registry-again-file");
+    enrol_again(&layout, "anna", "Pixel", &AGAIN_SECRET, at(T + 2)).unwrap();
+    let offers = root.join(".spiegelbild/registry/offers");
+    let names = files_in(&offers);
+    let text = fs::read_to_string(offers.join(&names[0])).unwrap();
+    assert!(text.contains(&format!("replaces {KEY}\n")), "{text}");
+    // An offer of the form written before: no "replaces" line.
+    let (_root, layout) = archive("registry-old-offer");
+    enrol(&layout, "anna", "Pixel", &SECRET, at(T)).unwrap();
+    assert_eq!(
+        pair(&layout, &SECRET, &KEY, at(T + 1)).unwrap(),
+        Pairing::Paired(DeviceId::new("anna", "Pixel"))
     );
 }

@@ -919,7 +919,12 @@ fn a_device_pairs_with_the_printed_code_syncs_is_listed_and_once_revoked_is_refu
     assert_eq!(listed.len(), 1, "{:?}", devices.out);
     // Tab-separated: names may hold spaces.
     let words: Vec<&str> = listed[0].split('\t').collect();
-    assert_eq!(words, ["anna", "phone", &key[..16]], "{:?}", listed[0]);
+    assert_eq!(
+        words,
+        ["anna", "phone", &key[..16], "paired", "has pictures"],
+        "{:?}",
+        listed[0]
+    );
 
     let revoked = run(&["revoke", path(&root), "anna", "phone"]);
     assert!(revoked.status.success(), "{:?}", revoked.err);
@@ -959,7 +964,7 @@ fn a_device_pairs_with_the_printed_code_syncs_is_listed_and_once_revoked_is_refu
     let words: Vec<&str> = devices.out.trim_end().split('\t').collect();
     assert_eq!(
         words,
-        ["anna", "phone", &key[..16], "revoked"],
+        ["anna", "phone", &key[..16], "revoked", "has pictures"],
         "{:?}",
         devices.out
     );
@@ -1311,5 +1316,114 @@ fn serve_on_all_ipv6_addresses_takes_ipv4_too_where_the_system_allows() {
         };
         syncs(&phone, &root, 1).await;
     });
+    stops_on(server, "TERM");
+}
+
+/// Connects the paired phone in `phone` and closes the connection again;
+/// why it was not had, if it was not.
+async fn connects(phone: &Path) -> Result<(), Closed> {
+    let mut connection = within(
+        "the connection",
+        connect_paired(phone, Arc::new(Pictures(vec![])), Settings::default()),
+    )
+    .await?;
+    connection.close();
+    while let Some(event) = within("the close", connection.next()).await {
+        if matches!(event, Event::Closed(_)) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_phone_that_lost_its_pairing_before_it_sent_anything_is_paired_anew_under_its_name() {
+    let dir = fresh_dir("enrol-again");
+    let root = dir.join("archive");
+    let (old_phone, new_phone) = (dir.join("old-phone"), dir.join("new-phone"));
+    let (mut server, _, at) = serve(&root, "127.0.0.1:0");
+    let address = at.to_string();
+    let enrol = ["enrol", path(&root), "anna", "phone", "--address", &address];
+    let enrolled = run(&enrol);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    let code = code_in(&enrolled.out);
+    on_runtime(async {
+        let paired = within("the pairing", pair(&code, &old_phone, Settings::default())).await;
+        assert!(matches!(paired, Ok(Paired::New(_))), "{paired:?}");
+    });
+    let old_key = Identity::load_or_make(&old_phone)
+        .unwrap()
+        .public()
+        .to_string();
+    // It never sent anything: the archive holds nothing of it.
+    let devices = run(&["devices", path(&root)]);
+    assert_eq!(
+        devices.out,
+        format!("anna\tphone\t{}\tpaired\tempty\n", &old_key[..16])
+    );
+    // The plain command for the taken name says the way.
+    let taken = run(&enrol);
+    let sentence = one_sentence(&taken, &enrol);
+    assert!(
+        sentence.contains("give the same command with --again"),
+        "{sentence}"
+    );
+
+    let again = [
+        "enrol",
+        path(&root),
+        "anna",
+        "phone",
+        "--again",
+        "--address",
+        &address,
+    ];
+    let enrolled = run(&again);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    let code = code_in(&enrolled.out);
+    on_runtime(async {
+        // Until a phone pairs with the new code, the old one is admitted.
+        connects(&old_phone)
+            .await
+            .expect("the old phone still connects");
+        let paired = within("the pairing", pair(&code, &new_phone, Settings::default())).await;
+        let Ok(Paired::New(record)) = paired else {
+            panic!("{paired:?}")
+        };
+        assert_eq!(
+            (record.person(), record.device()),
+            (Some("anna"), Some("phone"))
+        );
+        // From then on the old key is refused.
+        within("the refusal", async {
+            loop {
+                match connects(&old_phone).await {
+                    Err(Closed::Refused) => break,
+                    // Not yet seen by the server.
+                    Ok(()) => {}
+                    Err(other) => panic!("not refused: {other:?}"),
+                }
+            }
+        })
+        .await;
+        syncs(&new_phone, &root, 7).await;
+    });
+    server.line_where("the pairing's line", |line| line == "paired anna/phone");
+    let new_key = Identity::load_or_make(&new_phone)
+        .unwrap()
+        .public()
+        .to_string();
+    let devices = run(&["devices", path(&root)]);
+    assert_eq!(
+        devices.out,
+        format!("anna\tphone\t{}\tpaired\thas pictures\n", &new_key[..16])
+    );
+    // A device with pictures is not paired anew.
+    let refused = run(&again);
+    let sentence = one_sentence(&refused, &again);
+    assert!(
+        sentence.contains("has pictures in the archive"),
+        "{sentence}"
+    );
     stops_on(server, "TERM");
 }

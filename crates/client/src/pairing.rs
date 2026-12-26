@@ -73,8 +73,15 @@
 //! backup on Android (the app's no-backup directory).
 //!
 //! **A phone is paired with one archive at a time**: a device that has a
-//! full record is not paired again ([`PairingFailed::AlreadyPaired`]);
-//! nothing is sent then. [`forget`] removes the record and the key, so
+//! full record and a good key is not paired again
+//! ([`PairingFailed::AlreadyPaired`]); nothing is sent then.
+//!
+//! **A valid code repairs what is damaged**: a file in the record's place
+//! that is no record, or a key cut short or open to others (beside a
+//! record, full or pending, or alone), is removed with the key and the
+//! record, and the code pairs under a new key. A record or a key that
+//! cannot be read for an error of permission or of input or output is
+//! [`PairingFailed::Storage`] and is kept. [`forget`] removes the record and the key, so
 //! that a phone revoked on the server, or one to be paired with another
 //! archive, pairs anew with a new key. A key with no record (a crash
 //! before the pending record was written) pairs anew with the same key.
@@ -126,15 +133,90 @@ pub struct Record {
 pub struct RecordError {
     path: PathBuf,
     why: String,
-    /// The file was read, and is no record.
-    not_a_record: bool,
+    /// The kind of the error that kept the file from being read; none when
+    /// it was read and is no record.
+    kind: Option<io::ErrorKind>,
 }
 
 impl RecordError {
     /// Whether the file could be read and is no pairing record (rather
     /// than a file that could not be read).
     pub fn is_not_a_record(&self) -> bool {
-        self.not_a_record
+        self.kind.is_none()
+    }
+
+    /// Why the phone could not read the record.
+    fn fault(&self) -> StorageFault {
+        match self.kind {
+            Some(io::ErrorKind::StorageFull) => StorageFault::Full(self.why.clone()),
+            Some(_) | None => StorageFault::File(StoredFile::Record, self.why.clone()),
+        }
+    }
+}
+
+/// A file of the pairing that this phone could not read or write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredFile {
+    /// The device's key.
+    Key,
+    /// The pairing record.
+    Record,
+    /// The directory they lie in.
+    Directory,
+}
+
+/// Why this phone cannot keep its pairing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageFault {
+    /// The phone's storage is full; the system's words.
+    Full(String),
+    /// A file could not be read or written for another reason (a
+    /// permission, an error of input or output); which, and the system's
+    /// words.
+    File(StoredFile, String),
+}
+
+impl StorageFault {
+    pub(crate) fn of(file: StoredFile, error: &io::Error) -> StorageFault {
+        if error.kind() == io::ErrorKind::StorageFull {
+            StorageFault::Full(error.to_string())
+        } else {
+            StorageFault::File(file, error.to_string())
+        }
+    }
+
+    fn of_key(error: KeyError) -> StorageFault {
+        match error {
+            KeyError::Io { ref error, .. } | KeyError::NotFlushed { ref error, .. } => {
+                StorageFault::of(StoredFile::Key, error)
+            }
+            other @ (KeyError::OthersCanRead { .. }
+            | KeyError::NotAKey { .. }
+            | KeyError::Exists { .. }) => StorageFault::File(StoredFile::Key, other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for StorageFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StorageFault::Full(why) => write!(
+                f,
+                "This phone cannot keep its pairing: {why}. Free some space and try again."
+            ),
+            StorageFault::File(file, why) => {
+                let file = match file {
+                    StoredFile::Key => "the key this app keeps",
+                    StoredFile::Record => "the pairing kept on this phone",
+                    StoredFile::Directory => "the folder of this app's pairing",
+                };
+                write!(
+                    f,
+                    "This phone cannot read or write {file}: {why}. Check the phone's storage, \
+                     then try again."
+                )
+            }
+        }
     }
 }
 
@@ -164,7 +246,7 @@ impl Record {
                 return Err(RecordError {
                     path,
                     why: error.to_string(),
-                    not_a_record: false,
+                    kind: Some(error.kind()),
                 });
             }
         };
@@ -173,7 +255,7 @@ impl Record {
             None => Err(RecordError {
                 path,
                 why: "it is not a pairing record".into(),
-                not_a_record: true,
+                kind: None,
             }),
         }
     }
@@ -400,7 +482,7 @@ pub async fn forget(dir: &Path) -> io::Result<()> {
         | State::Paired { .. }
         | State::PairedKeyLost(_)
         | State::DamagedRecord
-        | State::DamagedKey(_) => State::discard(dir).map(drop),
+        | State::DamagedKey => State::discard(dir).map(drop),
     }
 }
 
@@ -456,7 +538,7 @@ pub enum PairingFailed {
     /// device: the record stays pending.
     Ended(String),
     /// The device cannot keep its key or its record.
-    Storage(String),
+    Storage(StorageFault),
     /// The transport cannot be set up on this device.
     Unworkable(String),
     /// A pending record of an earlier pairing could not be settled: its
@@ -531,10 +613,7 @@ impl fmt::Display for PairingFailed {
                     ". Try again: the app first finds out whether the pairing went through.",
                 )
             }
-            PairingFailed::Storage(why) => write!(
-                f,
-                "This phone cannot keep its pairing: {why}. Free some space and try again."
-            ),
+            PairingFailed::Storage(fault) => fault.fmt(f),
             PairingFailed::Unworkable(why) => write!(
                 f,
                 "This app cannot pair on this phone: {why}. Check that the app may use the \
@@ -731,7 +810,8 @@ async fn close_quietly(mut connection: Connection) {
 /// without dying (its lock dies with it) can hold it without bound.
 pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Paired, PairingFailed> {
     let code: PairingCode = code.parse().map_err(PairingFailed::BadCode)?;
-    let storage = |error: io::Error| PairingFailed::Storage(error.to_string());
+    let storage =
+        |error: io::Error| PairingFailed::Storage(StorageFault::of(StoredFile::Directory, &error));
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -748,7 +828,8 @@ async fn pair_held(
     dir: &Path,
     settings: Settings,
 ) -> Result<Paired, PairingFailed> {
-    let storage = |error: io::Error| PairingFailed::Storage(error.to_string());
+    let storage =
+        |error: io::Error| PairingFailed::Storage(StorageFault::of(StoredFile::Directory, &error));
     let server = PublicKey::from_bytes(*code.server_key());
     let mut state = State::read(dir)?;
     loop {
@@ -783,17 +864,14 @@ async fn pair_held(
             // server the person wants now. The key went out, so it goes
             // with the record, and the code pairs under a new key.
             State::Pending { .. } => State::discard(dir).map_err(storage)?,
-            // A crash inside `forget`.
-            State::PendingKeyLost(KeyLost::Gone) | State::PairedKeyLost(KeyLost::Gone) => {
-                State::discard(dir).map_err(storage)?
-            }
-            State::PendingKeyLost(KeyLost::Damaged(why)) | State::DamagedKey(why) => {
-                return Err(PairingFailed::BadKey(why));
-            }
-            State::Paired { .. } | State::PairedKeyLost(KeyLost::Damaged(_)) => {
-                return Err(PairingFailed::AlreadyPaired);
-            }
-            State::DamagedRecord => return Err(PairingFailed::BadRecord),
+            // A crash inside `forget`, a key or a record damaged: the
+            // valid code repairs it. What is there goes, and the code
+            // pairs under a new key; a damaged key is never sent.
+            State::PendingKeyLost(_)
+            | State::PairedKeyLost(_)
+            | State::DamagedKey
+            | State::DamagedRecord => State::discard(dir).map_err(storage)?,
+            State::Paired { .. } => return Err(PairingFailed::AlreadyPaired),
         };
     }
 }
@@ -803,9 +881,9 @@ async fn pair_held(
 pub(crate) enum KeyLost {
     /// There is no key file.
     Gone,
-    /// The key file does not hold a whole key, others than the app may
-    /// read it, or the app may not read it; why.
-    Damaged(String),
+    /// The key file does not hold a whole key, or others than the app may
+    /// read it.
+    Damaged,
 }
 
 /// The state the device's directory is in, as its files say: every state
@@ -829,8 +907,8 @@ pub(crate) enum State {
     PairedKeyLost(KeyLost),
     /// A file in the record's place that is no pairing record.
     DamagedRecord,
-    /// No record, and a key that cannot be used; why.
-    DamagedKey(String),
+    /// No record, and a key that cannot be used.
+    DamagedKey,
 }
 
 impl State {
@@ -841,27 +919,22 @@ impl State {
         let record = match Record::load(dir) {
             Ok(record) => record,
             Err(error) if error.is_not_a_record() => return Ok(State::DamagedRecord),
-            Err(error) => return Err(PairingFailed::Storage(error.to_string())),
+            Err(error) => return Err(PairingFailed::Storage(error.fault())),
         };
         let key = match Identity::load(dir) {
             Ok(identity) => Ok(identity),
             Err(KeyError::Io { error, .. }) if error.kind() == io::ErrorKind::NotFound => {
                 Err(KeyLost::Gone)
             }
-            Err(error @ (KeyError::OthersCanRead { .. } | KeyError::NotAKey { .. })) => {
-                Err(KeyLost::Damaged(error.to_string()))
-            }
-            Err(KeyError::Io { ref error, .. })
-                if error.kind() == io::ErrorKind::PermissionDenied =>
-            {
-                Err(KeyLost::Damaged(error.to_string()))
-            }
-            Err(error) => return Err(PairingFailed::Storage(error.to_string())),
+            Err(KeyError::OthersCanRead { .. } | KeyError::NotAKey { .. }) => Err(KeyLost::Damaged),
+            // An error of permission or of input or output says nothing
+            // about the key: it is kept.
+            Err(error) => return Err(PairingFailed::Storage(StorageFault::of_key(error))),
         };
         Ok(match (record, key) {
             (None, Err(KeyLost::Gone)) => State::Unpaired,
             (None, Ok(identity)) => State::KeyNeverSent(identity),
-            (None, Err(KeyLost::Damaged(why))) => State::DamagedKey(why),
+            (None, Err(KeyLost::Damaged)) => State::DamagedKey,
             (Some(record), Ok(identity)) if record.is_pending() => {
                 State::Pending { record, identity }
             }
@@ -882,7 +955,7 @@ impl State {
     fn make_key(dir: &Path) -> Result<State, PairingFailed> {
         Identity::load_or_make(dir)
             .map(State::KeyNeverSent)
-            .map_err(|error| PairingFailed::Storage(error.to_string()))
+            .map_err(|error| PairingFailed::Storage(StorageFault::of_key(error)))
     }
 }
 
@@ -897,7 +970,8 @@ async fn request(
     dir: &Path,
     settings: Settings,
 ) -> Result<Paired, PairingFailed> {
-    let storage = |error: io::Error| PairingFailed::Storage(error.to_string());
+    let storage =
+        |error: io::Error| PairingFailed::Storage(StorageFault::of(StoredFile::Directory, &error));
     let server = PublicKey::from_bytes(*code.server_key());
     let end = DeviceEnd::new(identity.keys(), server, Protocol::Pairing)
         .map_err(|error| PairingFailed::Unworkable(error.to_string()))?;
@@ -1143,6 +1217,7 @@ mod tests {
             Closed::NotPaired,
             Closed::BadRecord,
             Closed::PairingUnderWay,
+            Closed::PairingBroken,
         ]
         .into_iter()
         .chain(connection_errors().into_iter().flat_map(|error| {
@@ -1192,7 +1267,21 @@ mod tests {
             PairingFailed::ServerError,
             PairingFailed::Lost,
             PairingFailed::Ended("the server stops".into()),
-            PairingFailed::Storage("No space left on device (os error 28)".into()),
+            PairingFailed::Storage(StorageFault::Full(
+                "No space left on device (os error 28)".into(),
+            )),
+            PairingFailed::Storage(StorageFault::File(
+                StoredFile::Key,
+                "Permission denied (os error 13)".into(),
+            )),
+            PairingFailed::Storage(StorageFault::File(
+                StoredFile::Record,
+                "Input/output error (os error 5)".into(),
+            )),
+            PairingFailed::Storage(StorageFault::File(
+                StoredFile::Directory,
+                "Read-only file system (os error 30)".into(),
+            )),
             PairingFailed::Unworkable("no socket".into()),
             PairingFailed::BadRecord,
             PairingFailed::BadKey("the key file holds 3 bytes".into()),

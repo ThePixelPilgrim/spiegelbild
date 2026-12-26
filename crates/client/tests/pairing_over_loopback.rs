@@ -684,10 +684,13 @@ fn a_leftover_part_file_with_a_wider_mode_leaves_the_record_at_0600() {
 }
 
 #[test]
-fn a_record_with_an_empty_name_is_no_record_and_has_a_reason_of_its_own() {
+fn a_record_with_an_empty_name_is_no_record_and_a_valid_code_pairs_over_it() {
     run(async {
-        let dir = fresh_dir("pairing-empty-name");
-        Identity::load_or_make(&dir).unwrap();
+        let mut test = Test::new("pairing-empty-name");
+        let secret = test.offer("anna", "phone");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        let old = Identity::load_or_make(&dir).unwrap().public();
         let key = KeyPair::generate().unwrap().public();
         fs::write(
             dir.join("pairing"),
@@ -695,11 +698,11 @@ fn a_record_with_an_empty_name_is_no_record_and_has_a_reason_of_its_own() {
         )
         .unwrap();
         assert!(Record::load(&dir).is_err());
-        let paired = pairs(&any_code(), &dir).await;
-        assert_eq!(paired.err(), Some(PairingFailed::BadRecord));
-        let sentence = PairingFailed::BadRecord.to_string();
-        assert!(!sentence.contains("space"), "{sentence}");
-        assert!(sentence.to_lowercase().contains("remove"), "{sentence}");
+        let record = pairs(&test.code(&secret), &dir).await.expect("paired anew");
+        assert_eq!(record.device(), Some("phone"));
+        assert_ne!(key_in(&dir), Some(old), "a new key");
+        syncs(&test, &dir, 52, &DeviceId::new("anna", "phone")).await;
+        test.stop().await;
     });
 }
 
@@ -836,23 +839,20 @@ fn look_ups_that_outlive_their_connections_keep_their_places() {
 }
 
 #[test]
-fn a_record_that_cannot_be_read_is_an_error_and_never_paired_over() {
+fn a_record_that_is_no_record_is_paired_over_by_a_valid_code() {
     run(async {
-        let dir = fresh_dir("pairing-bad-record");
-        Identity::load_or_make(&dir).unwrap();
+        let mut test = Test::new("pairing-bad-record");
+        let secret = test.offer("anna", "phone");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        let old = Identity::load_or_make(&dir).unwrap().public();
         fs::write(dir.join("pairing"), b"server nonsense\n").unwrap();
         assert!(Record::load(&dir).is_err());
-        let key = KeyPair::generate().unwrap().public();
-        let code = PairingCode::new(
-            Secret::new([4; 16]),
-            *key.as_bytes(),
-            vec![silent_address()],
-        )
-        .unwrap()
-        .to_string();
-        let paired = pairs(&code, &dir).await;
-        assert_eq!(paired.err(), Some(PairingFailed::BadRecord));
-        assert_eq!(fs::read(dir.join("pairing")).unwrap(), b"server nonsense\n");
+        let record = pairs(&test.code(&secret), &dir).await.expect("paired anew");
+        assert_eq!(record.device(), Some("phone"));
+        assert_ne!(key_in(&dir), Some(old), "a new key");
+        assert_eq!(Record::load(&dir).unwrap(), Some(record));
+        test.stop().await;
     });
 }
 
@@ -1281,24 +1281,36 @@ fn settling_where_another_server_answers_now_says_so() {
 }
 
 #[test]
-fn a_key_file_that_cannot_be_used_has_its_own_reason() {
+fn a_key_file_that_cannot_be_used_is_replaced_by_a_new_key_when_a_valid_code_pairs() {
     run(async {
+        let mut test = Test::new("pairing-bad-key");
+        let first = test.offer("anna", "phone");
+        let second = test.offer("anna", "tablet");
+        test.serve();
         // One that holds no whole key.
-        let cut = fresh_dir("pairing-bad-key-cut");
+        let cut = test.phone_dir("cut");
+        fs::create_dir_all(&cut).unwrap();
         fs::write(cut.join("device.key"), b"half a key").unwrap();
         fs::set_permissions(cut.join("device.key"), fs::Permissions::from_mode(0o600)).unwrap();
         // One that others may read.
-        let open = fresh_dir("pairing-bad-key-open");
-        Identity::load_or_make(&open).unwrap();
+        let open = test.phone_dir("open");
+        let old = Identity::load_or_make(&open).unwrap().public();
         fs::set_permissions(open.join("device.key"), fs::Permissions::from_mode(0o644)).unwrap();
-        for dir in [cut, open] {
-            let paired = pairs(&any_code(), &dir).await;
-            let failed = paired.err().unwrap();
-            assert!(matches!(failed, PairingFailed::BadKey(_)), "{failed:?}");
-            let sentence = failed.to_string().to_lowercase();
-            assert!(sentence.contains("remove the pairing"), "{sentence}");
-            assert!(!sentence.contains("free some space"), "{sentence}");
-        }
+        let record = pairs(&test.code(&first), &cut).await.expect("paired anew");
+        assert_eq!(record.device(), Some("phone"));
+        let record = pairs(&test.code(&second), &open)
+            .await
+            .expect("paired anew");
+        assert_eq!(record.device(), Some("tablet"));
+        assert_ne!(key_in(&open), Some(old), "a new key");
+        let mode = fs::metadata(open.join("device.key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        syncs(&test, &cut, 53, &DeviceId::new("anna", "phone")).await;
+        syncs(&test, &open, 54, &DeviceId::new("anna", "tablet")).await;
+        test.stop().await;
     });
 }
 
@@ -1474,10 +1486,11 @@ fn a_pairing_waits_behind_a_settlement_in_flight_and_finds_it_settled() {
 }
 
 #[test]
-fn a_key_file_the_app_may_not_read_is_a_bad_key_and_a_directory_it_may_not_write_is_storage() {
+fn a_key_file_the_app_may_not_read_and_a_directory_it_may_not_write_are_storage() {
     use std::os::unix::fs::PermissionsExt as _;
     run(async {
-        // A key file at mode 0000.
+        // A key file at mode 0000: an error of permission, which says
+        // nothing about the key; it is kept.
         let locked = fresh_dir("pairing-key-0000");
         Identity::load_or_make(&locked).unwrap();
         let key = locked.join("device.key");
@@ -1488,11 +1501,21 @@ fn a_key_file_the_app_may_not_read_is_a_bad_key_and_a_directory_it_may_not_write
         }
         let paired = pairs(&any_code(), &locked).await;
         assert!(
-            matches!(paired, Err(PairingFailed::BadKey(_))),
+            matches!(paired, Err(PairingFailed::Storage(_))),
             "{paired:?}"
         );
+        assert!(key.exists(), "kept");
+        let sentence = paired.err().unwrap().to_string();
+        assert!(!sentence.contains("free some space"), "{sentence}");
+        assert!(sentence.contains("the key this app keeps"), "{sentence}");
+        assert!(
+            sentence
+                .to_lowercase()
+                .contains("check the phone's storage"),
+            "{sentence}"
+        );
         // A directory, its lock file there, that the app may not write: no
-        // key can be made, which is no bad key.
+        // key can be made.
         let read_only = fresh_dir("pairing-dir-read-only");
         fs::write(read_only.join("pairing.lock"), b"").unwrap();
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
@@ -1654,6 +1677,73 @@ fn a_pending_record_whose_server_moved_is_settled_at_the_address_of_a_new_code_o
         assert_eq!(record.addresses(), [test.server().addr()], "what worked");
         assert_eq!(Record::load(&dir).unwrap().unwrap(), record);
         syncs(&test, &dir, 51, &DeviceId::new("anna", "phone")).await;
+        test.stop().await;
+    });
+}
+
+/// A full record of the server of `test`, written by hand, and a key cut
+/// short beside it: the key damaged after the pairing.
+fn paired_with_a_cut_key(test: &Test, dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(
+        dir.join("pairing"),
+        format!(
+            "server {}\naddress {}\nperson anna\ndevice phone\n",
+            test.server().key(),
+            test.server().addr()
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("device.key"), b"half a key").unwrap();
+    fs::set_permissions(dir.join("device.key"), fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn a_full_record_whose_key_is_damaged_is_not_already_paired_and_a_valid_code_pairs() {
+    run(async {
+        let mut test = Test::new("pairing-full-cut-key");
+        let secret = test.offer("anna", "tablet");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        paired_with_a_cut_key(&test, &dir);
+        let record = pairs(&test.code(&secret), &dir).await.expect("paired anew");
+        assert_eq!(record.device(), Some("tablet"));
+        syncs(&test, &dir, 55, &DeviceId::new("anna", "tablet")).await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_full_record_whose_key_is_damaged_is_told_as_broken_and_left_not_paired() {
+    run(async {
+        let mut test = Test::new("pairing-full-cut-key-connect");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        paired_with_a_cut_key(&test, &dir);
+        let broken = within(
+            "the connection",
+            connect_paired(&dir, Files::new(&[]), Settings::default()),
+        )
+        .await;
+        assert_eq!(broken.err(), Some(Closed::PairingBroken));
+        let sentence = Closed::PairingBroken.to_string();
+        assert!(sentence.contains("broken"), "{sentence}");
+        assert!(
+            sentence
+                .to_lowercase()
+                .contains("pair it again with a pairing code"),
+            "{sentence}"
+        );
+        assert!(!sentence.contains("settings"), "{sentence}");
+        // The screen shows the truth: not paired.
+        assert!(Record::load(&dir).unwrap().is_none());
+        assert_eq!(key_in(&dir), None);
+        let again = within(
+            "the connection",
+            connect_paired(&dir, Files::new(&[]), Settings::default()),
+        )
+        .await;
+        assert_eq!(again.err(), Some(Closed::NotPaired));
         test.stop().await;
     });
 }

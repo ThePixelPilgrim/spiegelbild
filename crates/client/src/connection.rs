@@ -151,6 +151,9 @@ pub enum Closed {
     /// A pairing, a settlement or a `forget` is under way in the device's
     /// directory; nothing was sent. Try again later.
     PairingUnderWay,
+    /// The device's key is damaged beside a full pairing record: the
+    /// pairing cannot be used, and was removed.
+    PairingBroken,
 }
 
 impl fmt::Display for Closed {
@@ -223,6 +226,10 @@ impl fmt::Display for Closed {
             Closed::BadRecord => f.write_str(
                 "The pairing kept on this phone cannot be read. Remove the pairing in the app, \
                  then pair again with a new pairing code.",
+            ),
+            Closed::PairingBroken => f.write_str(
+                "The pairing of this phone is broken: the key it kept is damaged, so the \
+                 pairing was removed. Pair it again with a pairing code from the server.",
             ),
             Closed::NotPaired => f.write_str(
                 "This phone is not paired with a server. Pair it first, with a pairing code \
@@ -366,13 +373,15 @@ pub async fn connect(
 /// pending. The settling connection counts on the server as the device's
 /// one connection: an older one of the same device is closed.
 ///
-/// The record is read before the key: no record is [`Closed::NotPaired`],
-/// and no key is made then; a record whose key is gone (a crash inside
-/// [`forget`](crate::forget)) is removed, and is [`Closed::NotPaired`]
-/// too; a file that is no record is [`Closed::BadRecord`]. A key that
-/// cannot be read or used ends it as [`Closed::Unworkable`]; it is
-/// [`pair`](crate::pair) that tells the person to remove the pairing
-/// ([`PairingFailed::BadKey`](crate::PairingFailed::BadKey)).
+/// It decides by the state of the directory: no record is
+/// [`Closed::NotPaired`], and no key is made then; a record whose key is
+/// gone (a crash inside [`forget`](crate::forget)) is removed, and is
+/// [`Closed::NotPaired`] too; a file that is no record is
+/// [`Closed::BadRecord`]. A record whose key is damaged (cut short, open
+/// to others) is removed with the key and is [`Closed::PairingBroken`],
+/// so that the phone shows itself not paired; a key or a record that
+/// cannot be read for an error of permission or of input or output is
+/// [`Closed::Unworkable`], and both are kept.
 ///
 /// It holds the device's directory while it reads the record and settles
 /// a pending one (not for the life of the connection it then gives), so
@@ -401,15 +410,19 @@ pub async fn connect_paired(
     };
     match state {
         // No key is made.
-        State::Unpaired | State::KeyNeverSent(_) | State::DamagedKey(_) => Err(Closed::NotPaired),
+        State::Unpaired | State::KeyNeverSent(_) | State::DamagedKey => Err(Closed::NotPaired),
         State::DamagedRecord => Err(Closed::BadRecord),
         // A crash inside `forget`: finished, and not paired.
         State::PendingKeyLost(KeyLost::Gone) | State::PairedKeyLost(KeyLost::Gone) => {
             State::discard(dir).map_err(unworkable)?;
             Err(Closed::NotPaired)
         }
-        State::PendingKeyLost(KeyLost::Damaged(why))
-        | State::PairedKeyLost(KeyLost::Damaged(why)) => Err(Closed::Unworkable(why)),
+        // The pairing cannot be used: removed, so that the screen shows
+        // the phone not paired.
+        State::PendingKeyLost(KeyLost::Damaged) | State::PairedKeyLost(KeyLost::Damaged) => {
+            State::discard(dir).map_err(unworkable)?;
+            Err(Closed::PairingBroken)
+        }
         State::Paired { record, identity } => {
             drop(held);
             connect_to(&identity, &record, source, settings).await

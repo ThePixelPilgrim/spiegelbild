@@ -53,7 +53,7 @@
 //!   connections are closed (taken in before it): of two admissions of one
 //!   device at once, the newest wins.
 //! - **The cap**: at most as many sync connections hold a place as the gate
-//!   was made with; one more is [`Taken::Busy`].
+//!   was made with; one more is [`Away::Busy`].
 //! - **Pairing**: any key is accepted under `spiegelbild-pair/1` exactly
 //!   while the snapshot, fresh enough, says an offer is open at the time of
 //!   the server's clock as of its read; offers that cannot be read open
@@ -172,13 +172,13 @@ impl Snapshot {
         match self.devices.get(key.as_bytes()) {
             Some(Known::Paired(id)) if self.fresh() => Look::Fresh(id),
             Some(Known::Paired(_)) => Look::Stale,
-            Some(Known::Fault(_)) => Look::Fault,
+            Some(Known::Fault(_)) => Look::EntryFault,
             Some(Known::Revoked) => Look::No,
             // A key unknown to a snapshot that could not read every device
             // may be the unreadable device's, and one unknown to a snapshot
             // too old may have been paired since: nothing says it is not
             // paired.
-            None if self.completeness != Completeness::Complete || !self.fresh() => Look::Fault,
+            None if self.completeness != Completeness::Complete || !self.fresh() => Look::Unknown,
             None => Look::No,
         }
     }
@@ -241,7 +241,10 @@ enum Look<'a> {
     /// Paired, in a snapshot too old to admit anyone.
     Stale,
     /// Paired as far as the server last knew; its file cannot be read now.
-    Fault,
+    EntryFault,
+    /// Not known, and the snapshot cannot say it is not paired: it could
+    /// not read every device, or is too old.
+    Unknown,
     /// Not paired, or revoked.
     No,
 }
@@ -252,15 +255,48 @@ pub(crate) enum Taken {
     /// place of the device's older connection, which
     /// [`Ticket::close_older`] then closes.
     In { device: DeviceId, ticket: Ticket },
+    /// Not taken in: closed before its grant ([`Away::close`]).
+    Away(Away),
+}
+
+/// Why a sync connection is not taken in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Away {
     /// Paired in a snapshot too old: a fault of the server, not a refusal.
     Stale,
     /// Paired as far as the last snapshot knew, and its file cannot be
     /// read now: a fault of the server, not a refusal.
+    EntryFault,
+    /// Not known to a snapshot that cannot say it is not paired (it could
+    /// not read every device, is too old, or there is none yet): a fault of
+    /// the server, not a refusal. It may be a stranger: nothing is said of
+    /// an entry of its own.
     Fault,
     /// The server has as many sync connections as it takes.
     Busy,
     /// Not paired, or revoked.
     Refused,
+}
+
+impl Away {
+    /// Closes `connection`, before its grant, with the code and reason
+    /// this answer has.
+    pub(crate) fn close(self, connection: &quinn::Connection) {
+        match self {
+            Away::Refused => refuse(connection),
+            // It never had a stream or the wide window.
+            Away::Busy => connection.close(
+                quinn::VarInt::from_u32(close::BUSY),
+                b"the server has as many connections as it takes",
+            ),
+            // Its file cannot be read now, which says nothing about the
+            // device.
+            Away::EntryFault => close_as_fault(connection, ENTRY_FAULT),
+            // Paired as far as the server last knew, or the server cannot
+            // tell: it may be a stranger, with no entry of its own.
+            Away::Fault | Away::Stale => close_as_fault(connection, REGISTRY_FAULT),
+        }
+    }
 }
 
 struct Open {
@@ -351,11 +387,16 @@ fn unreadable_path(error: &RegistryError) -> Option<PathBuf> {
     }
 }
 
-fn close_as_fault(connection: &quinn::Connection) {
-    connection.close(
-        quinn::VarInt::from_u32(close::SERVER_FAULT),
-        b"the server cannot read the entry of this phone in its registry now; try again later",
-    );
+/// The reason given to a phone whose entry the server cannot read now.
+const ENTRY_FAULT: &[u8] =
+    b"the server cannot read the entry of this phone in its registry now; try again later";
+
+/// The reason given to a phone the server cannot tell from its registry
+/// now: it may be a stranger.
+const REGISTRY_FAULT: &[u8] = b"the server cannot read its registry at the moment; try again later";
+
+fn close_as_fault(connection: &quinn::Connection, reason: &[u8]) {
+    connection.close(quinn::VarInt::from_u32(close::SERVER_FAULT), reason);
 }
 
 impl Gate {
@@ -455,7 +496,8 @@ impl Gate {
                 Look::Fresh(_) => {}
                 // A read stale when it arrives says nothing against a
                 // paired key: the server is behind, which is its fault.
-                Look::Fault | Look::Stale => close_as_fault(&open.connection),
+                Look::EntryFault => close_as_fault(&open.connection, ENTRY_FAULT),
+                Look::Unknown | Look::Stale => close_as_fault(&open.connection, REGISTRY_FAULT),
                 Look::No => refuse(&open.connection),
             }
         }
@@ -507,10 +549,7 @@ impl Gate {
             return false;
         }
         for open in state.open.values() {
-            open.connection.close(
-                quinn::VarInt::from_u32(close::SERVER_FAULT),
-                b"the server cannot read its registry now; try again later",
-            );
+            close_as_fault(&open.connection, REGISTRY_FAULT);
         }
         !std::mem::replace(&mut state.stale_told, true)
     }
@@ -526,13 +565,14 @@ impl Gate {
         let look = match &state.registry {
             Registry::Read(snapshot) => snapshot.look(key),
             // Never read: nothing says the key is not paired.
-            Registry::Unread(_) => Look::Fault,
+            Registry::Unread(_) => Look::Unknown,
         };
         let device = match look {
             Look::Fresh(device) => device.clone(),
-            Look::Stale => return Taken::Stale,
-            Look::Fault => return Taken::Fault,
-            Look::No => return Taken::Refused,
+            Look::Stale => return Taken::Away(Away::Stale),
+            Look::EntryFault => return Taken::Away(Away::EntryFault),
+            Look::Unknown => return Taken::Away(Away::Fault),
+            Look::No => return Taken::Away(Away::Refused),
         };
         // A device that reconnects (a phone that changed networks) takes
         // the place of its older connection; any other takes a free one.
@@ -544,7 +584,7 @@ impl Gate {
         match older {
             Some(older) => older.place = false,
             None if state.placed < state.most => state.placed += 1,
-            None => return Taken::Busy,
+            None => return Taken::Away(Away::Busy),
         }
         let number = state.next;
         state.next += 1;
@@ -596,10 +636,10 @@ impl Judge for Gate {
         // before its grant, not refused.
         let (look, pairing_open) = match &state.registry {
             Registry::Read(snapshot) => (snapshot.look(key), snapshot.pairing_open()),
-            Registry::Unread(_) => (Look::Fault, false),
+            Registry::Unread(_) => (Look::Unknown, false),
         };
         let sync = match look {
-            Look::Fresh(_) | Look::Stale | Look::Fault => Verdict::Accept,
+            Look::Fresh(_) | Look::Stale | Look::EntryFault | Look::Unknown => Verdict::Accept,
             Look::No => Verdict::Refuse,
         };
         // Any key may pair while an offer is open, in a snapshot fresh
@@ -684,7 +724,7 @@ mod tests {
         let connections = connections(1);
         assert!(matches!(
             gate.take(&key, &connections.server_side[0]),
-            Taken::Fault
+            Taken::Away(Away::Fault)
         ));
     }
 
@@ -799,10 +839,15 @@ mod tests {
         // a fault too, and nothing is granted to it.
         let stranger = PublicKey::from_bytes([8; 32]);
         assert_eq!(gate.judge(&stranger).sync, Verdict::Accept);
-        let connections = connections(1);
+        let connections = connections(2);
         assert!(matches!(
             gate.take(&stranger, &connections.server_side[0]),
-            Taken::Fault | Taken::Stale
+            Taken::Away(Away::Fault)
+        ));
+        // The paired key, as paired in a snapshot too old.
+        assert!(matches!(
+            gate.take(&PublicKey::from_bytes(KEY), &connections.server_side[1]),
+            Taken::Away(Away::Stale)
         ));
         // A key read revoked stays refused.
         assert_eq!(
@@ -839,7 +884,7 @@ mod tests {
         let connections = connections(1);
         assert!(matches!(
             gate.take(&stranger, &connections.server_side[0]),
-            Taken::Fault
+            Taken::Away(Away::Fault)
         ));
         // A key read paired stays admitted; one read revoked stays refused.
         assert!(matches!(
@@ -980,10 +1025,7 @@ mod tests {
     fn ticket(taken: Taken) -> Ticket {
         match taken {
             Taken::In { ticket, .. } => ticket,
-            Taken::Busy => panic!("busy"),
-            Taken::Stale => panic!("stale"),
-            Taken::Fault => panic!("fault"),
-            Taken::Refused => panic!("refused"),
+            Taken::Away(away) => panic!("{away:?}"),
         }
     }
 
@@ -1029,9 +1071,9 @@ mod tests {
         second.close_older();
         // Before and after the older one is let go, there is no place for
         // another device: the takeover added none.
-        assert!(matches!(gate.take(&ben, &c[2]), Taken::Busy));
+        assert!(matches!(gate.take(&ben, &c[2]), Taken::Away(Away::Busy)));
         drop(first);
-        assert!(matches!(gate.take(&ben, &c[2]), Taken::Busy));
+        assert!(matches!(gate.take(&ben, &c[2]), Taken::Away(Away::Busy)));
         drop(second);
         let _ben = ticket(gate.take(&ben, &c[3]));
     }
@@ -1159,6 +1201,47 @@ mod tests {
         }
     }
 
+    /// The code and reason the device's side of connection `n` was closed
+    /// with.
+    fn close_reason(connections: &Connections, n: usize) -> (u64, String) {
+        let device = connections.kept.2[n].connection.clone();
+        let closed = connections.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), device.closed())
+                .await
+                .expect("closed within 20 seconds")
+        });
+        match closed {
+            quinn::ConnectionError::ApplicationClosed(close) => (
+                close.error_code.into_inner(),
+                String::from_utf8_lossy(&close.reason).into_owned(),
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_key_the_gate_does_not_know_is_told_of_the_registry_and_not_of_an_entry_of_its_own() {
+        let root = fresh_dir("gate-stranger-reason");
+        let layout = Layout::open(&root).unwrap();
+        paired(&layout, "anna", "phone", KEY);
+        let gate = Gate::new(64);
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
+        age(&gate);
+        let connections = connections(2);
+        let stranger = PublicKey::from_bytes([8; 32]);
+        let Taken::Away(away) = gate.take(&stranger, &connections.server_side[0]) else {
+            panic!("taken in");
+        };
+        away.close(&connections.server_side[0]);
+        let (code, reason) = close_reason(&connections, 0);
+        assert_eq!(code, u64::from(close::SERVER_FAULT));
+        assert!(!reason.contains("entry of this phone"), "{reason}");
+        assert_eq!(
+            reason,
+            "the server cannot read its registry at the moment; try again later"
+        );
+    }
+
     #[test]
     fn a_read_that_is_stale_when_it_arrives_closes_a_paired_connection_as_a_fault() {
         let root = fresh_dir("gate-stale-on-arrival");
@@ -1204,7 +1287,10 @@ mod tests {
         // Through the handshake, so that it is not told "refused", and
         // taken as a fault of the server.
         assert_eq!(gate.judge(&key).sync, Verdict::Accept);
-        assert!(matches!(gate.take(&key, open), Taken::Fault));
+        assert!(matches!(
+            gate.take(&key, open),
+            Taken::Away(Away::EntryFault)
+        ));
         // Its open connection is closed as a fault, not refused.
         assert_eq!(close_code(&connections, 0), Some(close::SERVER_FAULT));
         // The others are as they were.
@@ -1273,7 +1359,7 @@ mod tests {
         let connections = connections(1);
         assert!(matches!(
             gate.take(&stranger, &connections.server_side[0]),
-            Taken::Fault
+            Taken::Away(Away::Fault)
         ));
         // Ben's key, read revoked, is refused all the same.
         assert_eq!(

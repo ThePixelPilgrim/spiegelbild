@@ -1520,6 +1520,9 @@ mod tests {
                 "the server cannot read the entry of this phone in its registry now; try again later"
                     .into(),
             ),
+            Closed::ServerFault(
+                "the server cannot read its registry at the moment; try again later".into(),
+            ),
             Closed::ServerFault("the server cannot take this connection now".into()),
             Closed::ServerError(ProtocolError::UnknownType(0x7f)),
             Closed::ServerError(ProtocolError::WrongFirst {

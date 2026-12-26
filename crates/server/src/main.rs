@@ -642,9 +642,10 @@ fn line_of(note: Note) -> String {
             )
         }
         Note::RegistryUnreadable(error) => format!("registry unreadable: {error}"),
-        Note::RegistryIncomplete => "a device's entry in the registry cannot be read: until it \
-                                     can, a phone the server does not know is told the server \
-                                     failed, not that it is not paired"
+        Note::RegistryIncomplete => "a device's entry in the registry cannot be read (the files \
+                                     are named above): until they can be read, phones that are \
+                                     pairing or whose entry was not yet read are held up, told \
+                                     that the server failed and not that they are not paired"
             .to_string(),
         Note::RegistryStale => "the registry was not read for too long: every connection is \
                                 ended, and none is taken until it is read again"
@@ -1200,6 +1201,16 @@ mod tests {
             }),
             "whether anna/phone received pictures of its earlier phone while the new one was \
              paired cannot be told: Permission denied (os error 13)"
+        );
+    }
+
+    #[test]
+    fn an_incomplete_registry_tells_the_operator_which_phones_are_held_up() {
+        assert_eq!(
+            line_of(Note::RegistryIncomplete),
+            "a device's entry in the registry cannot be read (the files are named above): until \
+             they can be read, phones that are pairing or whose entry was not yet read are held \
+             up, told that the server failed and not that they are not paired"
         );
     }
 

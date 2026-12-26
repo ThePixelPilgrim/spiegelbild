@@ -85,8 +85,9 @@ pub enum Note {
     StillRunning { sessions: usize },
     /// A device's file or a person's directory in the registry cannot be
     /// read (each is told as [`Note::RegistryUnreadable`]): until it can,
-    /// a phone whose key the server does not know is told of a fault of
-    /// the server, not refused, as it may be that device. Told once, when
+    /// a phone whose key the server does not know (one that is pairing,
+    /// or whose entry was not yet read) is held up, told of a fault of the
+    /// server and not refused, as it may be that device. Told once, when
     /// the registry so becomes incomplete.
     RegistryIncomplete,
     /// The registry was not read for longer than the gate trusts what it
@@ -543,42 +544,12 @@ async fn admit(accepting: Arc<Accepting>, incoming: quinn::Incoming) {
         return;
     };
     let connection = admitted.connection.clone();
-    let refuse = |why: &[u8]| connection.close(quinn::VarInt::from_u32(close::REFUSED), why);
     if admitted.protocol == Protocol::Pairing {
         return pairing::drive(accepting.pairings.clone(), admitted).await;
     }
     let (device, ticket) = match accepting.gate.take(&admitted.key, &connection) {
         Taken::In { device, ticket } => (device, ticket),
-        Taken::Refused => {
-            return refuse(b"this device is not paired with the server, or was revoked");
-        }
-        Taken::Busy => {
-            // Closed before its grant: it never had a stream or the wide
-            // window.
-            connection.close(
-                quinn::VarInt::from_u32(close::BUSY),
-                b"the server has as many connections as it takes",
-            );
-            return;
-        }
-        Taken::Fault => {
-            // Closed before its grant, as a fault: its file cannot be read
-            // now, which says nothing about the device.
-            connection.close(
-                quinn::VarInt::from_u32(close::SERVER_FAULT),
-                b"the server cannot read the entry of this phone in its registry now; try again later",
-            );
-            return;
-        }
-        Taken::Stale => {
-            // Closed before its grant, as a fault: the device is paired as
-            // far as the server last knew.
-            connection.close(
-                quinn::VarInt::from_u32(close::SERVER_FAULT),
-                b"the server cannot read its registry now; try again later",
-            );
-            return;
-        }
+        Taken::Away(away) => return away.close(&connection),
     };
     // A device that reconnects took its older connection's place in the
     // gate; the older is closed only now that the newer has it.

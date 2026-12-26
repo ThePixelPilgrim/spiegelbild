@@ -208,6 +208,18 @@ that went out without being confirmed together with that record. The
 user's sentence is the measure for this: every state the phone's files
 can be in must have a way on.
 
+## ARCH_D16
+
+**One connection per device, for now.** A paired device has at most one
+connection to the server at a time. When the same device connects again,
+the new connection takes the place of the older one, and the older one is
+told that it was replaced.
+
+Source: user, 2026-12-26: "One connection for now."
+
+Reading of the session: "for now" leaves several connections per device
+open for a later need; nothing is built for it.
+
 ## ARCH_P1
 
 **Proposal: one QUIC connection with a binary framing of our own, both ends

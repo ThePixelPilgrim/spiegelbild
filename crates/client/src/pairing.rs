@@ -303,8 +303,8 @@ impl Record {
     /// paired".
     pub fn load(dir: &Path) -> Result<Option<Record>, RecordError> {
         let path = dir.join(RECORD_FILE);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(RecordError {
@@ -314,7 +314,12 @@ impl Record {
                 });
             }
         };
-        match Record::parse(&text) {
+        // Bytes that are no text were read, and are no record.
+        match String::from_utf8(bytes)
+            .ok()
+            .as_deref()
+            .and_then(Record::parse)
+        {
             Some(record) => Ok(Some(record)),
             None => Err(RecordError {
                 path,
@@ -2056,6 +2061,17 @@ mod tests {
         }
     }
 
+    listed! {
+        /// How a file in the record's place is no record.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum RecordDamage {
+            /// Text, and no pairing record.
+            Garbled,
+            /// Bytes that are no text (not UTF-8).
+            NotText,
+        }
+    }
+
     /// One state of the walk as it is built: every state, a key lost in
     /// each way, both ends of a settlement, each file unreadable.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2066,7 +2082,7 @@ mod tests {
         PendingKeyLost(KeyLost),
         Paired,
         PairedKeyLost(KeyLost),
-        DamagedRecord,
+        DamagedRecord(RecordDamage),
         DamagedKey,
         Unreadable(KeptFile),
     }
@@ -2096,7 +2112,11 @@ mod tests {
                             .copied()
                             .map(Build::PairedKeyLost)
                             .collect(),
-                        StateKind::DamagedRecord => vec![Build::DamagedRecord],
+                        StateKind::DamagedRecord => RecordDamage::ALL
+                            .iter()
+                            .copied()
+                            .map(Build::DamagedRecord)
+                            .collect(),
                         StateKind::DamagedKey => vec![Build::DamagedKey],
                         StateKind::Unreadable => KeptFile::ALL
                             .iter()
@@ -2116,7 +2136,7 @@ mod tests {
                 Build::PendingKeyLost(_) => StateKind::PendingKeyLost,
                 Build::Paired => StateKind::Paired,
                 Build::PairedKeyLost(_) => StateKind::PairedKeyLost,
-                Build::DamagedRecord => StateKind::DamagedRecord,
+                Build::DamagedRecord(_) => StateKind::DamagedRecord,
                 Build::DamagedKey => StateKind::DamagedKey,
                 Build::Unreadable(_) => StateKind::Unreadable,
             }
@@ -2148,7 +2168,7 @@ mod tests {
                 }),
                 Build::PendingKeyLost(KeyLost::Damaged)
                 | Build::PairedKeyLost(KeyLost::Damaged)
-                | Build::DamagedRecord
+                | Build::DamagedRecord(_)
                 | Build::Unreadable(_) => Status::Broken,
             }
         }
@@ -2240,9 +2260,13 @@ mod tests {
                 record(false);
                 lose_key(lost);
             }
-            Build::DamagedRecord => {
+            Build::DamagedRecord(damage) => {
                 Identity::load_or_make(dir).unwrap();
-                fs::write(dir.join(RECORD_FILE), b"server nonsense\n").unwrap();
+                let bytes: &[u8] = match damage {
+                    RecordDamage::Garbled => b"server nonsense\n",
+                    RecordDamage::NotText => b"pending\nserver \xff\xfe\n",
+                };
+                fs::write(dir.join(RECORD_FILE), bytes).unwrap();
             }
             Build::DamagedKey => lose_key(KeyLost::Damaged),
             Build::Unreadable(file) => {

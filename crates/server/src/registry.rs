@@ -582,6 +582,22 @@ pub fn is_pairing_open(layout: &Layout, now: SystemTime) -> Result<bool, Registr
         .any(|offer| now < offer.ends))
 }
 
+/// The registry's lock, held until this is dropped, and let go at once
+/// then: the drop unlocks the file before it closes it. Closing alone is
+/// not enough: the lock belongs to the open file, and a process that
+/// another thread starts in the meantime has that open file too until it
+/// runs its program.
+struct Locked {
+    file: File,
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        // An error leaves it to the close.
+        let _ = self.file.unlock();
+    }
+}
+
 /// The registry's paths, and what reads and writes them.
 struct Registry {
     root: PathBuf,
@@ -599,9 +615,9 @@ impl Registry {
     }
 
     /// Takes the registry's lock, waiting for whoever holds it; it is let go
-    /// when the file is dropped. Makes the registry's directory if it is
+    /// when the guard is dropped. Makes the registry's directory if it is
     /// missing.
-    fn lock(&self) -> Result<File, RegistryError> {
+    fn lock(&self) -> Result<Locked, RegistryError> {
         make_dir(&self.root)?;
         let path = self.root.join("lock");
         let file = OpenOptions::new()
@@ -613,7 +629,7 @@ impl Registry {
             .open(&path)
             .map_err(|source| io_error(&path, source))?;
         file.lock().map_err(|source| io_error(&path, source))?;
-        Ok(file)
+        Ok(Locked { file })
     }
 
     /// The directory `name` of the registry, made if it is missing.

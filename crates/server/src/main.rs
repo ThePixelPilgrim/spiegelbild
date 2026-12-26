@@ -50,7 +50,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_server::{
-    Enrolment, Note, RegistryError, ServeError, Server, Settings, Step, Took, Void,
+    Enrolment, Found, Note, RegistryError, ServeError, Server, Settings, Step, Took, Void,
 };
 use spiegelbild_transport::{KeyPair, fill_random};
 use spiegelbild_wire::{PairingCode, Secret};
@@ -574,7 +574,17 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The server's notes, one line each; before the start line, held.
 fn tell(note: Note) {
-    let line = match note {
+    let line = line_of(note);
+    let mut held = lock(&HELD);
+    match held.as_mut() {
+        Some(held) => held.push(line),
+        None => say(&line),
+    }
+}
+
+/// The line of a note.
+fn line_of(note: Note) -> String {
+    match note {
         Note::Connected { device } => format!("connected {}", name(&device)),
         Note::Ended { device } => format!("disconnected {}", name(&device)),
         Note::Paired { device, took } => match took {
@@ -644,11 +654,18 @@ fn tell(note: Note) {
             "{sessions} session{} still running at the stop end with their closed connections",
             if sessions == 1 { "" } else { "s" }
         ),
-    };
-    let mut held = lock(&HELD);
-    match held.as_mut() {
-        Some(held) => held.push(line),
-        None => say(&line),
+        Note::FoundMeanwhile { device, found } => match found {
+            Found::Pictures => format!(
+                "{} received pictures of its earlier phone while the new one was paired; both \
+                 phones' pictures are under this name",
+                name(&device)
+            ),
+            Found::Unknown(why) => format!(
+                "whether {} received pictures of its earlier phone while the new one was paired \
+                 cannot be told: {why}",
+                name(&device)
+            ),
+        },
     }
 }
 
@@ -1163,6 +1180,27 @@ mod tests {
         assert!(!high.contains("below 1024"), "{high}");
         assert!(high.contains("127.0.0.1:5000"), "{high}");
         assert!(high.contains("--listen"), "{high}");
+    }
+
+    #[test]
+    fn pictures_found_after_a_device_was_paired_anew_are_told_as_both_phones_pictures() {
+        let device = DeviceId::new("anna", "phone");
+        assert_eq!(
+            line_of(Note::FoundMeanwhile {
+                device: device.clone(),
+                found: Found::Pictures
+            }),
+            "anna/phone received pictures of its earlier phone while the new one was paired; \
+             both phones' pictures are under this name"
+        );
+        assert_eq!(
+            line_of(Note::FoundMeanwhile {
+                device,
+                found: Found::Unknown("Permission denied (os error 13)".into())
+            }),
+            "whether anna/phone received pictures of its earlier phone while the new one was \
+             paired cannot be told: Permission denied (os error 13)"
+        );
     }
 
     #[test]

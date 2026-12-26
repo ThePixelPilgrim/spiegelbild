@@ -102,10 +102,24 @@ pub enum Note {
     /// The offer to pair `device` anew (`enrol --again`) was void when a
     /// phone gave its secret, for `why`. The phone was told no such offer.
     OfferVoid { device: DeviceId, why: Void },
+    /// A device paired anew (`enrol --again`) was looked at again after
+    /// its new key was written, and `found` something: a first picture of
+    /// the old phone can arrive between the check and the write.
+    FoundMeanwhile { device: DeviceId, found: Found },
     /// The registry failed while a device paired (its look-up of the
     /// secret); the device was told the server failed. Only a device let
     /// in while an offer is open can come so far, at most four at once.
     PairingFault(RegistryError),
+}
+
+/// What the look after the write of a device paired anew found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// Pictures, of its earlier phone: both phones' pictures are under the
+    /// device's name.
+    Pictures,
+    /// The archive could not be read; the error in words.
+    Unknown(String),
 }
 
 /// What a key paired in took.

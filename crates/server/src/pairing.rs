@@ -51,8 +51,8 @@ use spiegelbild_transport::{Admitted, Prefix, PublicKey, SMALL_WINDOW};
 use spiegelbild_wire::{LookedUp, PairingCommand, Secret, ServerPairing, close};
 
 use crate::gate::Gate;
-use crate::registry::{self, Pairing, RegistryError};
-use crate::serve::{Clock, Note, Settings, Sink, Took};
+use crate::registry::{self, Meanwhile, Pairing, RegistryError};
+use crate::serve::{Clock, Found, Note, Settings, Sink, Took};
 
 /// The most pairings under way at once.
 pub(crate) const MOST_PAIRINGS: usize = 4;
@@ -290,6 +290,40 @@ async fn exchange(
     }
 }
 
+/// The notes for the operator of what a pairing came to.
+fn notes_of(paired: &Result<Pairing, RegistryError>) -> Vec<Note> {
+    match paired {
+        Ok(Pairing::Paired(device)) => vec![Note::Paired {
+            device: device.clone(),
+            took: Took::NewName,
+        }],
+        Ok(Pairing::Replaced {
+            device,
+            old,
+            meanwhile,
+        }) => {
+            let paired = Note::Paired {
+                device: device.clone(),
+                took: Took::PlaceOf(*old),
+            };
+            let found = |found| Note::FoundMeanwhile {
+                device: device.clone(),
+                found,
+            };
+            match meanwhile {
+                Meanwhile::Nothing => vec![paired],
+                Meanwhile::Pictures => vec![paired, found(Found::Pictures)],
+                Meanwhile::Unknown(why) => vec![paired, found(Found::Unknown(why.clone()))],
+            }
+        }
+        Ok(Pairing::OfferVoid { device, why }) => vec![Note::OfferVoid {
+            device: device.clone(),
+            why: *why,
+        }],
+        Ok(Pairing::NoSuchOffer) | Err(_) => Vec::new(),
+    }
+}
+
 /// The registry's pairing of `key` with `secret`, on a blocking thread
 /// that keeps `place` until it is done, then the gate's snapshot
 /// refreshed.
@@ -302,22 +336,7 @@ async fn look_up(
     let joined = tokio::task::spawn_blocking(move || {
         let _place = place;
         let paired = registry::pair(&pairings.layout, &secret, &key, (pairings.clock)());
-        let note = match &paired {
-            Ok(Pairing::Paired(device)) => Some(Note::Paired {
-                device: device.clone(),
-                took: Took::NewName,
-            }),
-            Ok(Pairing::Replaced { device, old }) => Some(Note::Paired {
-                device: device.clone(),
-                took: Took::PlaceOf(*old),
-            }),
-            Ok(Pairing::OfferVoid { device, why }) => Some(Note::OfferVoid {
-                device: device.clone(),
-                why: *why,
-            }),
-            Ok(Pairing::NoSuchOffer) | Err(_) => None,
-        };
-        if let Some(note) = note {
+        for note in notes_of(&paired) {
             let _ =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (pairings.sink)(note)));
         }
@@ -369,4 +388,50 @@ async fn first<A: Future, B: Future>(a: A, b: B) -> First<A::Output, B::Output> 
         Poll::Pending
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spiegelbild_archive::DeviceId;
+
+    #[test]
+    fn a_device_paired_anew_over_pictures_found_after_the_write_is_told_to_the_operator() {
+        let device = DeviceId::new("anna", "phone");
+        let old = PublicKey::from_bytes([1; 32]);
+        let replaced = |meanwhile| {
+            notes_of(&Ok(Pairing::Replaced {
+                device: device.clone(),
+                old,
+                meanwhile,
+            }))
+        };
+        let nothing = replaced(Meanwhile::Nothing);
+        assert!(
+            matches!(nothing.as_slice(), [Note::Paired { took: Took::PlaceOf(key), .. }] if *key == old),
+            "{nothing:?}"
+        );
+        let pictures = replaced(Meanwhile::Pictures);
+        assert!(
+            matches!(
+                pictures.as_slice(),
+                [
+                    Note::Paired { .. },
+                    Note::FoundMeanwhile { device: told, found: Found::Pictures }
+                ] if *told == device
+            ),
+            "{pictures:?}"
+        );
+        let unknown = replaced(Meanwhile::Unknown("Permission denied".into()));
+        assert!(
+            matches!(
+                unknown.as_slice(),
+                [
+                    Note::Paired { .. },
+                    Note::FoundMeanwhile { found: Found::Unknown(why), .. }
+                ] if why == "Permission denied"
+            ),
+            "{unknown:?}"
+        );
+    }
 }

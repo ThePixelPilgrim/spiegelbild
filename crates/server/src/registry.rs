@@ -76,14 +76,35 @@ pub enum Pairing {
     /// Paired as a device under a name no device had.
     Paired(DeviceId),
     /// Paired anew under the name of `device` (`enrol --again`): the key
-    /// took the place of `old`, which is no longer admitted.
-    Replaced { device: DeviceId, old: PublicKey },
+    /// took the place of `old`, which is no longer admitted. `meanwhile`:
+    /// what the archive held of the device when it was looked at again
+    /// after the write.
+    Replaced {
+        device: DeviceId,
+        old: PublicKey,
+        meanwhile: Meanwhile,
+    },
     /// Wrong, used or expired: the three are not told apart.
     NoSuchOffer,
     /// The offer to pair `device` anew, whose secret was given, is void
     /// for `why`: it can no longer pair. The offer is removed and no wrong
     /// secret is counted; the phone is told no such offer.
     OfferVoid { device: DeviceId, why: Void },
+}
+
+/// What the archive held of a device paired anew, looked at after the new
+/// key was written: the check before the write and the write are not one
+/// step against the archive, so a first picture of the old phone can
+/// arrive between them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Meanwhile {
+    /// Nothing: the device's pictures are the new phone's.
+    Nothing,
+    /// Pictures, of the earlier phone: both phones' pictures are under the
+    /// device's name.
+    Pictures,
+    /// It could not be read; the error in words.
+    Unknown(String),
 }
 
 /// Why an offer to pair a device anew, met with its right secret, was
@@ -321,7 +342,10 @@ fn holds_anything(layout: &Layout, device: &DeviceId) -> Result<bool, RegistryEr
 /// or its file is gone since, its key was changed, or the phone's key is
 /// another device's), the offer is removed and nothing is counted
 /// ([`Pairing::OfferVoid`], with why). A wrong secret is counted as ever
-/// and voids nothing by itself.
+/// and voids nothing by itself. The last check that the archive holds
+/// nothing of the device and the write of the new key are not one step
+/// against the archive: the device is looked at again after the write,
+/// and what was found is given with [`Pairing::Replaced`].
 ///
 /// Every other case is [`Pairing::NoSuchOffer`] and is handled alike, so
 /// that its answer and what it leaves behind do not tell a wrong secret from
@@ -376,10 +400,20 @@ pub fn pair(
         // The secret was right: an offer that can no longer pair is void,
         // and nothing is counted.
         OfferKind::Replaces(old) => match replace(layout, &path, &id, *old, key, key_of_another)? {
-            Replacing::Done => Pairing::Replaced {
-                device: id,
-                old: *old,
-            },
+            Replacing::Done => {
+                // Looked at again: a first picture of the old phone may
+                // have arrived between the check and the write.
+                let meanwhile = match spiegelbild_archive::holds_anything_of(layout, &id) {
+                    Ok(false) => Meanwhile::Nothing,
+                    Ok(true) => Meanwhile::Pictures,
+                    Err(error) => Meanwhile::Unknown(error.to_string()),
+                };
+                Pairing::Replaced {
+                    device: id,
+                    old: *old,
+                    meanwhile,
+                }
+            }
             Replacing::Void(why) => {
                 remove_all(std::slice::from_ref(offer))?;
                 return Ok(Pairing::OfferVoid { device: id, why });

@@ -10,9 +10,9 @@ mod serve;
 mod session;
 
 pub use registry::{
-    Device, Enrolment, Pairing, RegistryError, Void, enrol, enrol_again, is_pairing_open, list,
-    list_readable, pair, revoke, who_is,
+    Device, Enrolment, Meanwhile, Pairing, RegistryError, Void, enrol, enrol_again,
+    is_pairing_open, list, list_readable, pair, revoke, who_is,
 };
 
-pub use serve::{Clock, Note, ServeError, Server, Settings, Sink, Took, serve};
+pub use serve::{Clock, Found, Note, ServeError, Server, Settings, Sink, Took, serve};
 pub use session::{Fault, Order, Session, Step, UnworkableLimits};

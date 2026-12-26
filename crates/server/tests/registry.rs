@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_server::{
-    Device, Pairing, RegistryError, Void, enrol, enrol_again, is_pairing_open, list, list_readable,
-    pair, revoke, who_is,
+    Device, Meanwhile, Pairing, RegistryError, Void, enrol, enrol_again, is_pairing_open, list,
+    list_readable, pair, revoke, who_is,
 };
 use spiegelbild_transport::PublicKey;
 use spiegelbild_wire::Secret;
@@ -1221,7 +1221,8 @@ fn a_device_with_nothing_in_the_archive_is_paired_anew_under_its_name() {
         pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
         Pairing::Replaced {
             device: DeviceId::new("anna", "Pixel"),
-            old: KEY
+            old: KEY,
+            meanwhile: Meanwhile::Nothing
         }
     );
     assert_eq!(who_is(&layout, &KEY).unwrap(), None, "the old key is gone");
@@ -1231,6 +1232,32 @@ fn a_device_with_nothing_in_the_archive_is_paired_anew_under_its_name() {
     assert_eq!(list(&layout).unwrap(), [new], "one device of the name");
     // The offer is used up.
     assert!(!is_pairing_open(&layout, at(T + 3)).unwrap());
+}
+
+#[test]
+fn a_device_paired_anew_is_looked_at_again_after_the_write_and_pictures_found_are_told() {
+    // No hook lies between the check and the write; the look after the
+    // write is reached alone from where a crash between the write and the
+    // removal of the offer leaves the registry: the device's file names
+    // the new key, and the offer is still there. Pictures of the device
+    // lie in the archive by then.
+    let (root, layout) = paired_anna("registry-again-meanwhile");
+    enrol_again(&layout, "anna", "Pixel", &AGAIN_SECRET, at(T + 2)).unwrap();
+    fs::write(
+        root.join(".spiegelbild/registry/devices/anna/Pixel"),
+        format!("key {NEW_KEY}\n"),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("devices/anna/Pixel/DCIM")).unwrap();
+    assert_eq!(
+        pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
+        Pairing::Replaced {
+            device: DeviceId::new("anna", "Pixel"),
+            old: KEY,
+            meanwhile: Meanwhile::Pictures
+        }
+    );
+    assert!(!is_pairing_open(&layout, at(T + 3)).unwrap(), "used up");
 }
 
 #[test]

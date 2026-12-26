@@ -96,6 +96,8 @@ struct Snapshot {
     pairing: bool,
     completeness: Completeness,
     read_at: Instant,
+    /// Whether its growing too old was told.
+    stale: Telling,
 }
 
 /// Whether a snapshot read every device file and person's directory.
@@ -157,6 +159,7 @@ impl Snapshot {
             pairing,
             completeness,
             read_at,
+            stale: Telling::Untold,
         }
     }
 
@@ -303,9 +306,17 @@ struct Open {
     key: PublicKey,
     device: DeviceId,
     connection: quinn::Connection,
-    /// Whether it holds one of the places counted against the cap; an
-    /// older connection whose place its device's newer one took holds none.
-    place: bool,
+    place: Place,
+}
+
+/// Whether an open connection holds one of the places counted against the
+/// cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// It holds one.
+    Held,
+    /// It holds none: its device's newer connection took its place.
+    TakenOver,
 }
 
 /// What the gate knows of the registry.
@@ -328,8 +339,6 @@ struct State {
     most: usize,
     /// The bad files reported and still bad.
     reported: BTreeSet<PathBuf>,
-    /// The snapshot's growing too old was told, and it was not read since.
-    stale_told: bool,
 }
 
 /// The gate of the server: see the module's doc.
@@ -346,12 +355,9 @@ pub(crate) struct Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut state = self.gate.lock();
-        if state
-            .open
-            .remove(&self.number)
-            .is_some_and(|open| open.place)
-        {
-            state.placed -= 1;
+        match state.open.remove(&self.number).map(|open| open.place) {
+            Some(Place::Held) => state.placed -= 1,
+            Some(Place::TakenOver) | None => {}
         }
     }
 }
@@ -412,7 +418,6 @@ impl Gate {
                 placed: 0,
                 most,
                 reported: BTreeSet::new(),
-                stale_told: false,
             }),
         })
     }
@@ -502,7 +507,6 @@ impl Gate {
             }
         }
         state.registry = Registry::Read(snapshot);
-        state.stale_told = false;
         new
     }
 
@@ -540,7 +544,8 @@ impl Gate {
     /// old since it was read, for the caller to tell.
     pub(crate) fn sweep_stale(&self) -> bool {
         let mut state = self.lock();
-        let snapshot = match &state.registry {
+        let state = &mut *state;
+        let snapshot = match &mut state.registry {
             Registry::Read(snapshot) => snapshot,
             // Never read: told as unreadable, and nothing is open.
             Registry::Unread(_) => return false,
@@ -551,7 +556,7 @@ impl Gate {
         for open in state.open.values() {
             close_as_fault(&open.connection, REGISTRY_FAULT);
         }
-        !std::mem::replace(&mut state.stale_told, true)
+        std::mem::replace(&mut snapshot.stale, Telling::Told) == Telling::Untold
     }
 
     /// Takes a sync connection of `key` in: its device, and a ticket that
@@ -580,9 +585,9 @@ impl Gate {
         let older = state
             .open
             .values_mut()
-            .find(|open| open.device == device && open.place);
+            .find(|open| open.device == device && open.place == Place::Held);
         match older {
-            Some(older) => older.place = false,
+            Some(older) => older.place = Place::TakenOver,
             None if state.placed < state.most => state.placed += 1,
             None => return Taken::Away(Away::Busy),
         }
@@ -594,7 +599,7 @@ impl Gate {
                 key: *key,
                 device: device.clone(),
                 connection: connection.clone(),
-                place: true,
+                place: Place::Held,
             },
         );
         Taken::In {

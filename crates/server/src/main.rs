@@ -50,7 +50,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_server::{
-    Enrolment, Found, Note, RegistryError, ServeError, Server, Settings, Step, Took, Void,
+    Enrolment, Found, Note, RegistryError, ServeError, Server, Settings, Standing, Step, Took, Void,
 };
 use spiegelbild_transport::{KeyPair, fill_random};
 use spiegelbild_wire::{PairingCode, Secret};
@@ -550,7 +550,10 @@ fn start_line(root: &Path, server: &Server, by_default: bool) -> String {
         .and_then(|layout| spiegelbild_server::list_readable(&layout).ok())
         .map(|(devices, _)| devices)
         .unwrap_or_default();
-    let revoked = devices.iter().filter(|device| device.revoked).count();
+    let revoked = devices
+        .iter()
+        .filter(|device| device.standing == Standing::Revoked)
+        .count();
     let paired = devices.len() - revoked;
     let mut line = format!(
         "listening on {at} ({family}); {paired} device{} paired",
@@ -777,7 +780,10 @@ fn devices(args: &[OsString]) -> Result<(), Exit> {
     // Tab-separated: names may hold spaces.
     for device in &devices {
         let key = device.key.to_string();
-        let state = if device.revoked { "revoked" } else { "paired" };
+        let state = match device.standing {
+            Standing::Paired => "paired",
+            Standing::Revoked => "revoked",
+        };
         // A tree that cannot be read says nothing of the others.
         let held = match spiegelbild_archive::holds_anything_of(&layout, &device.id) {
             Ok(true) => "has pictures",
@@ -814,7 +820,9 @@ fn revoke(args: &[OsString]) -> Result<(), Exit> {
     // Only read here, to say so: revoking again changes nothing.
     let already = spiegelbild_server::list(&layout).is_ok_and(|devices| {
         devices.iter().any(|known| {
-            known.revoked && known.id.person() == person && known.id.device() == device
+            known.standing == Standing::Revoked
+                && known.id.person() == person
+                && known.id.device() == device
         })
     });
     spiegelbild_server::revoke(&layout, &person, &device).map_err(failed)?;

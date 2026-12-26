@@ -67,7 +67,17 @@ const NAME_MAX: usize = 255;
 pub struct Device {
     pub id: DeviceId,
     pub key: PublicKey,
-    pub revoked: bool,
+    pub standing: Standing,
+}
+
+/// Whether a device of the registry is admitted. On the disk, a revoked
+/// device's file has the line `revoked` after its key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Paired, and admitted.
+    Paired,
+    /// Revoked: listed under its name, and its key refused.
+    Revoked,
 }
 
 /// What a pairing came to.
@@ -273,17 +283,19 @@ fn make_offer(
                 return Err(RegistryError::NothingToReplace { person, device });
             }
             Err(error) => return Err(error),
-            Ok(known) if known.revoked => {
-                let (person, device) = names();
-                return Err(RegistryError::Revoked { person, device });
-            }
-            Ok(known) => {
-                if holds_anything(layout, &known.id)? {
+            Ok(known) => match known.standing {
+                Standing::Revoked => {
                     let (person, device) = names();
-                    return Err(RegistryError::HasPictures { person, device });
+                    return Err(RegistryError::Revoked { person, device });
                 }
-                OfferKind::Replaces(known.key)
-            }
+                Standing::Paired => {
+                    if holds_anything(layout, &known.id)? {
+                        let (person, device) = names();
+                        return Err(RegistryError::HasPictures { person, device });
+                    }
+                    OfferKind::Replaces(known.key)
+                }
+            },
         },
     };
 
@@ -384,8 +396,15 @@ pub fn pair(
         OfferKind::New if key_of_another => return registry.no_such_offer(&offers),
         OfferKind::New => match read_device(&path) {
             // The crash between writing the device and removing the offer.
-            Ok(device) if device.key == *key && !device.revoked => Pairing::Paired(id),
-            Ok(_) => return registry.no_such_offer(&offers),
+            Ok(device) => match device.standing {
+                Standing::Paired => {
+                    if device.key != *key {
+                        return registry.no_such_offer(&offers);
+                    }
+                    Pairing::Paired(id)
+                }
+                Standing::Revoked => return registry.no_such_offer(&offers),
+            },
             Err(RegistryError::NoSuchDevice { .. }) => {
                 registry.dir("devices")?;
                 make_dir(
@@ -455,8 +474,9 @@ fn replace(
         Err(RegistryError::NoSuchDevice { .. }) => return Ok(Replacing::Void(Void::Gone)),
         Err(error) => return Err(error),
     };
-    if device.revoked {
-        return Ok(Replacing::Void(Void::Revoked));
+    match device.standing {
+        Standing::Revoked => return Ok(Replacing::Void(Void::Revoked)),
+        Standing::Paired => {}
     }
     if device.key == *key {
         // The crash between writing the device and removing the offer.
@@ -503,9 +523,12 @@ pub fn revoke(layout: &Layout, person: &str, device: &str) -> Result<(), Registr
         Err(RegistryError::NoSuchDevice { .. }) => return Err(unknown()),
         Err(error) => return Err(error),
     };
-    if !known.revoked {
-        let text = format!("key {}\nrevoked\n", known.key);
-        write_whole(&path, text.as_bytes())?;
+    match known.standing {
+        Standing::Paired => {
+            let text = format!("key {}\nrevoked\n", known.key);
+            write_whole(&path, text.as_bytes())?;
+        }
+        Standing::Revoked => {}
     }
     Ok(())
 }
@@ -822,9 +845,9 @@ fn read_device(path: &Path) -> Result<Device, RegistryError> {
         .next()
         .and_then(|line| line.strip_prefix("key "))
         .and_then(public_key);
-    let revoked = match (lines.next(), lines.next()) {
-        (None, _) => false,
-        (Some("revoked"), None) => true,
+    let standing = match (lines.next(), lines.next()) {
+        (None, _) => Standing::Paired,
+        (Some("revoked"), None) => Standing::Revoked,
         _ => {
             return Err(invalid(
                 path,
@@ -842,7 +865,7 @@ fn read_device(path: &Path) -> Result<Device, RegistryError> {
         (Some(key), Some(person), Some(device)) => Ok(Device {
             id: DeviceId::new(&person, &device),
             key,
-            revoked,
+            standing,
         }),
         _ => Err(invalid(path, "this is no device of the registry")),
     }

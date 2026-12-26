@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_server::{
-    Device, Meanwhile, Pairing, RegistryError, Void, enrol, enrol_again, is_pairing_open, list,
-    list_readable, pair, revoke, who_is,
+    Device, Meanwhile, Pairing, RegistryError, Standing, Void, enrol, enrol_again, is_pairing_open,
+    list, list_readable, pair, revoke, who_is,
 };
 use spiegelbild_transport::PublicKey;
 use spiegelbild_wire::Secret;
@@ -327,7 +327,7 @@ fn the_right_secret_pairs_the_device_once_and_for_good() {
         Some(Device {
             id: anna,
             key: KEY,
-            revoked: false
+            standing: Standing::Paired
         })
     );
     assert_eq!(who_is(&layout, &OTHER_KEY).unwrap(), None);
@@ -412,7 +412,7 @@ fn the_list_holds_every_device_by_person_and_name() {
                 d.id.person().to_string(),
                 d.id.device().to_string(),
                 *d.key.as_bytes(),
-                d.revoked,
+                d.standing == Standing::Revoked,
             )
         })
         .collect();
@@ -712,7 +712,7 @@ fn a_revoked_device_stays_listed_and_its_file_says_revoked() {
     let revoked = Device {
         id: DeviceId::new("anna", "Pixel"),
         key: KEY,
-        revoked: true,
+        standing: Standing::Revoked,
     };
     assert_eq!(who_is(&layout, &KEY).unwrap(), Some(revoked.clone()));
     assert_eq!(list(&layout).unwrap(), vec![revoked]);
@@ -729,7 +729,10 @@ fn revoking_twice_is_revoking_once() {
     revoke(&layout, "anna", "Pixel").unwrap();
 
     assert_eq!(fs::read_to_string(&file).unwrap(), once);
-    assert!(who_is(&layout, &KEY).unwrap().unwrap().revoked);
+    assert_eq!(
+        who_is(&layout, &KEY).unwrap().unwrap().standing,
+        Standing::Revoked
+    );
 }
 
 #[test]
@@ -770,7 +773,10 @@ fn revoking_an_unknown_device_is_an_error_with_a_sentence() {
         files_in(&root.join(".spiegelbild/registry/devices")),
         vec!["anna".to_string()]
     );
-    assert!(!who_is(&layout, &KEY).unwrap().unwrap().revoked);
+    assert_eq!(
+        who_is(&layout, &KEY).unwrap().unwrap().standing,
+        Standing::Paired
+    );
 }
 
 // --- a registry that cannot be read --------------------------------------
@@ -816,7 +822,10 @@ fn a_registry_that_cannot_be_read_is_an_error_and_not_an_unknown_device() {
         matches!(unknown, Err(RegistryError::Io { .. })),
         "{unknown:?}"
     );
-    assert!(!who_is(&layout, &KEY).unwrap().unwrap().revoked);
+    assert_eq!(
+        who_is(&layout, &KEY).unwrap().unwrap().standing,
+        Standing::Paired
+    );
 }
 
 // --- after review --------------------------------------------------------
@@ -880,7 +889,10 @@ fn a_name_of_the_longest_length_is_enrolled_paired_found_and_revoked() {
     );
     assert_eq!(who_is(&layout, &KEY).unwrap().unwrap().id, id);
     revoke(&layout, &"p".repeat(255), &device).unwrap();
-    assert!(who_is(&layout, &KEY).unwrap().unwrap().revoked);
+    assert_eq!(
+        who_is(&layout, &KEY).unwrap().unwrap().standing,
+        Standing::Revoked
+    );
 }
 
 #[test]
@@ -1215,7 +1227,7 @@ fn a_device_with_nothing_in_the_archive_is_paired_anew_under_its_name() {
     // Until a phone pairs, the old key stays.
     let old = who_is(&layout, &KEY).unwrap().expect("still admitted");
     assert_eq!(old.id, DeviceId::new("anna", "Pixel"));
-    assert!(!old.revoked);
+    assert_eq!(old.standing, Standing::Paired);
     // Paired, and told as taking the old key's place.
     assert_eq!(
         pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
@@ -1228,7 +1240,7 @@ fn a_device_with_nothing_in_the_archive_is_paired_anew_under_its_name() {
     assert_eq!(who_is(&layout, &KEY).unwrap(), None, "the old key is gone");
     let new = who_is(&layout, &NEW_KEY).unwrap().expect("the new key");
     assert_eq!(new.id, DeviceId::new("anna", "Pixel"));
-    assert!(!new.revoked);
+    assert_eq!(new.standing, Standing::Paired);
     assert_eq!(list(&layout).unwrap(), [new], "one device of the name");
     // The offer is used up.
     assert!(!is_pairing_open(&layout, at(T + 3)).unwrap());

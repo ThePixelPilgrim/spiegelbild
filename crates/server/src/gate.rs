@@ -77,7 +77,7 @@ use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_transport::{Judge, PublicKey, Verdict, Verdicts, quinn};
 use spiegelbild_wire::close;
 
-use crate::registry::{self, RegistryError};
+use crate::registry::{self, RegistryError, Standing};
 use crate::serve::{Clock, Note};
 
 /// How often the registry is read while the server runs.
@@ -140,10 +140,9 @@ impl Snapshot {
         for device in devices {
             let key = *device.key.as_bytes();
             // A key that is revoked under any name is refused under all.
-            let this = if device.revoked {
-                Known::Revoked
-            } else {
-                Known::Paired(device.id)
+            let this = match device.standing {
+                Standing::Revoked => Known::Revoked,
+                Standing::Paired => Known::Paired(device.id),
             };
             known
                 .entry(key)

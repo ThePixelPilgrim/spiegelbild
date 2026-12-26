@@ -10,7 +10,7 @@ mod serve;
 mod session;
 
 pub use registry::{
-    Device, Enrolment, Meanwhile, Pairing, RegistryError, Void, enrol, enrol_again,
+    Device, Enrolment, Meanwhile, Pairing, RegistryError, Standing, Void, enrol, enrol_again,
     is_pairing_open, list, list_readable, pair, revoke, who_is,
 };
 

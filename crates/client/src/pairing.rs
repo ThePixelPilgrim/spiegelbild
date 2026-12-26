@@ -176,7 +176,7 @@ pub struct Record {
 
 /// The pairing record cannot be read, or is no pairing record.
 #[derive(Debug)]
-pub struct RecordError {
+pub(crate) struct RecordError {
     path: PathBuf,
     why: String,
     fault: RecordFault,
@@ -194,7 +194,7 @@ enum RecordFault {
 impl RecordError {
     /// Whether the file could be read and is no pairing record (rather
     /// than a file that could not be read).
-    pub fn is_not_a_record(&self) -> bool {
+    pub(crate) fn is_not_a_record(&self) -> bool {
         match self.fault {
             RecordFault::NotARecord => true,
             RecordFault::Unreadable(_) => false,
@@ -318,7 +318,7 @@ impl Record {
     /// The record in `dir`, pending or full; `None` when there is none. A
     /// file that is there and cannot be read is an error, never "not
     /// paired".
-    pub fn load(dir: &Path) -> Result<Option<Record>, RecordError> {
+    pub(crate) fn load(dir: &Path) -> Result<Option<Record>, RecordError> {
         let path = dir.join(RECORD_FILE);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,

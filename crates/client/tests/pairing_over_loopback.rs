@@ -13,8 +13,8 @@ use std::time::Duration;
 use common::*;
 use spiegelbild_archive::DeviceId;
 use spiegelbild_client::{
-    Closed, Identity, Paired, PairingFailed, Record, Settings, Status, WayOn, connect_paired,
-    forget, pair, status,
+    Closed, Identity, Names, Paired, PairingFailed, Record, Settings, Status, WayOn,
+    connect_paired, forget, pair, status,
 };
 use spiegelbild_transport::{
     ConnectFailed, Connected, DeviceEnd, KeyPair, Protocol, PublicKey, quinn,
@@ -160,8 +160,7 @@ async fn answer_lost(test: &Test, secret: &Secret, dir: &Path) {
     let lock = hold_registry(test);
     let paired = pairs(&test.code(secret), dir).await;
     assert_eq!(paired.err(), Some(PairingFailed::TimedOut));
-    let record = Record::load(dir).unwrap().expect("a pending record");
-    assert!(record.is_pending(), "{record:?}");
+    assert_eq!(status(dir), Status::Pending, "a pending record");
     drop(lock);
     let identity = Identity::load_or_make(dir).unwrap();
     assert_eq!(
@@ -220,7 +219,7 @@ fn the_same_code_from_a_second_device_is_refused_as_used_up_and_the_first_still_
         let tablet = test.phone_dir("tablet");
         let second = pairs(&code, &tablet).await;
         assert_eq!(second.err(), Some(PairingFailed::NoSuchOffer));
-        assert!(Record::load(&tablet).unwrap().is_none(), "unpaired");
+        assert!(!tablet.join("pairing").exists(), "unpaired");
         syncs(&test, &phone, 2, &DeviceId::new("anna", "phone")).await;
         test.stop().await;
     });
@@ -238,7 +237,7 @@ fn a_code_after_its_ten_minutes_is_refused() {
         let dir = test.phone_dir("phone");
         let paired = pairs(&test.code(&secret), &dir).await;
         assert_eq!(paired.err(), Some(PairingFailed::NoSuchOffer));
-        assert!(Record::load(&dir).unwrap().is_none(), "unpaired");
+        assert!(!dir.join("pairing").exists(), "unpaired");
         assert!(spiegelbild_server::list(&test.layout).unwrap().is_empty());
         test.stop().await;
     });
@@ -262,7 +261,7 @@ fn five_wrong_secrets_void_the_code_and_a_new_enrolment_pairs() {
             .to_string();
             let paired = pairs(&code, &dir).await;
             assert_eq!(paired.err(), Some(PairingFailed::NoSuchOffer), "{wrong}");
-            assert!(Record::load(&dir).unwrap().is_none(), "unpaired");
+            assert!(!dir.join("pairing").exists(), "unpaired");
         }
         // The real code is void now.
         let paired = pairs(&test.code(&secret), &dir).await;
@@ -317,7 +316,7 @@ fn a_code_naming_another_key_than_the_server_at_its_address_has_is_somebody_else
         let dir = test.phone_dir("phone");
         let paired = pairs(&code, &dir).await;
         assert_eq!(paired.err(), Some(PairingFailed::SomebodyElse));
-        assert!(Record::load(&dir).unwrap().is_none(), "unpaired");
+        assert!(!dir.join("pairing").exists(), "unpaired");
         // Nothing reached that server on a stream: no pairing connection
         // was handed to its pairing code, and its offer is untouched.
         assert_eq!(test.server().pairings(), 0);
@@ -371,7 +370,7 @@ fn a_paired_record_survives_a_restart_and_a_key_without_a_record_pairs_anew_with
         // A crash between the key and the record: a key and no record.
         let tablet = test.phone_dir("tablet");
         let key = Identity::load_or_make(&tablet).unwrap().public();
-        assert!(Record::load(&tablet).unwrap().is_none());
+        assert!(!tablet.join("pairing").exists());
         pairs(&test.code(&tablet_secret), &tablet)
             .await
             .expect("paired anew");
@@ -401,7 +400,9 @@ fn a_device_already_paired_is_told_so_and_sends_nothing() {
         assert_eq!(again.err(), Some(PairingFailed::AlreadyPaired));
         assert_eq!(test.server().pairings(), handed, "nothing sent");
         // The record is the first pairing's.
-        assert_eq!(Record::load(&dir).unwrap().unwrap().device(), Some("phone"));
+        assert!(
+            matches!(status(&dir), Status::Paired(Names::Known { device, .. }) if device == "phone")
+        );
         test.stop().await;
     });
 }
@@ -417,7 +418,7 @@ fn a_mistyped_code_is_told_from_the_parser_and_nothing_is_made() {
         );
         let sentence = paired.err().unwrap().to_string();
         assert!(sentence.contains("code"), "{sentence}");
-        assert!(Record::load(&dir).unwrap().is_none());
+        assert!(!dir.join("pairing").exists());
     });
 }
 
@@ -545,8 +546,7 @@ fn an_answer_lost_is_settled_by_a_sync_connection_by_the_record() {
         answer_lost(&test, &secret, &dir).await;
         let handed = test.server().pairings();
         syncs(&test, &dir, 21, &DeviceId::new("anna", "phone")).await;
-        let record = Record::load(&dir).unwrap().unwrap();
-        assert!(!record.is_pending(), "settled: {record:?}");
+        assert_eq!(status(&dir), Status::Paired(Names::Unknown), "settled");
         assert_eq!(test.server().pairings(), handed, "no second look-up");
         test.stop().await;
     });
@@ -567,7 +567,7 @@ fn a_pending_record_the_server_did_not_pair_is_deleted_and_a_new_code_pairs() {
         )
         .await;
         assert_eq!(refused.err(), Some(Closed::EarlierPairingRefused));
-        assert!(Record::load(&dir).unwrap().is_none(), "deleted");
+        assert!(!dir.join("pairing").exists(), "deleted");
         assert_eq!(key_in(&dir), None, "the key went with it");
         pending_by_hand(&dir, &test.server().key(), test.server().addr());
         let sent = key_in(&dir).unwrap();
@@ -664,7 +664,7 @@ fn a_pending_record_whose_server_cannot_be_reached_stays_and_says_so() {
         // again, or check it; a code of another server pairs at once.
         assert!(sentence.contains("try again"), "{sentence}");
         assert!(!sentence.contains("gone for good"), "{sentence}");
-        assert!(Record::load(&dir).unwrap().unwrap().is_pending());
+        assert_eq!(status(&dir), Status::Pending);
     });
 }
 
@@ -679,7 +679,7 @@ fn forget_then_pair_makes_a_new_key_and_pairs_as_a_new_device() {
         pairs(&test.code(&phone), &dir).await.expect("paired");
         let old = Identity::load_or_make(&dir).unwrap().public();
         forget(&dir, Settings::default()).await.unwrap();
-        assert!(Record::load(&dir).unwrap().is_none());
+        assert!(!dir.join("pairing").exists());
         assert!(!dir.join("device.key").exists());
         let record = pairs(&test.code(&tablet), &dir).await.expect("paired anew");
         assert_eq!(record.device(), Some("tablet"));
@@ -730,7 +730,7 @@ fn a_record_with_an_empty_name_is_no_record_and_a_valid_code_pairs_over_it() {
             format!("server {key}\naddress 127.0.0.1:1\nperson \ndevice phone\n"),
         )
         .unwrap();
-        assert!(Record::load(&dir).is_err());
+        assert_eq!(status(&dir), Status::PairWithCode);
         let record = pairs(&test.code(&secret), &dir).await.expect("paired anew");
         assert_eq!(record.device(), Some("phone"));
         assert_ne!(key_in(&dir), Some(old), "a new key");
@@ -817,7 +817,7 @@ fn a_server_that_stops_during_a_pairing_ends_it_with_its_reason_and_the_record_s
             paired.err(),
             Some(PairingFailed::Ended("the server stops".into()))
         );
-        assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
+        assert_eq!(status(&dir), Status::Pending, "kept");
     });
 }
 
@@ -880,11 +880,17 @@ fn a_record_that_is_no_record_is_paired_over_by_a_valid_code() {
         let dir = test.phone_dir("phone");
         let old = Identity::load_or_make(&dir).unwrap().public();
         fs::write(dir.join("pairing"), b"server nonsense\n").unwrap();
-        assert!(Record::load(&dir).is_err());
+        assert_eq!(status(&dir), Status::PairWithCode);
         let record = pairs(&test.code(&secret), &dir).await.expect("paired anew");
         assert_eq!(record.device(), Some("phone"));
         assert_ne!(key_in(&dir), Some(old), "a new key");
-        assert_eq!(Record::load(&dir).unwrap(), Some(record));
+        assert_eq!(
+            status(&dir),
+            Status::Paired(Names::Known {
+                person: "anna".into(),
+                device: "phone".into()
+            })
+        );
         test.stop().await;
     });
 }
@@ -974,7 +980,7 @@ fn a_no_such_offer_answer_takes_the_key_that_went_out_with_it() {
         let paired = pairs(&wrong, &dir).await;
         assert_eq!(paired.err(), Some(PairingFailed::NoSuchOffer));
         assert_eq!(key_in(&dir), None, "the key that went out is gone");
-        assert!(Record::load(&dir).unwrap().is_none());
+        assert!(!dir.join("pairing").exists());
         test.stop().await;
     });
 }
@@ -989,7 +995,7 @@ fn a_key_never_sent_is_kept_when_the_pairing_is_refused_before_the_request() {
         let paired = pairs(&test.code(&Secret::new([9; 16])), &dir).await;
         assert_eq!(paired.err(), Some(PairingFailed::NoSuchOffer));
         assert_eq!(key_in(&dir), Some(key), "never sent: kept");
-        assert!(Record::load(&dir).unwrap().is_none());
+        assert!(!dir.join("pairing").exists());
         test.stop().await;
     });
 }
@@ -1009,7 +1015,7 @@ fn a_record_without_its_key_is_removed_too() {
         )
         .await;
         assert_eq!(none.err(), Some(Closed::NotPaired));
-        assert!(Record::load(&dir).unwrap().is_none(), "removed");
+        assert!(!dir.join("pairing").exists(), "removed");
         assert_eq!(key_in(&dir), None, "no key made");
         pending_by_hand(&dir, &test.server().key(), test.server().addr());
         fs::remove_file(dir.join("device.key")).unwrap();
@@ -1030,10 +1036,7 @@ fn a_mistyped_code_is_told_as_mistyped_whatever_is_pending() {
             matches!(paired, Err(PairingFailed::BadCode(_))),
             "{paired:?}"
         );
-        assert!(
-            Record::load(&dir).unwrap().unwrap().is_pending(),
-            "untouched"
-        );
+        assert_eq!(status(&dir), Status::Pending, "untouched");
     });
 }
 
@@ -1107,7 +1110,7 @@ fn a_busy_settlement_keeps_the_pending_record() {
         // again, or check it; a code of another server pairs at once.
         assert!(sentence.contains("try again"), "{sentence}");
         assert!(!sentence.contains("gone for good"), "{sentence}");
-        assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
+        assert_eq!(status(&dir), Status::Pending, "kept");
         assert_eq!(key_in(&dir), Some(key), "kept");
         close(holding).await;
         test.stop().await;
@@ -1145,7 +1148,7 @@ fn a_settlement_the_server_fails_keeps_the_pending_record() {
             matches!(failed, PairingFailed::Unsettled(Closed::ServerFault(_))),
             "{failed:?}"
         );
-        assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
+        assert_eq!(status(&dir), Status::Pending, "kept");
         assert_eq!(key_in(&dir), Some(key), "kept");
         test.stop().await;
     });
@@ -1198,7 +1201,7 @@ fn a_settlement_against_a_device_file_the_server_cannot_read_keeps_the_key_and_t
             matches!(failed, PairingFailed::Unsettled(Closed::ServerFault(_))),
             "{failed:?}"
         );
-        assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
+        assert_eq!(status(&dir), Status::Pending, "kept");
         assert_eq!(key_in(&dir), Some(key), "kept");
         test.stop().await;
     });
@@ -1251,7 +1254,7 @@ fn two_pairings_at_once_with_one_code_pair_one_device_and_the_other_is_told_alre
             on_the_disk(&test, &key).await,
             DeviceId::new("anna", "phone")
         );
-        assert!(!Record::load(&dir).unwrap().unwrap().is_pending());
+        assert!(matches!(status(&dir), Status::Paired(_)));
         syncs(&test, &dir, 40, &DeviceId::new("anna", "phone")).await;
         test.stop().await;
     });
@@ -1314,7 +1317,7 @@ fn settling_where_another_server_answers_now_says_so() {
              not be checked. Check that this phone is in the right network, then try again."
         );
         assert_eq!(failed.way_on(), WayOn::TryAgain);
-        assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
+        assert_eq!(status(&dir), Status::Pending, "kept");
         test.stop().await;
     });
 }
@@ -1410,7 +1413,7 @@ fn a_full_record_without_its_key_is_removed_too() {
         )
         .await;
         assert_eq!(none.err(), Some(Closed::NotPaired));
-        assert!(Record::load(&dir).unwrap().is_none(), "removed");
+        assert!(!dir.join("pairing").exists(), "removed");
         assert_eq!(key_in(&dir), None, "no key made");
         let record = pairs(&test.code(&secret), &dir).await.expect("paired");
         assert_eq!(record.device(), Some("phone"));
@@ -1461,13 +1464,13 @@ fn forget_waits_behind_a_pairing_in_flight_and_then_removes_what_it_made() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!forgetting.is_finished(), "forget waits for the pairing");
         assert!(key_in(&dir).is_some(), "the key stays meanwhile");
-        assert!(Record::load(&dir).unwrap().unwrap().is_pending());
+        assert_eq!(status(&dir), Status::Pending);
         drop(lock);
         let paired = within("the pairing", pairing).await.unwrap();
         assert!(matches!(paired, Ok(Paired::New(_))), "{paired:?}");
         within("the forget", forgetting).await.unwrap().unwrap();
         assert_eq!(key_in(&dir), None);
-        assert!(Record::load(&dir).unwrap().is_none());
+        assert!(!dir.join("pairing").exists());
         test.stop().await;
     });
 }
@@ -1518,7 +1521,7 @@ fn a_pairing_waits_behind_a_settlement_in_flight_and_finds_it_settled() {
         assert_eq!(paired, Err(PairingFailed::AlreadyPaired));
         let connection = within("the settlement", settling).await.unwrap();
         close(connection.expect("settled and connected")).await;
-        assert!(!Record::load(&dir).unwrap().unwrap().is_pending());
+        assert!(matches!(status(&dir), Status::Paired(_)));
         assert_eq!(key_in(&dir), Some(key));
         test.stop().await;
     });
@@ -1682,7 +1685,7 @@ fn a_pending_phone_whose_device_file_the_server_never_could_read_keeps_its_key_a
         .await;
         let why = settled.err();
         assert!(matches!(why, Some(Closed::ServerFault(_))), "{why:?}");
-        assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
+        assert_eq!(status(&dir), Status::Pending, "kept");
         assert_eq!(key_in(&dir), Some(key), "kept");
         // Another key, unknown to the server, is told of the fault too:
         // it may be the device whose file cannot be read.
@@ -1763,7 +1766,13 @@ fn a_pending_record_whose_server_moved_is_settled_at_the_address_of_a_new_code_o
         };
         assert!(!record.is_pending());
         assert_eq!(record.addresses(), [test.server().addr()], "what worked");
-        assert_eq!(Record::load(&dir).unwrap().unwrap(), record);
+        assert_eq!(status(&dir), Status::Paired(Names::Unknown));
+        let kept = fs::read_to_string(dir.join("pairing")).unwrap();
+        assert!(
+            kept.contains(&format!("address {}\n", test.server().addr()))
+                && !kept.contains(&gone.to_string()),
+            "{kept}"
+        );
         syncs(&test, &dir, 51, &DeviceId::new("anna", "phone")).await;
         test.stop().await;
     });
@@ -1828,7 +1837,7 @@ fn a_full_record_whose_key_is_damaged_is_told_as_broken_and_left_not_paired() {
         assert!(sentence.contains("whoever runs the server"), "{sentence}");
         assert_eq!(Closed::PairingBroken.way_on(), WayOn::AskOperator);
         // The screen shows the truth: not paired.
-        assert!(Record::load(&dir).unwrap().is_none());
+        assert!(!dir.join("pairing").exists());
         assert_eq!(key_in(&dir), None);
         let again = within(
             "the connection",

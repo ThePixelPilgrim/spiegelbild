@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use spiegelbild_archive::{ContentHash, Layout};
 use spiegelbild_client::{
-    Closed, Ending, Event, Handle, Hash, Identity, Paired, PairingFailed, Picture, Record,
-    Settings, Source, connect, connect_paired, pair,
+    Closed, Ending, Event, Handle, Hash, Identity, Paired, PairingFailed, Picture, Settings,
+    Source, connect, connect_paired, pair,
 };
 use spiegelbild_transport::KeyPair;
 use spiegelbild_wire::PairingCode;
@@ -359,11 +359,17 @@ async fn syncs_to(phone: &Path, root: &Path, seed: u8, at: Option<SocketAddr>) {
             .await
         }
         Some(at) => {
-            let record = Record::load(phone).unwrap().expect("the phone's record");
+            // The server key the phone's record pins, as its line says.
+            let record = fs::read_to_string(phone.join("pairing")).expect("the phone's record");
+            let server = record
+                .lines()
+                .find_map(|line| line.strip_prefix("server "))
+                .and_then(spiegelbild_transport::PublicKey::from_hex)
+                .expect("the server's key");
             let identity = Identity::load_or_make(phone).unwrap();
             within(
                 "the connection",
-                connect(&identity, record.server(), at, source, Settings::default()),
+                connect(&identity, server, at, source, Settings::default()),
             )
             .await
         }

@@ -1381,7 +1381,13 @@ async fn request(
         match attempt(&end, code, at, settings).await {
             Attempt::NoAnswer => {}
             Attempt::NotTheServer => somebody_else = true,
-            Attempt::Answered { sent, result } => {
+            // Nothing sent: the pending record goes, and the key, which
+            // never went out, stays.
+            Attempt::Answered(Request::NotSent(failed)) => {
+                remove_record(dir).map_err(storage)?;
+                return Err(failed);
+            }
+            Attempt::Answered(Request::MayHaveGoneOut(result)) => {
                 return match result {
                     Ok((person, device)) => {
                         let record = Record {
@@ -1391,12 +1397,6 @@ async fn request(
                         };
                         record.write(dir).map_err(storage)?;
                         Ok(Paired::New(record))
-                    }
-                    // Nothing sent: the pending record goes, and the key,
-                    // which never went out, stays.
-                    Err(failed) if !sent => {
-                        remove_record(dir).map_err(storage)?;
-                        Err(failed)
                     }
                     // A definite "not paired" after the request went out:
                     // the key goes with the record, never to be sent again.
@@ -1433,12 +1433,18 @@ enum Attempt {
     NoAnswer,
     /// The peer did not prove the code's key.
     NotTheServer,
-    /// The server gave its answer: the names, or why not. `sent`: the
-    /// server took the connection, and the request may have reached it.
-    Answered {
-        sent: bool,
-        result: Result<(String, String), PairingFailed>,
-    },
+    /// The server gave its answer; whether the request went out.
+    Answered(Request),
+}
+
+/// Whether the request went out to a server that answered, and the answer.
+enum Request {
+    /// The server answered before it took the connection: nothing was
+    /// sent, and the answer is why not.
+    NotSent(PairingFailed),
+    /// The server took the connection, and the request may have reached
+    /// it: the names, or why not.
+    MayHaveGoneOut(Result<(String, String), PairingFailed>),
 }
 
 async fn attempt(
@@ -1480,18 +1486,14 @@ async fn attempt(
     connection.close(VarInt::from_u32(close::DONE), b"");
     // The close reaches the server before the endpoint goes.
     let _ = tokio::time::timeout(CLOSING, endpoint.wait_idle()).await;
-    Attempt::Answered {
-        sent: true,
-        result: answered.unwrap_or(Err(PairingFailed::TimedOut)),
-    }
+    Attempt::Answered(Request::MayHaveGoneOut(
+        answered.unwrap_or(Err(PairingFailed::TimedOut)),
+    ))
 }
 
 /// An answer before the server took the connection: nothing was sent.
 fn not_sent(failed: PairingFailed) -> Attempt {
-    Attempt::Answered {
-        sent: false,
-        result: Err(failed),
-    }
+    Attempt::Answered(Request::NotSent(failed))
 }
 
 /// The exchange on the one stream: the request, then the server's answer.

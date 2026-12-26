@@ -40,6 +40,9 @@
 //!   so that no device is told it is not paired; a key unknown to it is
 //!   refused as ever (a fault, where it is incomplete). Its going stale is
 //!   told once to the sink.
+//! - **A read that fails as a whole** (the directory of the devices cannot
+//!   be listed) leaves the snapshot as it was, marked incomplete: a key it
+//!   does not know may have been paired since, and is answered as a fault.
 //! - **A revocation** reaches the open connections with the refresh: every
 //!   connection whose key the new snapshot no longer accepts is closed with
 //!   [`close::REFUSED`] at once; nothing waits for it to end.
@@ -379,7 +382,7 @@ impl Gate {
     /// connections whose key it no longer accepts. Gives back the errors
     /// not reported before: each bad file once while it stays bad, and a
     /// directory of the devices that cannot be read once while it stays so
-    /// (the snapshot is then left as it was, and ages).
+    /// (the snapshot is then left as it was, marked incomplete, and ages).
     pub(crate) fn take_read(&self, read: Read) -> Vec<RegistryError> {
         let (devices, bad) = match read.listing {
             Ok(listing) => listing,
@@ -387,6 +390,12 @@ impl Gate {
                 let mut state = self.lock();
                 let first = !state.unreadable;
                 state.unreadable = true;
+                // The snapshot kept says nothing of a device paired since.
+                if let Some(snapshot) = state.snapshot.as_mut()
+                    && snapshot.completeness == Completeness::Complete
+                {
+                    snapshot.completeness = Completeness::Incomplete(Telling::Untold);
+                }
                 return if first { vec![error] } else { Vec::new() };
             }
         };
@@ -756,6 +765,50 @@ mod tests {
             gate.judge(&PublicKey::from_bytes(OTHER)).sync,
             Verdict::Refuse
         );
+    }
+
+    #[test]
+    fn a_read_that_fails_as_a_whole_makes_unknown_keys_a_fault_and_a_revoked_one_stays_refused() {
+        let root = fresh_dir("gate-listing-fails");
+        let layout = Layout::open(&root).unwrap();
+        paired(&layout, "anna", "phone", KEY);
+        paired(&layout, "ben", "phone", OTHER);
+        registry::revoke(&layout, "ben", "phone").unwrap();
+        let gate = Gate::new(64);
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
+        let stranger = PublicKey::from_bytes([8; 32]);
+        assert_eq!(gate.judge(&stranger).sync, Verdict::Refuse, "complete");
+        // The directory of the devices cannot be listed: the read says
+        // nothing of a device paired since.
+        let devices = layout.registry().join("devices");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&devices, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&devices).is_ok() {
+            fs::set_permissions(&devices, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: a directory of mode 000 can still be read by this user");
+            return;
+        }
+        let errors = gate.refresh(&layout, SystemTime::now());
+        fs::set_permissions(&devices, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(gate.judge(&stranger).sync, Verdict::Accept);
+        let connections = connections(1);
+        assert!(matches!(
+            gate.take(&stranger, &connections.server_side[0]),
+            Taken::Fault
+        ));
+        // A key read paired stays admitted; one read revoked stays refused.
+        assert!(matches!(
+            gate.take(&PublicKey::from_bytes(KEY), &connections.server_side[0]),
+            Taken::In { .. }
+        ));
+        assert_eq!(
+            gate.judge(&PublicKey::from_bytes(OTHER)).sync,
+            Verdict::Refuse
+        );
+        // Readable again: complete, and an unknown key is refused.
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
+        assert_eq!(gate.judge(&stranger).sync, Verdict::Refuse);
     }
 
     #[test]

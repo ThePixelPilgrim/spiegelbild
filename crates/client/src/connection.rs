@@ -441,6 +441,9 @@ pub async fn connect(
 /// cannot be read for an error of permission or of input or output is
 /// [`Closed::Storage`], and both are kept.
 ///
+/// **It must run on a tokio runtime**, whose tasks and timer carry the
+/// connection.
+///
 /// It holds the device's directory while it reads the record and settles
 /// a pending one (not for the life of the connection it then gives), so
 /// that it never acts on a record or a key while a

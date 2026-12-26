@@ -580,7 +580,7 @@ impl Held {
 /// [`ForgetFailed::PairingUnderWay`]; it holds the directory while it
 /// removes. A file it cannot remove is [`ForgetFailed::Storage`].
 ///
-/// **Called on a tokio runtime**: it awaits the directory with the
+/// **It must run on a tokio runtime**: it awaits the directory with the
 /// runtime's timer. It takes at most [`Settings::wait_for_directory`] (15
 /// minutes by default) and the removal of a few files; it sends nothing.
 pub async fn forget(dir: &Path, settings: Settings) -> Result<(), ForgetFailed> {
@@ -1095,7 +1095,7 @@ async fn close_quietly(mut connection: Connection) {
 /// pairing whose outcome the phone had not learned was completed instead;
 /// the code is not used then, and the app must tell the person.
 ///
-/// **Called on a tokio runtime**, whose tasks and timer carry the
+/// **It must run on a tokio runtime**, whose tasks and timer carry the
 /// connections. With `c` the connect deadline
 /// ([`Settings::connect_within`], 30 seconds by default), `n` addresses in
 /// the code (at most 8) and `m` more in a pending record of the same

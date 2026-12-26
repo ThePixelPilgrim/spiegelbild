@@ -236,3 +236,12 @@ This plan was built on the branch `quic-keys-pairing` by sub-agents, tests first
 - **Server:** no command removes a device: a revoked name and key stay bound. A picture of the earlier phone that arrives in the moment `enrol --again` takes effect can go unreported. The archive's lock on a partial upload is let go by closing its file only.
 - **Every crate:** states held by flags and options, most of them in the wire crate, become enums (the list is in the last build report of this plan). The UDP receive buffer is the system's default; `socket2` is at hand to raise it.
 - **Reachability:** `enrol` needs `--address` until the server finds its own addresses.
+
+Deferred by the user on 2026-12-26 ("Defer the rest"), not decided:
+
+- **Phone:** a pairing code of a different server takes the place of a
+  stale pairing in one step, after the app has asked. Today the pairing
+  is removed first, then the code is entered.
+- **Server:** `enrol --again` for a device of which the archive holds
+  pictures, so that a reset or replaced phone goes on in its old tree.
+  Today such a phone needs a new device name.

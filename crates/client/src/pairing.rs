@@ -202,17 +202,6 @@ enum RecordFault {
     Unreadable(io::ErrorKind),
 }
 
-impl RecordError {
-    /// Whether the file could be read and is no pairing record (rather
-    /// than a file that could not be read).
-    pub(crate) fn is_not_a_record(&self) -> bool {
-        match self.fault {
-            RecordFault::NotARecord => true,
-            RecordFault::Unreadable(_) => false,
-        }
-    }
-}
-
 listed! {
     /// A file of the pairing that this phone keeps, reads and writes.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1085,17 +1074,37 @@ async fn connect_any(
     source: Arc<dyn Source>,
     settings: Settings,
 ) -> Result<(Connection, SocketAddr), Closed> {
-    let mut unreachable = None;
-    let mut not_the_server = None;
+    let mut missed = Missed::NoneTried;
     for &at in addresses {
         match connect(identity, server, at, source.clone(), settings).await {
-            Err(Closed::NotTheServer) => not_the_server = Some(Closed::NotTheServer),
-            Err(why @ Closed::Unreachable(_)) => unreachable = Some(why),
+            Err(Closed::NotTheServer) => missed = Missed::NotTheServer,
+            Err(Closed::Unreachable(why)) => {
+                missed = match missed {
+                    // Something that answered says more.
+                    Missed::NotTheServer => Missed::NotTheServer,
+                    Missed::NoneTried | Missed::Unreachable(_) => Missed::Unreachable(why),
+                }
+            }
             other => return other.map(|connection| (connection, at)),
         }
     }
-    // A record that names no address is no pairing record.
-    Err(not_the_server.or(unreachable).unwrap_or(Closed::BadRecord))
+    Err(match missed {
+        // A record that names no address is no pairing record.
+        Missed::NoneTried => Closed::BadRecord,
+        Missed::Unreachable(why) => Closed::Unreachable(why),
+        Missed::NotTheServer => Closed::NotTheServer,
+    })
+}
+
+/// The most telling failure of the addresses tried so far, one after
+/// another.
+enum Missed {
+    /// No address was tried.
+    NoneTried,
+    /// None could be reached; why the last could not.
+    Unreachable(String),
+    /// Something answered at one and did not prove the server's key.
+    NotTheServer,
 }
 
 /// A source with no pictures: a settling connection offers none.
@@ -1331,11 +1340,13 @@ impl State {
     pub(crate) fn read(dir: &Path) -> State {
         let record = match Record::load(dir) {
             Ok(record) => record,
-            Err(error) if error.is_not_a_record() => return State::DamagedRecord,
             Err(error) => {
-                return State::Unreadable {
-                    what: StoredFile::Record,
-                    fault: error.why,
+                return match error.fault {
+                    RecordFault::NotARecord => State::DamagedRecord,
+                    RecordFault::Unreadable(_) => State::Unreadable {
+                        what: StoredFile::Record,
+                        fault: error.why,
+                    },
                 };
             }
         };
@@ -1412,11 +1423,11 @@ async fn request(
     };
     // Before anything is sent.
     pending.write(dir).map_err(storage)?;
-    let mut somebody_else = false;
+    let mut unanswered = Unanswered::NoAnswer;
     for &at in &addresses {
         match attempt(&end, code, at, settings).await {
             Attempt::NoAnswer => {}
-            Attempt::NotTheServer => somebody_else = true,
+            Attempt::NotTheServer => unanswered = Unanswered::SomebodyElse,
             // Nothing sent: the pending record goes, and the key, which
             // never went out, stays.
             Attempt::Answered(Request::NotSent(failed)) => {
@@ -1447,11 +1458,19 @@ async fn request(
     }
     // Nothing was sent: the key stays.
     remove_record(dir).map_err(storage)?;
-    Err(if somebody_else {
-        PairingFailed::SomebodyElse
-    } else {
-        PairingFailed::Unreachable
+    Err(match unanswered {
+        Unanswered::NoAnswer => PairingFailed::Unreachable,
+        Unanswered::SomebodyElse => PairingFailed::SomebodyElse,
     })
+}
+
+/// The most telling failure of the code's addresses tried so far, none of
+/// which gave an answer.
+enum Unanswered {
+    /// None answered.
+    NoAnswer,
+    /// Something answered at one and did not prove the code's key.
+    SomebodyElse,
 }
 
 /// The addresses, IPv6 first, each kind in the order given.

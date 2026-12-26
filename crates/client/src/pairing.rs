@@ -12,9 +12,10 @@
 //! **The addresses** are tried IPv6 first, then IPv4, each in the order of
 //! the code, one after another; each attempt has the connect deadline
 //! ([`Settings::connect_within`], 30 seconds) for its handshake and as much
-//! again for its exchange. For a code with the most addresses (8) that
-//! cannot be reached, `pair` so gives up after at most 8 × 30 seconds,
-//! 4 minutes. The next address is tried only when one did not answer or
+//! again for its exchange. For a code with the most addresses (8) none of
+//! which can be reached, `pair` so gives up after at most 8 × 30 seconds,
+//! 4 minutes, beside a pending record to settle (see [`pair`] for the
+//! whole bound). The next address is tried only when one did not answer or
 //! did not prove the code's key; a server that proved it gives the answer.
 //!
 //! **A pairing the server makes and the phone does not hear of** (the
@@ -118,6 +119,27 @@ static PART_NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// The most bytes of the server's answer read at once.
 const CHUNK: usize = 4 * 1024;
+
+/// How long a pairing or a settlement waits for a connection it closes to
+/// end, at most.
+const CLOSING: Duration = Duration::from_secs(1);
+
+/// The longest a legitimate holder holds the device's directory with
+/// `settings`, `c` being [`Settings::connect_within`] and `a` the most
+/// addresses of a code, [`PairingCode::MAX_ADDRESSES`] (a record the app
+/// wrote names at most as many): a [`pair`] whose code names `a` addresses
+/// beside the `a` others of a pending record settles it at all `2a`, each
+/// within `c`, the last refusing, and then pairs at its `a`, each within
+/// `c`, the last answering, with one exchange within `c` and [`CLOSING`]:
+/// (3`a` + 1) × `c` + [`CLOSING`], 751 seconds (about 12.5 minutes) with the
+/// defaults. A settling [`connect_paired`](crate::connect_paired) holds it
+/// at most `a` × `c`, and [`forget`] for the removal of a few files. The
+/// default [`Settings::wait_for_directory`] is longer, which a test holds.
+#[cfg(test)]
+pub(crate) fn longest_hold(settings: &Settings) -> Duration {
+    let most = u32::try_from(PairingCode::MAX_ADDRESSES).expect("a few addresses");
+    settings.connect_within * (3 * most + 1) + CLOSING
+}
 
 /// Declares a fieldless enum and, for the tests, `ALL`: every variant,
 /// listed by the declaration itself, so that none can be left out.
@@ -564,7 +586,7 @@ impl Held {
 /// removes.
 ///
 /// **Called on a tokio runtime**: it awaits the directory with the
-/// runtime's timer. It takes at most [`Settings::wait_for_directory`] (10
+/// runtime's timer. It takes at most [`Settings::wait_for_directory`] (15
 /// minutes by default) and the removal of a few files; it sends nothing.
 pub async fn forget(dir: &Path, settings: Settings) -> Result<(), PairingFailed> {
     let storage =
@@ -1005,7 +1027,7 @@ impl Source for Nothing {
 /// Closes `connection` and waits a moment for its end.
 async fn close_quietly(mut connection: Connection) {
     connection.close();
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+    let _ = tokio::time::timeout(CLOSING, async {
         while let Some(event) = connection.next().await {
             if matches!(event, Event::Closed(_)) {
                 return;
@@ -1024,26 +1046,27 @@ async fn close_quietly(mut connection: Connection) {
 /// the code is not used then, and the app must tell the person.
 ///
 /// **Called on a tokio runtime**, whose tasks and timer carry the
-/// connections. With `n` addresses in the code and `m` more in a pending
-/// record of the same server, it takes at most
-/// [`Settings::wait_for_directory`] for the directory, then (`n` + `m`) ×
-/// `connect_within` to settle the pending record, then (`n` + 1) ×
-/// `connect_within` to pair, and a few seconds to close: with the defaults
-/// and 8 addresses, about 18.5 minutes in the worst case. A server that
-/// answers ends it at once.
+/// connections. With `c` the connect deadline
+/// ([`Settings::connect_within`], 30 seconds by default), `n` addresses in
+/// the code (at most 8) and `m` more in a pending record of the same
+/// server (at most 8), it takes at most [`Settings::wait_for_directory`]
+/// (`w`) for the directory, then (`n` + `m`) × `c` to settle the pending
+/// record (each address within `c`), then (`n` + 1) × `c` to pair (each
+/// address within `c`, and the exchange with the one that answers within
+/// `c`), and a second to close: `w` + (2`n` + `m` + 1) × `c` + 1 second,
+/// with the defaults and 8 addresses each 15 minutes + 751 seconds, about
+/// 27.5 minutes in the worst case. A server that answers ends it at once.
 ///
 /// It holds the directory from start to end, so that a second `pair`, a
 /// [`connect_paired`](crate::connect_paired) or a [`forget`] cannot act on
 /// a record or a key while a request with that key may be under way. A
 /// second `pair` waits for the first and then finds it paired, or settles
 /// what it left; `forget` waits too. The wait is bounded by the first
-/// call's own bound: with `n` addresses, settling at most `n` ×
-/// `connect_within`, and pairing at most `n` × `connect_within` plus one
-/// exchange within `connect_within` (8 addresses by default: 4 minutes
-/// each, 8.5 minutes in all). A holder in another process that hangs
+/// call's own bound after its wait, (2`n` + `m` + 1) × `c` + 1 second, at
+/// most 751 seconds (about 12.5 minutes) with the defaults; the default
+/// `w`, 15 minutes, is longer. A holder in another process that hangs
 /// without dying (its lock dies with it) could hold it longer: the wait
-/// ends after [`Settings::wait_for_directory`] (10 minutes by default)
-/// with [`PairingFailed::PairingUnderWay`], nothing done.
+/// ends after `w` with [`PairingFailed::PairingUnderWay`], nothing done.
 pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Paired, PairingFailed> {
     let code: PairingCode = code.parse().map_err(PairingFailed::BadCode)?;
     let storage =
@@ -1406,7 +1429,7 @@ async fn attempt(
     let answered = tokio::time::timeout(within, exchange(connected, code, settings)).await;
     connection.close(VarInt::from_u32(close::DONE), b"");
     // The close reaches the server before the endpoint goes.
-    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+    let _ = tokio::time::timeout(CLOSING, endpoint.wait_idle()).await;
     Attempt::Answered {
         sent: true,
         result: answered.unwrap_or(Err(PairingFailed::TimedOut)),
@@ -2008,6 +2031,19 @@ mod tests {
         );
         drop(free);
         assert!(starter.join().unwrap().success());
+    }
+
+    #[test]
+    fn the_default_wait_for_the_directory_outlasts_the_longest_a_holder_holds_it_by_default() {
+        let settings = Settings::default();
+        // (3 × 8 + 1) × 30 seconds, and a second to close.
+        assert_eq!(longest_hold(&settings), Duration::from_secs(751));
+        assert!(
+            settings.wait_for_directory > longest_hold(&settings),
+            "a pairing waits {:?} behind one that may take {:?}",
+            settings.wait_for_directory,
+            longest_hold(&settings)
+        );
     }
 
     #[test]

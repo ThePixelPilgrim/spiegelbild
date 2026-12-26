@@ -66,8 +66,10 @@ pub struct Settings {
     /// while another pairing, settlement or `forget` holds the device's
     /// directory before they give
     /// [`PairingFailed::PairingUnderWay`](crate::PairingFailed::PairingUnderWay):
-    /// the most a holder takes (8.5 minutes for a code with 8 addresses
-    /// by default, see [`pair`](crate::pair)) and a margin, 10 minutes.
+    /// longer than the most a holder takes, (3 × 8 + 1) ×
+    /// [`connect_within`](Settings::connect_within) + 1 second, 751 seconds
+    /// with the defaults (see [`pair`](crate::pair)), 15 minutes. Whoever
+    /// makes `connect_within` longer makes this longer with it.
     pub wait_for_directory: std::time::Duration,
 }
 
@@ -79,7 +81,7 @@ impl Default for Settings {
             waiting: limits.offer.min(limits.unsettled),
             read: 64 * 1024,
             connect_within: std::time::Duration::from_secs(30),
-            wait_for_directory: std::time::Duration::from_secs(10 * 60),
+            wait_for_directory: std::time::Duration::from_secs(15 * 60),
         }
     }
 }
@@ -414,8 +416,10 @@ pub async fn connect(
 /// [`Settings::connect_within`]. The next address is tried when one cannot
 /// be reached or did not prove the server's key; any other answer stands.
 /// With none reached, [`Closed::NotTheServer`] if any address gave it, else
-/// [`Closed::Unreachable`]; for 8 addresses that cannot be reached, at most
-/// 8 × 30 seconds by default.
+/// [`Closed::Unreachable`]: with `a` addresses (at most 8 in a record the
+/// app wrote) and `c` [`Settings::connect_within`], at most `a` × `c`, 8 ×
+/// 30 seconds by default. A pending record is settled within the same
+/// bound, holding the directory for it.
 ///
 /// A pending record (a pairing whose answer was not heard) is settled by
 /// this very connection: admitted, the record becomes a full one (without

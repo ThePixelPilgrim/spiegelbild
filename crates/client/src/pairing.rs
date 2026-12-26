@@ -821,21 +821,25 @@ impl fmt::Display for PairingFailed {
             ),
             PairingFailed::Unsettled(why) => {
                 let cause = match why {
-                    Closed::Busy => "the server was busy",
-                    Closed::ServerFault(_) => "the server had a fault",
+                    Closed::Busy => "the server was busy when the app asked it",
+                    Closed::ServerFault(_) => "the server had a fault when the app asked it",
                     Closed::ServerError(_) | Closed::DeviceError(_) => {
                         "the server and the app did not understand each other"
                     }
                     Closed::Lost(_) => "the connection to the server broke off",
-                    Closed::Ended(_) => "the server ended the connection",
-                    Closed::Replaced => "another connection of this phone took its place",
-                    Closed::Unworkable(_) => "the app could not set up the connection",
+                    Closed::Ended(_) => "the server ended the connection when the app asked it",
+                    Closed::Replaced => {
+                        "another connection of this phone took the place of the one that asked"
+                    }
+                    Closed::Unworkable(_) => {
+                        "the app could not set up a connection to ask the server"
+                    }
                     _ => "the server could not be reached",
                 };
                 write!(
                     f,
-                    "An earlier pairing is not settled yet: {cause} when the app asked it. \
-                     Check that the server is running, then try again later."
+                    "An earlier pairing is not settled yet: {cause}. Check that the server is \
+                     running, then try again later."
                 )
             }
             PairingFailed::PairingUnderWay => f.write_str(
@@ -1952,6 +1956,22 @@ mod tests {
             (Closed::ServerFault("x".into()), WayOn::TryAgain),
         ] {
             assert_eq!(closed.way_on(), way, "{closed:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsettled_pairing_says_once_who_asked() {
+        assert_eq!(
+            PairingFailed::Unsettled(Closed::Unworkable("no socket".into())).to_string(),
+            "An earlier pairing is not settled yet: the app could not set up a connection to \
+             ask the server. Check that the server is running, then try again later."
+        );
+        for why in every_closed() {
+            let sentence = PairingFailed::Unsettled(why.clone()).to_string();
+            assert!(
+                sentence.matches("the app").count() <= 1,
+                "{why:?}: {sentence}"
+            );
         }
     }
 

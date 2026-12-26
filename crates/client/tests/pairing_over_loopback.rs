@@ -1790,6 +1790,10 @@ fn a_full_record_whose_key_is_damaged_is_told_as_broken_and_left_not_paired() {
             "{sentence}"
         );
         assert!(!sentence.contains("settings"), "{sentence}");
+        // The offer it paired with is used up: the operator makes a new
+        // code.
+        assert!(sentence.contains("whoever runs the server"), "{sentence}");
+        assert_eq!(Closed::PairingBroken.way_on(), WayOn::AskOperator);
         // The screen shows the truth: not paired.
         assert!(Record::load(&dir).unwrap().is_none());
         assert_eq!(key_in(&dir), None);

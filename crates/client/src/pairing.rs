@@ -668,7 +668,7 @@ impl fmt::Display for PairingFailed {
             ),
             PairingFailed::ServerError => f.write_str(
                 "The server answered in a way this app does not understand. Update the app \
-                 and the server, then try again.",
+                 and the server.",
             ),
             PairingFailed::Lost => f.write_str(
                 "The connection to the server broke off during the pairing. Try again: the \
@@ -737,13 +737,18 @@ impl std::error::Error for PairingFailed {}
 pub enum WayOn {
     /// The same step later.
     TryAgain,
-    /// Pair, with the same code or a new one.
+    /// Pair, with the same code or a new one: the same code may be used
+    /// again while it is valid (10 minutes from when the server made it)
+    /// and no phone paired with it.
     PairingCode,
     /// Remove the pairing ([`forget`]), then pair.
     RemovePairing,
     /// The person who runs the server must act: a new pairing code is
     /// needed, or the phone was revoked.
     AskOperator,
+    /// The app (and the server) must be updated: they do not understand
+    /// each other, or the code is of a newer version.
+    UpdateApp,
     /// Nothing needs to be done.
     Nothing,
 }
@@ -754,14 +759,27 @@ impl PairingFailed {
         match self {
             // A code without an address is made anew on the server.
             PairingFailed::BadCode(CodeError::NoAddress) => WayOn::AskOperator,
-            PairingFailed::BadCode(_) => WayOn::PairingCode,
+            // A code of a newer version.
+            PairingFailed::BadCode(
+                CodeError::NewerVersion
+                | CodeError::UnknownKind(_)
+                | CodeError::UnknownCount(_)
+                | CodeError::UnknownTrailer,
+            ) => WayOn::UpdateApp,
+            PairingFailed::BadCode(
+                CodeError::NotACode
+                | CodeError::BadCharacter(_)
+                | CodeError::Mistyped
+                | CodeError::TooShort
+                | CodeError::TooLong
+                | CodeError::TooManyAddresses(_),
+            ) => WayOn::PairingCode,
             PairingFailed::AlreadyPaired => WayOn::RemovePairing,
             PairingFailed::NoSuchOffer | PairingFailed::SomebodyElse => WayOn::AskOperator,
             PairingFailed::Unreachable
             | PairingFailed::Busy
             | PairingFailed::TimedOut
             | PairingFailed::ServerFault
-            | PairingFailed::ServerError
             | PairingFailed::Lost
             | PairingFailed::Ended(_)
             | PairingFailed::Storage(StorageFault::Full(_) | StorageFault::File(..))
@@ -769,6 +787,7 @@ impl PairingFailed {
             | PairingFailed::PairingUnderWay => WayOn::TryAgain,
             // Trying again does not help while the app may not read it.
             PairingFailed::Storage(StorageFault::Unreadable(..)) => WayOn::RemovePairing,
+            PairingFailed::ServerError => WayOn::UpdateApp,
             PairingFailed::Unsettled(Closed::BadRecord) => WayOn::RemovePairing,
             // The same code would meet the same answer: the network is
             // what to check.
@@ -1626,9 +1645,7 @@ mod tests {
                 "pair it with a pairing code",
                 "pair it first, with a pairing code",
                 "pair again with a pairing code: the app then",
-                "pair it again with a pairing code from the server",
                 "type it again",
-                "type the code again",
                 "a pairing code begins with",
                 "which no pairing code has",
                 "is cut short",
@@ -1639,16 +1656,18 @@ mod tests {
                 "remove the pairing in the app, then",
                 "if this stays so, remove the pairing in the app",
             ],
-            WayOn::AskOperator => &["on the server"],
+            WayOn::AskOperator => &["on the server", "whoever runs the server"],
+            WayOn::UpdateApp => &["update the app"],
             WayOn::Nothing => &["nothing needs to be done"],
         }
     }
 
-    const EVERY_WAY: [WayOn; 5] = [
+    const EVERY_WAY: [WayOn; 6] = [
         WayOn::TryAgain,
         WayOn::PairingCode,
         WayOn::RemovePairing,
         WayOn::AskOperator,
+        WayOn::UpdateApp,
         WayOn::Nothing,
     ];
 
@@ -1694,6 +1713,11 @@ mod tests {
             (PairingFailed::NoSuchOffer, WayOn::AskOperator),
             (PairingFailed::Unreachable, WayOn::TryAgain),
             (PairingFailed::PairingUnderWay, WayOn::TryAgain),
+            (PairingFailed::ServerError, WayOn::UpdateApp),
+            (
+                PairingFailed::BadCode(spiegelbild_wire::CodeError::NewerVersion),
+                WayOn::UpdateApp,
+            ),
             (
                 PairingFailed::Storage(StorageFault::Unreadable(KeptFile::Record, "x".into())),
                 WayOn::RemovePairing,
@@ -1724,7 +1748,13 @@ mod tests {
             (Closed::Refused, WayOn::AskOperator),
             (Closed::NotPaired, WayOn::PairingCode),
             (Closed::BadRecord, WayOn::PairingCode),
-            (Closed::PairingBroken, WayOn::PairingCode),
+            // The offer it paired with is used up: a new code is needed.
+            (Closed::PairingBroken, WayOn::AskOperator),
+            (
+                Closed::ServerError(spiegelbild_wire::ProtocolError::Truncated),
+                WayOn::UpdateApp,
+            ),
+            (Closed::DeviceError("x".into()), WayOn::UpdateApp),
             (Closed::EarlierPairingRefused, WayOn::PairingCode),
             (Closed::Replaced, WayOn::Nothing),
             (Closed::Done, WayOn::Nothing),

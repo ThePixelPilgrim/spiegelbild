@@ -223,12 +223,12 @@ impl fmt::Display for Closed {
             Closed::ServerError(error) => write!(
                 f,
                 "The server sent what this app does not understand: {error}. Update the app \
-                 and the server, then try again."
+                 and the server."
             ),
             Closed::DeviceError(why) => write!(
                 f,
                 "The server did not understand this app: {why}. Update the app and the \
-                 server, then try again."
+                 server."
             ),
             Closed::Unworkable(why) => write!(
                 f,
@@ -245,7 +245,8 @@ impl fmt::Display for Closed {
             ),
             Closed::PairingBroken => f.write_str(
                 "The pairing of this phone is broken: the key it kept is damaged, so the \
-                 pairing was removed. Pair it again with a pairing code from the server.",
+                 pairing was removed. Pair it again with a pairing code: ask whoever runs the \
+                 server for a new one.",
             ),
             Closed::EarlierPairingRefused => f.write_str(
                 "This phone is not paired: the earlier pairing did not go through. Pair it \
@@ -270,16 +271,15 @@ impl Closed {
             | Closed::Lost(_)
             | Closed::Ended(_)
             | Closed::ServerFault(_)
-            | Closed::ServerError(_)
-            | Closed::DeviceError(_)
             | Closed::Unworkable(_)
             | Closed::PairingUnderWay => WayOn::TryAgain,
-            // Revoked, or never paired: a new code from the server.
-            Closed::Refused => WayOn::AskOperator,
-            Closed::NotPaired
-            | Closed::BadRecord
-            | Closed::PairingBroken
-            | Closed::EarlierPairingRefused => WayOn::PairingCode,
+            Closed::ServerError(_) | Closed::DeviceError(_) => WayOn::UpdateApp,
+            // Revoked, or never paired: a new code from the server. A
+            // broken pairing's offer is used up.
+            Closed::Refused | Closed::PairingBroken => WayOn::AskOperator,
+            Closed::NotPaired | Closed::BadRecord | Closed::EarlierPairingRefused => {
+                WayOn::PairingCode
+            }
         }
     }
 }

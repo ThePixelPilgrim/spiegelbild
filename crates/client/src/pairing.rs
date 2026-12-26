@@ -603,14 +603,20 @@ impl Held {
 /// It waits while a pairing or a settlement is under way in `dir` (see
 /// [`pair`]), at most [`Settings::wait_for_directory`], then gives
 /// [`ForgetFailed::PairingUnderWay`]; it holds the directory while it
-/// removes. A file it cannot remove is [`ForgetFailed::Storage`].
+/// removes. A file it cannot remove is [`ForgetFailed::Directory`].
 ///
 /// **It must run on a tokio runtime**: it awaits the directory with the
 /// runtime's timer. It takes at most [`Settings::wait_for_directory`] (15
 /// minutes by default) and the removal of a few files; it sends nothing.
 pub async fn forget(dir: &Path, settings: Settings) -> Result<(), ForgetFailed> {
-    let storage =
-        |error: io::Error| ForgetFailed::Storage(StorageFault::of(StoredFile::Directory, &error));
+    // `StorageFault::of` tells only `Full` and `File`; whatever it tells,
+    // the way on is to try again.
+    let storage = |error: io::Error| match StorageFault::of(StoredFile::Directory, &error) {
+        StorageFault::Full(why) => ForgetFailed::Full(why),
+        StorageFault::File(_, why) | StorageFault::Unreadable(_, why) => {
+            ForgetFailed::Directory(why)
+        }
+    };
     if !dir.try_exists().map_err(storage)? {
         return Ok(());
     }
@@ -878,9 +884,13 @@ impl std::error::Error for PairingFailed {}
 /// Its `Display` is a sentence for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForgetFailed {
+    /// The phone's storage is full; the system's words. (Removing takes
+    /// no room, but a part file left by a writer is looked for.)
+    Full(String),
     /// The key, the record or their directory could not be removed or
-    /// read.
-    Storage(StorageFault),
+    /// read; the system's words. Never "remove the pairing": that is what
+    /// failed.
+    Directory(String),
     /// A pairing or a settlement held the device's directory for longer
     /// than [`Settings::wait_for_directory`]; nothing was removed.
     PairingUnderWay,
@@ -891,7 +901,10 @@ impl fmt::Display for ForgetFailed {
     /// do.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ForgetFailed::Storage(fault) => fault.fmt(f),
+            ForgetFailed::Full(why) => StorageFault::Full(why.clone()).fmt(f),
+            ForgetFailed::Directory(why) => {
+                StorageFault::File(StoredFile::Directory, why.clone()).fmt(f)
+            }
             ForgetFailed::PairingUnderWay => f.write_str(
                 "Another part of the app is still busy with the pairing of this phone, so the \
                  pairing was not removed. Try again in a moment; close the app and open it \
@@ -907,8 +920,9 @@ impl ForgetFailed {
     /// The step that helps, as its sentence tells it.
     pub fn way_on(&self) -> WayOn {
         match self {
-            ForgetFailed::Storage(fault) => fault.way_on(),
-            ForgetFailed::PairingUnderWay => WayOn::TryAgain,
+            ForgetFailed::Full(_) | ForgetFailed::Directory(_) | ForgetFailed::PairingUnderWay => {
+                WayOn::TryAgain
+            }
         }
     }
 }
@@ -1859,14 +1873,23 @@ mod tests {
     fn every_forget_failed() -> Vec<ForgetFailed> {
         vec![
             ForgetFailed::PairingUnderWay,
-            ForgetFailed::Storage(StorageFault::Full(
-                "No space left on device (os error 28)".into(),
-            )),
-            ForgetFailed::Storage(StorageFault::File(
-                StoredFile::Directory,
-                "Permission denied (os error 13)".into(),
-            )),
+            ForgetFailed::Full("No space left on device (os error 28)".into()),
+            ForgetFailed::Directory("Permission denied (os error 13)".into()),
         ]
+    }
+
+    #[test]
+    fn a_failed_removal_never_says_to_remove_the_pairing() {
+        // Removing the pairing is what failed: the way on is something
+        // else.
+        for failed in every_forget_failed() {
+            assert_ne!(failed.way_on(), WayOn::RemovePairing, "{failed:?}");
+            let sentence = failed.to_string();
+            assert!(
+                !sentence.to_lowercase().contains("remove the pairing"),
+                "{failed:?}: {sentence}"
+            );
+        }
     }
 
     #[test]

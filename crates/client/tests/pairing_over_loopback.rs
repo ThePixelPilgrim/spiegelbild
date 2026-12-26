@@ -13,7 +13,8 @@ use std::time::Duration;
 use common::*;
 use spiegelbild_archive::DeviceId;
 use spiegelbild_client::{
-    Closed, Identity, Paired, PairingFailed, Record, Settings, WayOn, connect_paired, forget, pair,
+    Closed, Identity, Paired, PairingFailed, Record, Settings, Status, WayOn, connect_paired,
+    forget, pair, status,
 };
 use spiegelbild_transport::{
     ConnectFailed, Connected, DeviceEnd, KeyPair, Protocol, PublicKey, quinn,
@@ -578,6 +579,38 @@ fn a_pending_record_the_server_did_not_pair_is_deleted_and_a_new_code_pairs() {
             (Some("anna"), Some("phone"))
         );
         syncs(&test, &dir, 22, &DeviceId::new("anna", "phone")).await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_refused_settlement_whose_files_cannot_be_removed_is_a_fault_of_storage_and_not_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    run(async {
+        let mut test = Test::new("pairing-pending-refused-kept");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        pending_by_hand(&dir, &test.server().key(), test.server().addr());
+        // The directory, its lock file there, may not be written: the key
+        // and the record cannot be removed.
+        fs::write(dir.join("pairing.lock"), b"").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        if fs::write(dir.join("probe"), b"").is_ok() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            eprintln!("skipped: this user writes a directory at mode 0500");
+            test.stop().await;
+            return;
+        }
+        let refused = within(
+            "the connection",
+            connect_paired(&dir, Files::new(&[]), Settings::default()),
+        )
+        .await;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        // Not told that key and record were removed: they are there.
+        let why = refused.err().expect("not connected");
+        assert!(matches!(why, Closed::Storage(_)), "{why:?}");
+        assert_eq!(status(&dir), Status::Pending, "kept");
         test.stop().await;
     });
 }

@@ -422,7 +422,8 @@ pub async fn connect(
 /// names; a record that cannot be written stays pending and is settled
 /// again next time) and the connection is given; refused, the pending
 /// record is deleted with its key, which went out in a request the server
-/// did not confirm, and [`Closed::EarlierPairingRefused`] given; anything else leaves it
+/// did not confirm, and [`Closed::EarlierPairingRefused`] given (where they
+/// cannot be removed, [`Closed::Storage`]); anything else leaves it
 /// pending. The settling connection counts on the server as the device's
 /// one connection: an older one of the same device is closed.
 ///
@@ -483,7 +484,9 @@ pub async fn connect_paired(
         State::Pending { record, identity } => {
             match settle(&identity, &record, &[], dir, source, settings).await {
                 Settled::Paired(connection, _) => Ok(connection),
-                Settled::NotPaired(_) => Err(Closed::EarlierPairingRefused),
+                Settled::NotPaired(Ok(())) => Err(Closed::EarlierPairingRefused),
+                // The key and the record are still there: not told removed.
+                Settled::NotPaired(Err(error)) => Err(unworkable(error)),
                 Settled::Unsettled(why) => Err(why),
             }
         }

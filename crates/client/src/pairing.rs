@@ -169,9 +169,20 @@ macro_rules! listed {
 pub struct Record {
     server: PublicKey,
     addresses: Vec<SocketAddr>,
-    /// Both or neither.
-    names: Option<(String, String)>,
-    pending: bool,
+    kind: RecordKind,
+}
+
+/// What a pairing record says of its pairing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordKind {
+    /// Not settled: the request may have reached the server, and no answer
+    /// was heard. It has no names.
+    Pending,
+    /// Paired, settled after its answer was lost: the names are not known
+    /// (the server's operator knows them).
+    Settled,
+    /// Paired, with the names the operator gave.
+    Named { person: String, device: String },
 }
 
 /// The pairing record cannot be read, or is no pairing record.
@@ -359,32 +370,56 @@ impl Record {
     /// The person's name as the operator gave it; `None` for a pairing
     /// settled after its answer was lost (the server's operator knows it).
     pub fn person(&self) -> Option<&str> {
-        self.names.as_ref().map(|(person, _)| person.as_str())
+        match &self.kind {
+            RecordKind::Named { person, .. } => Some(person),
+            RecordKind::Pending | RecordKind::Settled => None,
+        }
     }
 
     /// The device's name as the operator gave it; `None` as for
     /// [`person`](Record::person).
     pub fn device(&self) -> Option<&str> {
-        self.names.as_ref().map(|(_, device)| device.as_str())
+        match &self.kind {
+            RecordKind::Named { device, .. } => Some(device),
+            RecordKind::Pending | RecordKind::Settled => None,
+        }
     }
 
     /// Whether the pairing is not settled: the request may have reached
     /// the server, and no answer was heard.
     pub fn is_pending(&self) -> bool {
-        self.pending
+        match self.kind {
+            RecordKind::Pending => true,
+            RecordKind::Settled | RecordKind::Named { .. } => false,
+        }
+    }
+
+    /// The names as far as the record knows them.
+    fn names(&self) -> Names {
+        match &self.kind {
+            RecordKind::Named { person, device } => Names::Known {
+                person: person.clone(),
+                device: device.clone(),
+            },
+            RecordKind::Pending | RecordKind::Settled => Names::Unknown,
+        }
     }
 
     fn text(&self) -> String {
         let mut text = String::new();
-        if self.pending {
-            text.push_str("pending\n");
+        match &self.kind {
+            RecordKind::Pending => text.push_str("pending\n"),
+            RecordKind::Settled | RecordKind::Named { .. } => {}
         }
         text.push_str(&format!("server {}\n", self.server));
         for address in &self.addresses {
             text.push_str(&format!("address {address}\n"));
         }
-        if let Some((person, device)) = &self.names {
-            text.push_str(&format!("person {person}\ndevice {device}\n"));
+        match &self.kind {
+            RecordKind::Named { person, device } => {
+                text.push_str(&format!("person {person}\ndevice {device}\n"));
+            }
+            RecordKind::Pending | RecordKind::Settled => {}
         }
         text
     }
@@ -392,7 +427,7 @@ impl Record {
     fn parse(text: &str) -> Option<Record> {
         let body = text.strip_suffix('\n')?;
         let mut lines = body.split('\n').peekable();
-        let pending = lines.next_if_eq(&"pending").is_some();
+        let pending = lines.next_if_eq(&"pending");
         let (mut server, mut addresses, mut person, mut device) = (None, Vec::new(), None, None);
         for line in lines {
             let (word, rest) = line.split_once(' ')?;
@@ -404,10 +439,12 @@ impl Record {
                 _ => return None,
             }
         }
-        let names = match (person, device) {
-            (Some(person), Some(device)) if !pending => Some((person, device)),
-            (None, None) => None,
-            _ => return None,
+        let kind = match (pending, person, device) {
+            (Some(_), None, None) => RecordKind::Pending,
+            (None, None, None) => RecordKind::Settled,
+            (None, Some(person), Some(device)) => RecordKind::Named { person, device },
+            // One name without the other, or names on a pending record.
+            (Some(_), _, _) | (None, Some(_), None) | (None, None, Some(_)) => return None,
         };
         if addresses.is_empty() {
             return None;
@@ -415,8 +452,7 @@ impl Record {
         Some(Record {
             server: server?,
             addresses,
-            names,
-            pending,
+            kind,
         })
     }
 
@@ -453,7 +489,7 @@ impl Record {
     /// This record settled: full, without the names it does not know.
     fn settled(&self) -> Record {
         Record {
-            pending: false,
+            kind: RecordKind::Settled,
             ..self.clone()
         }
     }
@@ -659,10 +695,7 @@ pub fn status(dir: &Path) -> Status {
             Status::NotPaired
         }
         State::Pending { .. } => Status::Pending,
-        State::Paired { record, .. } => Status::Paired(match record.names {
-            Some((person, device)) => Names::Known { person, device },
-            None => Names::Unknown,
-        }),
+        State::Paired { record, .. } => Status::Paired(record.names()),
         // A valid code repairs it.
         State::PendingKeyLost(KeyLost::Damaged)
         | State::PairedKeyLost(KeyLost::Damaged)
@@ -1327,12 +1360,16 @@ impl State {
             (None, Err(KeyLost::Gone)) => State::Unpaired,
             (None, Ok(identity)) => State::KeyNeverSent(identity),
             (None, Err(KeyLost::Damaged)) => State::DamagedKey,
-            (Some(record), Ok(identity)) if record.is_pending() => {
-                State::Pending { record, identity }
-            }
-            (Some(record), Ok(identity)) => State::Paired { record, identity },
-            (Some(record), Err(lost)) if record.is_pending() => State::PendingKeyLost(lost),
-            (Some(_), Err(lost)) => State::PairedKeyLost(lost),
+            (Some(record), key) => match (&record.kind, key) {
+                (RecordKind::Pending, Ok(identity)) => State::Pending { record, identity },
+                (RecordKind::Settled | RecordKind::Named { .. }, Ok(identity)) => {
+                    State::Paired { record, identity }
+                }
+                (RecordKind::Pending, Err(lost)) => State::PendingKeyLost(lost),
+                (RecordKind::Settled | RecordKind::Named { .. }, Err(lost)) => {
+                    State::PairedKeyLost(lost)
+                }
+            },
         }
     }
 
@@ -1371,8 +1408,7 @@ async fn request(
     let pending = Record {
         server,
         addresses: addresses.clone(),
-        names: None,
-        pending: true,
+        kind: RecordKind::Pending,
     };
     // Before anything is sent.
     pending.write(dir).map_err(storage)?;
@@ -1391,8 +1427,7 @@ async fn request(
                 return match result {
                     Ok((person, device)) => {
                         let record = Record {
-                            names: Some((person, device)),
-                            pending: false,
+                            kind: RecordKind::Named { person, device },
                             ..pending
                         };
                         record.write(dir).map_err(storage)?;
@@ -1578,8 +1613,10 @@ mod tests {
         Record {
             server: PublicKey::from_bytes([port as u8; 32]),
             addresses: vec![SocketAddr::from(([127, 0, 0, 1], port))],
-            names: Some(("anna".into(), "phone".into())),
-            pending: false,
+            kind: RecordKind::Named {
+                person: "anna".into(),
+                device: "phone".into(),
+            },
         }
     }
 

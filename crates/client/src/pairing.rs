@@ -81,7 +81,9 @@
 //! record, full or pending, or alone), is removed with the key and the
 //! record, and the code pairs under a new key. A record or a key that
 //! cannot be read for an error of permission or of input or output is
-//! [`PairingFailed::Storage`] and is kept. [`forget`] removes the record and the key, so
+//! [`PairingFailed::Storage`] and is kept; trying again does not help
+//! while it stays so, and its way on is to remove the pairing.
+//! [`forget`] removes the record and the key, so
 //! that a phone revoked on the server, or one to be paired with another
 //! archive, pairs anew with a new key. A key with no record (a crash
 //! before the pending record was written) pairs anew with the same key.
@@ -144,14 +146,6 @@ impl RecordError {
     pub fn is_not_a_record(&self) -> bool {
         self.kind.is_none()
     }
-
-    /// Why the phone could not read the record.
-    fn fault(&self) -> StorageFault {
-        match self.kind {
-            Some(io::ErrorKind::StorageFull) => StorageFault::Full(self.why.clone()),
-            Some(_) | None => StorageFault::File(StoredFile::Record, self.why.clone()),
-        }
-    }
 }
 
 /// A file of the pairing that this phone could not read or write.
@@ -165,15 +159,29 @@ pub enum StoredFile {
     Directory,
 }
 
+/// A file of the pairing that the app keeps and reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptFile {
+    /// The device's key.
+    Key,
+    /// The pairing record.
+    Record,
+}
+
 /// Why this phone cannot keep its pairing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageFault {
     /// The phone's storage is full; the system's words.
     Full(String),
-    /// A file could not be read or written for another reason (a
-    /// permission, an error of input or output); which, and the system's
-    /// words.
+    /// A file could not be written, or the directory not made or read,
+    /// for another reason (a permission, an error of input or output);
+    /// which, and the system's words.
     File(StoredFile, String),
+    /// The key or the record is there and the app may not read it (a
+    /// permission, an error of input or output): which, and the system's
+    /// words. Trying again does not help while it stays so; removing the
+    /// pairing does.
+    Unreadable(KeptFile, String),
 }
 
 impl StorageFault {
@@ -204,6 +212,17 @@ impl fmt::Display for StorageFault {
                 f,
                 "This phone cannot keep its pairing: {why}. Free some space and try again."
             ),
+            StorageFault::Unreadable(file, why) => {
+                let file = match file {
+                    KeptFile::Key => "the key this app keeps",
+                    KeptFile::Record => "the pairing kept on this phone",
+                };
+                write!(
+                    f,
+                    "This phone cannot read {file}: {why}. Check the phone's storage. If this \
+                     stays so, remove the pairing in the app and pair again with a pairing code."
+                )
+            }
             StorageFault::File(file, why) => {
                 let file = match file {
                     StoredFile::Key => "the key this app keeps",
@@ -482,13 +501,9 @@ pub async fn forget(dir: &Path, settings: Settings) -> Result<(), PairingFailed>
     else {
         return Err(PairingFailed::PairingUnderWay);
     };
-    // A record or key that cannot be read is removed all the same.
-    let Ok(state) = State::read(dir) else {
-        return State::discard(dir).map(drop).map_err(storage);
-    };
-    // Every state goes to unpaired; in the unpaired one, the part files
-    // a writer left are removed.
-    match state {
+    // Every state goes to unpaired, a record or key that cannot be read
+    // too; in the unpaired one, the part files a writer left are removed.
+    match State::read(dir) {
         State::Unpaired
         | State::KeyNeverSent(_)
         | State::Pending { .. }
@@ -496,7 +511,8 @@ pub async fn forget(dir: &Path, settings: Settings) -> Result<(), PairingFailed>
         | State::Paired { .. }
         | State::PairedKeyLost(_)
         | State::DamagedRecord
-        | State::DamagedKey => State::discard(dir).map(drop).map_err(storage),
+        | State::DamagedKey
+        | State::Unreadable { .. } => State::discard(dir).map(drop).map_err(storage),
     }
 }
 
@@ -719,9 +735,11 @@ impl PairingFailed {
             | PairingFailed::ServerError
             | PairingFailed::Lost
             | PairingFailed::Ended(_)
-            | PairingFailed::Storage(_)
+            | PairingFailed::Storage(StorageFault::Full(_) | StorageFault::File(..))
             | PairingFailed::Unworkable(_)
             | PairingFailed::PairingUnderWay => WayOn::TryAgain,
+            // Trying again does not help while the app may not read it.
+            PairingFailed::Storage(StorageFault::Unreadable(..)) => WayOn::RemovePairing,
             PairingFailed::Unsettled(Closed::BadRecord) => WayOn::RemovePairing,
             // The same code would meet the same answer: the network is
             // what to check.
@@ -906,7 +924,7 @@ async fn pair_held(
     let storage =
         |error: io::Error| PairingFailed::Storage(StorageFault::of(StoredFile::Directory, &error));
     let server = PublicKey::from_bytes(*code.server_key());
-    let mut state = State::read(dir)?;
+    let mut state = State::read(dir);
     loop {
         state = match state {
             State::Unpaired => State::make_key(dir)?,
@@ -947,6 +965,11 @@ async fn pair_held(
             | State::DamagedKey
             | State::DamagedRecord => State::discard(dir).map_err(storage)?,
             State::Paired { .. } => return Err(PairingFailed::AlreadyPaired),
+            State::Unreadable { what, fault } => {
+                return Err(PairingFailed::Storage(StorageFault::Unreadable(
+                    what, fault,
+                )));
+            }
         };
     }
 }
@@ -984,6 +1007,10 @@ pub(crate) enum State {
     DamagedRecord,
     /// No record, and a key that cannot be used.
     DamagedKey,
+    /// The key or the record is there, and the app may not read it (a
+    /// permission, an error of input or output): nothing is known of the
+    /// pairing. The files are kept; [`forget`] removes them.
+    Unreadable { what: KeptFile, fault: String },
 }
 
 /// The name of a [`State`] without its data, for the test that walks
@@ -999,13 +1026,14 @@ pub(crate) enum StateKind {
     PairedKeyLost,
     DamagedRecord,
     DamagedKey,
+    Unreadable,
 }
 
 #[cfg(test)]
 impl StateKind {
     /// Every kind; a kind left out here is found by
     /// [`StateKind::position`], which must name each.
-    pub(crate) const ALL: [StateKind; 8] = [
+    pub(crate) const ALL: [StateKind; 9] = [
         StateKind::Unpaired,
         StateKind::KeyNeverSent,
         StateKind::Pending,
@@ -1014,6 +1042,7 @@ impl StateKind {
         StateKind::PairedKeyLost,
         StateKind::DamagedRecord,
         StateKind::DamagedKey,
+        StateKind::Unreadable,
     ];
 
     /// Its place in [`StateKind::ALL`].
@@ -1027,6 +1056,7 @@ impl StateKind {
             StateKind::PairedKeyLost => 5,
             StateKind::DamagedRecord => 6,
             StateKind::DamagedKey => 7,
+            StateKind::Unreadable => 8,
         }
     }
 }
@@ -1044,17 +1074,27 @@ impl State {
             State::PairedKeyLost(_) => StateKind::PairedKeyLost,
             State::DamagedRecord => StateKind::DamagedRecord,
             State::DamagedKey => StateKind::DamagedKey,
+            State::Unreadable { .. } => StateKind::Unreadable,
         }
     }
 
     /// The state of `dir`, read without changing anything. A record or a
-    /// key that cannot be read for an error of input or output is an
-    /// error, never a state.
-    pub(crate) fn read(dir: &Path) -> Result<State, PairingFailed> {
+    /// key that cannot be read for an error of permission or of input or
+    /// output is [`State::Unreadable`]: it says nothing about the pairing.
+    pub(crate) fn read(dir: &Path) -> State {
         let record = match Record::load(dir) {
             Ok(record) => record,
-            Err(error) if error.is_not_a_record() => return Ok(State::DamagedRecord),
-            Err(error) => return Err(PairingFailed::Storage(error.fault())),
+            Err(error) if error.is_not_a_record() => return State::DamagedRecord,
+            Err(error) => {
+                return State::Unreadable {
+                    what: KeptFile::Record,
+                    fault: error.why,
+                };
+            }
+        };
+        let unreadable = |error: String| State::Unreadable {
+            what: KeptFile::Key,
+            fault: error,
         };
         let key = match Identity::load(dir) {
             Ok(identity) => Ok(identity),
@@ -1064,9 +1104,12 @@ impl State {
             Err(KeyError::OthersCanRead { .. } | KeyError::NotAKey { .. }) => Err(KeyLost::Damaged),
             // An error of permission or of input or output says nothing
             // about the key: it is kept.
-            Err(error) => return Err(PairingFailed::Storage(StorageFault::of_key(error))),
+            Err(KeyError::Io { error, .. } | KeyError::NotFlushed { error, .. }) => {
+                return unreadable(error.to_string());
+            }
+            Err(error @ KeyError::Exists { .. }) => return unreadable(error.to_string()),
         };
-        Ok(match (record, key) {
+        match (record, key) {
             (None, Err(KeyLost::Gone)) => State::Unpaired,
             (None, Ok(identity)) => State::KeyNeverSent(identity),
             (None, Err(KeyLost::Damaged)) => State::DamagedKey,
@@ -1076,7 +1119,7 @@ impl State {
             (Some(record), Ok(identity)) => State::Paired { record, identity },
             (Some(record), Err(lost)) if record.is_pending() => State::PendingKeyLost(lost),
             (Some(_), Err(lost)) => State::PairedKeyLost(lost),
-        })
+        }
     }
 
     /// From any state to [`State::Unpaired`]: the key, then the record,
@@ -1424,6 +1467,14 @@ mod tests {
                 StoredFile::Directory,
                 "Read-only file system (os error 30)".into(),
             )),
+            PairingFailed::Storage(StorageFault::Unreadable(
+                KeptFile::Key,
+                "Permission denied (os error 13)".into(),
+            )),
+            PairingFailed::Storage(StorageFault::Unreadable(
+                KeptFile::Record,
+                "Input/output error (os error 5)".into(),
+            )),
             PairingFailed::Unworkable("no socket".into()),
             PairingFailed::BadRecord,
             PairingFailed::BadKey("the key file holds 3 bytes".into()),
@@ -1569,6 +1620,7 @@ mod tests {
             WayOn::RemovePairing => &[
                 "remove the pairing in the app first",
                 "remove the pairing in the app, then",
+                "if this stays so, remove the pairing in the app",
             ],
             WayOn::AskOperator => &["on the server"],
             WayOn::Nothing => &["nothing needs to be done"],
@@ -1626,6 +1678,18 @@ mod tests {
             (PairingFailed::Unreachable, WayOn::TryAgain),
             (PairingFailed::BadRecord, WayOn::PairingCode),
             (PairingFailed::PairingUnderWay, WayOn::TryAgain),
+            (
+                PairingFailed::Storage(StorageFault::Unreadable(KeptFile::Record, "x".into())),
+                WayOn::RemovePairing,
+            ),
+            (
+                PairingFailed::Storage(StorageFault::Full("x".into())),
+                WayOn::TryAgain,
+            ),
+            (
+                PairingFailed::Storage(StorageFault::File(StoredFile::Directory, "x".into())),
+                WayOn::TryAgain,
+            ),
             (PairingFailed::Unsettled(Closed::Busy), WayOn::TryAgain),
             // The same code again meets the same answer: the network is
             // what to check.
@@ -1804,7 +1868,30 @@ mod tests {
                 fs::write(dir.join(RECORD_FILE), b"server nonsense\n").unwrap();
             }
             StateKind::DamagedKey => cut_key(),
+            StateKind::Unreadable => {
+                // A full record beside a key the app may not read.
+                record(false);
+                Identity::load_or_make(dir).unwrap();
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(
+                    dir.join(identity::KEY_FILE),
+                    fs::Permissions::from_mode(0o000),
+                )
+                .unwrap();
+            }
         }
+    }
+
+    /// Whether this user reads a file of mode 0000 in `dir` (root does):
+    /// the unreadable state cannot be built then.
+    fn reads_mode_0000(dir: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let probe = dir.join("probe-0000");
+        fs::write(&probe, b"x").unwrap();
+        fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).unwrap();
+        let reads = fs::read(&probe).is_ok();
+        fs::remove_file(&probe).unwrap();
+        reads
     }
 
     #[test]
@@ -1856,6 +1943,10 @@ mod tests {
                 )
                 .unwrap()
                 .to_string();
+                if kind == StateKind::Unreadable && reads_mode_0000(&dir) {
+                    eprintln!("skipped {kind:?}: this user reads a file of mode 0000");
+                    continue;
+                }
                 build(kind, &dir, server.key(), server.addr(), &layout, device);
                 if kind == StateKind::Paired {
                     // Paired by a pairing of its own, with its offer.
@@ -1864,8 +1955,29 @@ mod tests {
                         .expect("in time");
                     assert!(matches!(paired, Ok(Paired::New(_))), "{paired:?}");
                 }
-                let state = State::read(&dir).expect("readable");
+                let state = State::read(&dir);
                 assert_eq!(state.kind(), kind, "{state:?}");
+                if kind == StateKind::Unreadable {
+                    // Trying again does not help; removing the pairing
+                    // does, and then the code pairs.
+                    let failed = tokio::time::timeout(wait, pair(&code, &dir, Settings::default()))
+                        .await
+                        .expect("in time")
+                        .expect_err("not paired over a key it may not read");
+                    assert!(
+                        matches!(
+                            failed,
+                            PairingFailed::Storage(StorageFault::Unreadable(KeptFile::Key, _))
+                        ),
+                        "{failed:?}"
+                    );
+                    assert_eq!(failed.way_on(), WayOn::RemovePairing, "{failed}");
+                    tokio::time::timeout(wait, forget(&dir, Settings::default()))
+                        .await
+                        .expect("in time")
+                        .expect("forgotten");
+                    assert_eq!(State::read(&dir).kind(), StateKind::Unpaired);
+                }
                 // A valid code of the reachable server.
                 let paired = tokio::time::timeout(wait, pair(&code, &dir, Settings::default()))
                     .await
@@ -1878,7 +1990,7 @@ mod tests {
                     }
                     other => panic!("{kind:?}: {other:?}"),
                 }
-                assert_eq!(State::read(&dir).unwrap().kind(), StateKind::Paired);
+                assert_eq!(State::read(&dir).kind(), StateKind::Paired);
                 let connected = tokio::time::timeout(
                     wait,
                     crate::connect_paired(&dir, Arc::new(Nothing), Settings::default()),

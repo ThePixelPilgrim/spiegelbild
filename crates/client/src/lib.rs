@@ -32,7 +32,8 @@ pub use connection::{
 };
 pub use identity::Identity;
 pub use pairing::{
-    Paired, PairingFailed, Record, RecordError, StorageFault, StoredFile, WayOn, forget, pair,
+    KeptFile, Paired, PairingFailed, Record, RecordError, StorageFault, StoredFile, WayOn, forget,
+    pair,
 };
 pub use spiegelbild_transport::{KeyError, PublicKey};
 pub use spiegelbild_wire::{Ending, Handle, Hash, Limits, Picture, ProtocolError};

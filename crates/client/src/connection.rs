@@ -33,7 +33,9 @@ use spiegelbild_wire::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::identity::Identity;
-use crate::pairing::{Held, KeyLost, Settled, State, WayOn, connect_to, settle};
+use crate::pairing::{
+    Held, KeyLost, PairingFailed, Settled, State, StorageFault, WayOn, connect_to, settle,
+};
 
 /// Where the contents of the pictures are read. Called on a thread that may
 /// block, for one picture at a time per upload. A read that fails or
@@ -447,14 +449,13 @@ pub async fn connect_paired(
     let Some(held) = Held::try_now(dir).map_err(unworkable)? else {
         return Err(Closed::PairingUnderWay);
     };
-    let state = match State::read(dir) {
-        Ok(state) => state,
-        Err(failed) => return Err(Closed::Unworkable(failed.to_string())),
-    };
-    match state {
+    match State::read(dir) {
         // No key is made.
         State::Unpaired | State::KeyNeverSent(_) | State::DamagedKey => Err(Closed::NotPaired),
         State::DamagedRecord => Err(Closed::BadRecord),
+        State::Unreadable { what, fault } => Err(Closed::Unworkable(
+            PairingFailed::Storage(StorageFault::Unreadable(what, fault)).to_string(),
+        )),
         // A crash inside `forget`: finished, and not paired.
         State::PendingKeyLost(KeyLost::Gone) | State::PairedKeyLost(KeyLost::Gone) => {
             State::discard(dir).map_err(unworkable)?;

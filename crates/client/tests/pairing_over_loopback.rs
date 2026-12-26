@@ -1511,7 +1511,8 @@ fn a_key_file_the_app_may_not_read_and_a_directory_it_may_not_write_are_storage(
             "{paired:?}"
         );
         assert!(key.exists(), "kept");
-        let sentence = paired.err().unwrap().to_string();
+        let failed = paired.err().unwrap();
+        let sentence = failed.to_string();
         assert!(!sentence.contains("free some space"), "{sentence}");
         assert!(sentence.contains("the key this app keeps"), "{sentence}");
         assert!(
@@ -1520,8 +1521,18 @@ fn a_key_file_the_app_may_not_read_and_a_directory_it_may_not_write_are_storage(
                 .contains("check the phone's storage"),
             "{sentence}"
         );
+        // Trying again does not help while it stays so: removing the
+        // pairing does.
+        assert!(
+            sentence.ends_with(
+                "If this stays so, remove the pairing in the app and pair again with a \
+                 pairing code."
+            ),
+            "{sentence}"
+        );
+        assert_eq!(failed.way_on(), WayOn::RemovePairing);
         // A directory, its lock file there, that the app may not write: no
-        // key can be made.
+        // key can be made. That may pass: the same step later.
         let read_only = fresh_dir("pairing-dir-read-only");
         fs::write(read_only.join("pairing.lock"), b"").unwrap();
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
@@ -1532,6 +1543,44 @@ fn a_key_file_the_app_may_not_read_and_a_directory_it_may_not_write_are_storage(
             matches!(paired, Err(PairingFailed::Storage(_))),
             "{paired:?}"
         );
+        assert_eq!(paired.err().unwrap().way_on(), WayOn::TryAgain);
+    });
+}
+
+#[test]
+fn a_record_the_app_may_not_read_is_kept_says_to_remove_the_pairing_and_forget_removes_it() {
+    run(async {
+        let dir = fresh_dir("pairing-record-0000");
+        Identity::load_or_make(&dir).unwrap();
+        let record = dir.join("pairing");
+        let server = KeyPair::generate().unwrap().public();
+        fs::write(
+            &record,
+            format!("server {server}\naddress 127.0.0.1:9\nperson anna\ndevice phone\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&record).is_ok() {
+            eprintln!("skipped: this user reads a file at mode 0000");
+            return;
+        }
+        let paired = pairs(&any_code(), &dir).await;
+        let failed = paired.expect_err("not paired");
+        assert!(matches!(failed, PairingFailed::Storage(_)), "{failed:?}");
+        assert_eq!(failed.way_on(), WayOn::RemovePairing, "{failed}");
+        let sentence = failed.to_string();
+        assert!(
+            sentence.contains("the pairing kept on this phone"),
+            "{sentence}"
+        );
+        assert!(!sentence.to_lowercase().contains("try again"), "{sentence}");
+        assert!(record.exists(), "kept");
+        // The way on: the pairing removed, key and record.
+        within("forget", forget(&dir, Settings::default()))
+            .await
+            .expect("forgotten");
+        assert!(!record.exists(), "the record is removed");
+        assert!(!dir.join("device.key").exists(), "the key is removed");
     });
 }
 

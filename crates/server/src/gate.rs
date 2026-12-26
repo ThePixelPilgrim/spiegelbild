@@ -37,9 +37,9 @@
 //!   thread that died cannot keep a revoked device admitted. It is a fault of
 //!   the server, not a refusal: a key paired in the old snapshot passes the
 //!   handshake and is closed with [`close::SERVER_FAULT`] before its grant,
-//!   so that no device is told it is not paired; a key unknown to it is
-//!   refused as ever (a fault, where it is incomplete). Its going stale is
-//!   told once to the sink.
+//!   so that no device is told it is not paired; a key unknown to it is a
+//!   fault too (it may have been paired since), and a key read revoked
+//!   stays refused. Its going stale is told once to the sink.
 //! - **A read that fails as a whole** (the directory of the devices cannot
 //!   be listed) leaves the snapshot as it was, marked incomplete: a key it
 //!   does not know may have been paired since, and is answered as a fault.
@@ -171,8 +171,10 @@ impl Snapshot {
             Some(Known::Fault(_)) => Look::Fault,
             Some(Known::Revoked) => Look::No,
             // A key unknown to a snapshot that could not read every device
-            // may be the unreadable device's: nothing says it is not paired.
-            None if self.completeness != Completeness::Complete => Look::Fault,
+            // may be the unreadable device's, and one unknown to a snapshot
+            // too old may have been paired since: nothing says it is not
+            // paired.
+            None if self.completeness != Completeness::Complete || !self.fresh() => Look::Fault,
             None => Look::No,
         }
     }
@@ -752,6 +754,8 @@ mod tests {
         let root = fresh_dir("gate-stale");
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
+        paired(&layout, "ben", "phone", OTHER);
+        registry::revoke(&layout, "ben", "phone").unwrap();
         let gate = Gate::new(64);
         assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
         age(&gate);
@@ -760,7 +764,16 @@ mod tests {
             gate.judge(&PublicKey::from_bytes(KEY)).sync,
             Verdict::Accept
         );
-        // A key the old snapshot does not know is refused as ever.
+        // A key the old snapshot does not know may have been paired since:
+        // a fault too, and nothing is granted to it.
+        let stranger = PublicKey::from_bytes([8; 32]);
+        assert_eq!(gate.judge(&stranger).sync, Verdict::Accept);
+        let connections = connections(1);
+        assert!(matches!(
+            gate.take(&stranger, &connections.server_side[0]),
+            Taken::Fault | Taken::Stale
+        ));
+        // A key read revoked stays refused.
         assert_eq!(
             gate.judge(&PublicKey::from_bytes(OTHER)).sync,
             Verdict::Refuse

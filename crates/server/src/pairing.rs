@@ -23,9 +23,11 @@
 //! answer is sent, the gate's snapshot is refreshed, so that a device just
 //! paired is known to the gate when its first sync connection comes. If
 //! that refresh fails (the registry cannot be read), the answer is still
-//! Paired, as the device is on the disk, and its first sync may be refused
-//! as not paired until a refresh succeeds (the refresh thread tries every
-//! half second; the error goes to the sink).
+//! Paired, as the device is on the disk, and its first sync is told of a
+//! fault of the server, not refused, until a refresh succeeds: the
+//! snapshot kept does not know its key and is incomplete, and then too old
+//! (the refresh thread tries every half second; the error goes to the
+//! sink).
 //!
 //! **The deadline does not wait for the look-up.** At the deadline the
 //! connection is closed, whatever the look-up does; a look-up that

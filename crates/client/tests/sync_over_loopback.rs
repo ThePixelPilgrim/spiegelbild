@@ -656,7 +656,7 @@ fn a_revocation_beside_a_stray_file_in_the_registry_still_ends_the_connection() 
 }
 
 #[test]
-fn a_snapshot_no_longer_read_ends_connections_as_a_fault_and_still_refuses_strangers() {
+fn a_snapshot_no_longer_read_ends_connections_as_a_fault_and_tells_strangers_of_the_fault_too() {
     run(async {
         let mut test = Test::new("stale-snapshot");
         let phone = test.device("anna", "phone");
@@ -696,8 +696,9 @@ fn a_snapshot_no_longer_read_ends_connections_as_a_fault_and_still_refuses_stran
             notes.iter().any(|note| matches!(note, Note::Ended { .. })),
             "{notes:?}"
         );
-        // A paired device is told the server failed; a stranger is refused.
-        for (device, paired) in [(&tablet, true), (&stranger, false)] {
+        // A paired device is told the server failed; so is a stranger: the
+        // old snapshot does not know whether it was paired since.
+        for device in [&tablet, &stranger] {
             let answer = within(
                 "the answer",
                 connect(
@@ -710,11 +711,7 @@ fn a_snapshot_no_longer_read_ends_connections_as_a_fault_and_still_refuses_stran
             )
             .await;
             let why = answer.err();
-            if paired {
-                assert!(matches!(why, Some(Closed::ServerFault(_))), "{why:?}");
-            } else {
-                assert_eq!(why, Some(Closed::Refused));
-            }
+            assert!(matches!(why, Some(Closed::ServerFault(_))), "{why:?}");
         }
         assert!(
             test.notes.try_recv().is_err(),

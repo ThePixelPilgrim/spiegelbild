@@ -431,13 +431,18 @@ impl Held {
             .open(dir.join(LOCK_FILE))
     }
 
-    /// Holds `dir`, waiting while another holds it.
-    pub(crate) async fn wait(dir: &Path) -> io::Result<Held> {
+    /// Holds `dir`, waiting while another holds it, at most `within`;
+    /// `None` when another still holds it then.
+    pub(crate) async fn wait(dir: &Path, within: Duration) -> io::Result<Option<Held>> {
         let file = Held::open(dir)?;
+        let until = tokio::time::Instant::now() + within;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Held { _file: file }),
-                Err(TryLockError::WouldBlock) => tokio::time::sleep(LOOK_AGAIN).await,
+                Ok(()) => return Ok(Some(Held { _file: file })),
+                Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < until => {
+                    tokio::time::sleep(LOOK_AGAIN).await;
+                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
                 Err(TryLockError::Error(error)) => return Err(error),
             }
         }
@@ -462,15 +467,24 @@ impl Held {
 /// key is removed when it is next read.
 ///
 /// It waits while a pairing or a settlement is under way in `dir` (see
-/// [`pair`]), and holds the directory while it removes.
-pub async fn forget(dir: &Path) -> io::Result<()> {
-    if !dir.try_exists()? {
+/// [`pair`]), at most [`Settings::wait_for_directory`], then gives
+/// [`PairingFailed::PairingUnderWay`]; it holds the directory while it
+/// removes.
+pub async fn forget(dir: &Path, settings: Settings) -> Result<(), PairingFailed> {
+    let storage =
+        |error: io::Error| PairingFailed::Storage(StorageFault::of(StoredFile::Directory, &error));
+    if !dir.try_exists().map_err(storage)? {
         return Ok(());
     }
-    let _held = Held::wait(dir).await?;
+    let Some(_held) = Held::wait(dir, settings.wait_for_directory)
+        .await
+        .map_err(storage)?
+    else {
+        return Err(PairingFailed::PairingUnderWay);
+    };
     // A record or key that cannot be read is removed all the same.
     let Ok(state) = State::read(dir) else {
-        return State::discard(dir).map(drop);
+        return State::discard(dir).map(drop).map_err(storage);
     };
     // Every state goes to unpaired; in the unpaired one, the part files
     // a writer left are removed.
@@ -482,7 +496,7 @@ pub async fn forget(dir: &Path) -> io::Result<()> {
         | State::Paired { .. }
         | State::PairedKeyLost(_)
         | State::DamagedRecord
-        | State::DamagedKey => State::discard(dir).map(drop),
+        | State::DamagedKey => State::discard(dir).map(drop).map_err(storage),
     }
 }
 
@@ -547,6 +561,9 @@ pub enum PairingFailed {
     Unsettled(Closed),
     /// The record on the phone is no pairing record.
     BadRecord,
+    /// Another pairing, settlement or `forget` held the device's directory
+    /// for longer than [`Settings::wait_for_directory`]; nothing was done.
+    PairingUnderWay,
     /// The key kept on the phone cannot be used: it does not hold a whole
     /// key, others than the app may read it, or the app may not read it.
     BadKey(String),
@@ -651,6 +668,11 @@ impl fmt::Display for PairingFailed {
             PairingFailed::BadKey(_) => f.write_str(
                 "The key this app keeps on the phone is damaged, or open to other apps, so it \
                  is not used. Pair again with a pairing code: the app then makes a new key.",
+            ),
+            PairingFailed::PairingUnderWay => f.write_str(
+                "Another part of the app is still busy with the pairing of this phone, so \
+                 nothing was done. Try again in a moment; close the app and open it again if \
+                 this stays so.",
             ),
             PairingFailed::BadRecord => f.write_str(
                 "The pairing kept on this phone cannot be read. Pair again with a pairing \
@@ -805,8 +827,10 @@ async fn close_quietly(mut connection: Connection) {
 /// call's own bound: with `n` addresses, settling at most `n` ×
 /// `connect_within`, and pairing at most `n` × `connect_within` plus one
 /// exchange within `connect_within` (8 addresses by default: 4 minutes
-/// each, 8.5 minutes in all). Only a holder in another process that hangs
-/// without dying (its lock dies with it) can hold it without bound.
+/// each, 8.5 minutes in all). A holder in another process that hangs
+/// without dying (its lock dies with it) could hold it longer: the wait
+/// ends after [`Settings::wait_for_directory`] (10 minutes by default)
+/// with [`PairingFailed::PairingUnderWay`], nothing done.
 pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Paired, PairingFailed> {
     let code: PairingCode = code.parse().map_err(PairingFailed::BadCode)?;
     let storage =
@@ -816,7 +840,12 @@ pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Paired, 
         .mode(0o700)
         .create(dir)
         .map_err(storage)?;
-    let _held = Held::wait(dir).await.map_err(storage)?;
+    let Some(_held) = Held::wait(dir, settings.wait_for_directory)
+        .await
+        .map_err(storage)?
+    else {
+        return Err(PairingFailed::PairingUnderWay);
+    };
     pair_held(code, dir, settings).await
 }
 
@@ -1285,6 +1314,7 @@ mod tests {
             PairingFailed::Unworkable("no socket".into()),
             PairingFailed::BadRecord,
             PairingFailed::BadKey("the key file holds 3 bytes".into()),
+            PairingFailed::PairingUnderWay,
         ];
         all.extend(every_closed().into_iter().map(PairingFailed::Unsettled));
         all

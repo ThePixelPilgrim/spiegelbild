@@ -60,6 +60,13 @@ pub struct Settings {
     /// How long `connect` waits for the server's answer before it gives
     /// [`Closed::Unreachable`].
     pub connect_within: std::time::Duration,
+    /// How long [`pair`](crate::pair) and [`forget`](crate::forget) wait
+    /// while another pairing, settlement or `forget` holds the device's
+    /// directory before they give
+    /// [`PairingFailed::PairingUnderWay`](crate::PairingFailed::PairingUnderWay):
+    /// the most a holder takes (8.5 minutes for a code with 8 addresses
+    /// by default, see [`pair`](crate::pair)) and a margin, 10 minutes.
+    pub wait_for_directory: std::time::Duration,
 }
 
 impl Default for Settings {
@@ -70,6 +77,7 @@ impl Default for Settings {
             waiting: limits.offer.min(limits.unsettled),
             read: 64 * 1024,
             connect_within: std::time::Duration::from_secs(30),
+            wait_for_directory: std::time::Duration::from_secs(10 * 60),
         }
     }
 }

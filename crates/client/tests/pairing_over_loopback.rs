@@ -645,7 +645,7 @@ fn forget_then_pair_makes_a_new_key_and_pairs_as_a_new_device() {
         let dir = test.phone_dir("phone");
         pairs(&test.code(&phone), &dir).await.expect("paired");
         let old = Identity::load_or_make(&dir).unwrap().public();
-        forget(&dir).await.unwrap();
+        forget(&dir, Settings::default()).await.unwrap();
         assert!(Record::load(&dir).unwrap().is_none());
         assert!(!dir.join("device.key").exists());
         let record = pairs(&test.code(&tablet), &dir).await.expect("paired anew");
@@ -1035,7 +1035,7 @@ fn forget_removes_the_part_files_of_the_key_and_the_record() {
     fs::write(&key_part, b"half a key").unwrap();
     fs::write(&record_part, b"half a record").unwrap();
     fs::write(dir.join(".pairing.part"), b"an old part").unwrap();
-    run(async { forget(&dir).await.unwrap() });
+    run(async { forget(&dir, Settings::default()).await.unwrap() });
     // The directory's lock file stays: removing it would let a second
     // locker lock another file of the same name.
     let left: Vec<_> = fs::read_dir(&dir)
@@ -1417,7 +1417,7 @@ fn forget_waits_behind_a_pairing_in_flight_and_then_removes_what_it_made() {
         .await;
         let forgetting = tokio::spawn({
             let dir = dir.clone();
-            async move { forget(&dir).await }
+            async move { forget(&dir, Settings::default()).await }
         });
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!forgetting.is_finished(), "forget waits for the pairing");
@@ -1745,5 +1745,39 @@ fn a_full_record_whose_key_is_damaged_is_told_as_broken_and_left_not_paired() {
         .await;
         assert_eq!(again.err(), Some(Closed::NotPaired));
         test.stop().await;
+    });
+}
+
+#[test]
+fn pair_and_forget_behind_a_holder_that_does_not_let_go_give_up_after_their_bound() {
+    run(async {
+        let dir = fresh_dir("pairing-held-for-ever");
+        // Another part of the app holds the directory and does not let go.
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("pairing.lock"))
+            .unwrap();
+        holder.lock().unwrap();
+        let settings = Settings {
+            wait_for_directory: Duration::from_millis(500),
+            ..Settings::default()
+        };
+        let paired = within("the pairing", pair(&any_code(), &dir, settings)).await;
+        assert_eq!(paired.err(), Some(PairingFailed::PairingUnderWay));
+        let forgot = within("the forget", forget(&dir, settings)).await;
+        assert_eq!(forgot.err(), Some(PairingFailed::PairingUnderWay));
+        let sentence = PairingFailed::PairingUnderWay.to_string();
+        assert!(
+            sentence.contains("still busy with the pairing"),
+            "{sentence}"
+        );
+        assert!(
+            sentence.contains("close the app and open it again"),
+            "{sentence}"
+        );
+        drop(holder);
     });
 }

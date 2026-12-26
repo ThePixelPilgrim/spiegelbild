@@ -541,6 +541,10 @@ impl Held {
 /// [`pair`]), at most [`Settings::wait_for_directory`], then gives
 /// [`PairingFailed::PairingUnderWay`]; it holds the directory while it
 /// removes.
+///
+/// **Called on a tokio runtime**: it awaits the directory with the
+/// runtime's timer. It takes at most [`Settings::wait_for_directory`] (10
+/// minutes by default) and the removal of a few files; it sends nothing.
 pub async fn forget(dir: &Path, settings: Settings) -> Result<(), PairingFailed> {
     let storage =
         |error: io::Error| PairingFailed::Storage(StorageFault::of(StoredFile::Directory, &error));
@@ -566,6 +570,55 @@ pub async fn forget(dir: &Path, settings: Settings) -> Result<(), PairingFailed>
         | State::DamagedRecord
         | State::DamagedKey
         | State::Unreadable { .. } => State::discard(dir).map(drop).map_err(storage),
+    }
+}
+
+/// What the screen shows of the pairing kept in a directory: read by
+/// [`status`], without connecting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Not paired: pair with a pairing code.
+    NotPaired,
+    /// A pairing whose answer the phone did not hear: the next
+    /// [`pair`] or [`connect_paired`](crate::connect_paired) settles it.
+    Pending,
+    /// Paired, with a key the app can use.
+    Paired(Names),
+    /// A pairing that cannot be used: the record is no record, the key is
+    /// damaged, or the app may not read one of them. The way on is to
+    /// remove the pairing ([`forget`]) or pair with a pairing code.
+    Broken,
+}
+
+/// The names the operator gave a paired phone, as far as it knows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Names {
+    /// The person's and the device's name.
+    Known { person: String, device: String },
+    /// Not known: an earlier pairing was settled after its answer was lost
+    /// (the server's operator knows them).
+    Unknown,
+}
+
+/// The status of the pairing kept in `dir`, for the screen: read without
+/// connecting, waiting for nothing and changing nothing. A record whose key
+/// is gone or cannot be used is never shown as paired.
+pub fn status(dir: &Path) -> Status {
+    match State::read(dir) {
+        State::Unpaired | State::KeyNeverSent(_) | State::DamagedKey => Status::NotPaired,
+        // A crash inside `forget`: nothing is left to use.
+        State::PendingKeyLost(KeyLost::Gone) | State::PairedKeyLost(KeyLost::Gone) => {
+            Status::NotPaired
+        }
+        State::Pending { .. } => Status::Pending,
+        State::Paired { record, .. } => Status::Paired(match record.names {
+            Some((person, device)) => Names::Known { person, device },
+            None => Names::Unknown,
+        }),
+        State::PendingKeyLost(KeyLost::Damaged)
+        | State::PairedKeyLost(KeyLost::Damaged)
+        | State::DamagedRecord
+        | State::Unreadable { .. } => Status::Broken,
     }
 }
 
@@ -813,9 +866,9 @@ pub enum Paired {
     New(Record),
     /// An earlier pairing, whose outcome the phone had not learned, was
     /// completed; the code given was not used, and its offer stays open on
-    /// the server until it is used or too old. The app should tell the
-    /// person so: the phone is paired with the archive of that earlier
-    /// code, and the record has no names.
+    /// the server until it is used or too old. **The app must tell the
+    /// person so**: the phone is paired with the archive of that earlier
+    /// code, not by the code just typed, and the record has no names.
     Earlier(Record),
 }
 
@@ -933,12 +986,21 @@ async fn close_quietly(mut connection: Connection) {
 }
 
 /// Pairs the device whose identity is kept in `dir` with the code `code`
-/// as typed: see the module's doc. Called on a tokio runtime. The code is
+/// as typed: see the module's doc. The code is
 /// read first: a mistyped code is told as such whatever is pending. Gives
 /// the record written: [`Paired::New`] with the names the operator gave
 /// the device, or [`Paired::Earlier`], without names, when an earlier
 /// pairing whose outcome the phone had not learned was completed instead;
-/// the code is not used then, and the app should tell the person.
+/// the code is not used then, and the app must tell the person.
+///
+/// **Called on a tokio runtime**, whose tasks and timer carry the
+/// connections. With `n` addresses in the code and `m` more in a pending
+/// record of the same server, it takes at most
+/// [`Settings::wait_for_directory`] for the directory, then (`n` + `m`) ×
+/// `connect_within` to settle the pending record, then (`n` + 1) ×
+/// `connect_within` to pair, and a few seconds to close: with the defaults
+/// and 8 addresses, about 18.5 minutes in the worst case. A server that
+/// answers ends it at once.
 ///
 /// It holds the directory from start to end, so that a second `pair`, a
 /// [`connect_paired`](crate::connect_paired) or a [`forget`] cannot act on
@@ -1951,6 +2013,27 @@ mod tests {
             }
         }
 
+        /// What the screen shows of it: never paired where the key is gone
+        /// or cannot be used.
+        fn status(self, device: &str) -> Status {
+            match self {
+                Build::Unpaired | Build::KeyNeverSent | Build::DamagedKey => Status::NotPaired,
+                // A crash inside `forget`: nothing to use.
+                Build::PendingKeyLost(KeyLost::Gone) | Build::PairedKeyLost(KeyLost::Gone) => {
+                    Status::NotPaired
+                }
+                Build::Pending(_) => Status::Pending,
+                Build::Paired => Status::Paired(Names::Known {
+                    person: "anna".into(),
+                    device: device.into(),
+                }),
+                Build::PendingKeyLost(KeyLost::Damaged)
+                | Build::PairedKeyLost(KeyLost::Damaged)
+                | Build::DamagedRecord
+                | Build::Unreadable(_) => Status::Broken,
+            }
+        }
+
         /// A device name for its offer.
         fn name(self) -> String {
             let name: String = format!("{self:?}")
@@ -2143,6 +2226,7 @@ mod tests {
                 }
                 let state = State::read(&dir);
                 assert!(one.is(&state), "{one:?}: read {state:?}");
+                assert_eq!(status(&dir), one.status(device), "{one:?}");
                 let key_before = Identity::load(&dir).ok().map(|key| key.public());
                 if let Build::Unreadable(file) = one {
                     // Trying again does not help; removing the pairing
@@ -2186,6 +2270,14 @@ mod tests {
                     assert_ne!(Some(key_after), key_before, "a new key");
                 }
                 assert_eq!(State::read(&dir).kind(), StateKind::Paired);
+                let names = match (one, &paired) {
+                    (_, Ok(Paired::Earlier(_))) => Names::Unknown,
+                    (Build::Paired, _) | (_, Ok(Paired::New(_))) | (_, Err(_)) => Names::Known {
+                        person: "anna".into(),
+                        device: device.clone(),
+                    },
+                };
+                assert_eq!(status(&dir), Status::Paired(names), "{one:?}");
                 let connected = tokio::time::timeout(
                     wait,
                     crate::connect_paired(&dir, Arc::new(Nothing), Settings::default()),

@@ -239,6 +239,17 @@ impl StorageFault {
     }
 }
 
+impl StorageFault {
+    /// The step that helps, as its sentence tells it.
+    pub fn way_on(&self) -> WayOn {
+        match self {
+            StorageFault::Full(_) | StorageFault::File(..) => WayOn::TryAgain,
+            // Trying again does not help while the app may not read it.
+            StorageFault::Unreadable(..) => WayOn::RemovePairing,
+        }
+    }
+}
+
 impl fmt::Display for StorageFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -782,11 +793,9 @@ impl PairingFailed {
             | PairingFailed::ServerFault
             | PairingFailed::Lost
             | PairingFailed::Ended(_)
-            | PairingFailed::Storage(StorageFault::Full(_) | StorageFault::File(..))
             | PairingFailed::Unworkable(_)
             | PairingFailed::PairingUnderWay => WayOn::TryAgain,
-            // Trying again does not help while the app may not read it.
-            PairingFailed::Storage(StorageFault::Unreadable(..)) => WayOn::RemovePairing,
+            PairingFailed::Storage(fault) => fault.way_on(),
             PairingFailed::ServerError => WayOn::UpdateApp,
             PairingFailed::Unsettled(Closed::BadRecord) => WayOn::RemovePairing,
             // The same code would meet the same answer: the network is
@@ -1432,6 +1441,14 @@ mod tests {
             }),
             Closed::DeviceError(ProtocolError::UnexpectedMessage.to_string()),
             Closed::Unworkable("a read must take at least one byte".into()),
+            Closed::Storage(StorageFault::Unreadable(
+                KeptFile::Key,
+                "Permission denied (os error 13)".into(),
+            )),
+            Closed::Storage(StorageFault::File(
+                StoredFile::Directory,
+                "Input/output error (os error 5)".into(),
+            )),
             Closed::NotPaired,
             Closed::BadRecord,
             Closed::PairingUnderWay,

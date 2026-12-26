@@ -34,7 +34,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::identity::Identity;
 use crate::pairing::{
-    Held, KeyLost, PairingFailed, Settled, State, StorageFault, WayOn, connect_to, settle,
+    Held, KeyLost, Settled, State, StorageFault, StoredFile, WayOn, connect_to, settle,
 };
 
 /// Where the contents of the pictures are read. Called on a thread that may
@@ -125,7 +125,8 @@ pub enum Closed {
     /// The peer did not prove the server's key: it is not the server this
     /// device was paired with.
     NotTheServer,
-    /// The server refused this device: it is not paired, or it was revoked.
+    /// The server refused this device: it is not paired, it was revoked,
+    /// or another phone was paired in its place (`enrol --again`).
     Refused,
     /// The server is busy; try again shortly.
     Busy,
@@ -154,6 +155,9 @@ pub enum Closed {
     /// The settings or the transport's configuration cannot work; nothing
     /// was sent.
     Unworkable(String),
+    /// The device's key, its pairing record or their directory cannot be
+    /// read; nothing was sent.
+    Storage(StorageFault),
     /// The device has no pairing record: it is not paired with a server.
     NotPaired,
     /// The device's pairing record is no pairing record.
@@ -186,9 +190,9 @@ impl fmt::Display for Closed {
                  remove the pairing in the app and pair again with a pairing code from it.",
             ),
             Closed::Refused => f.write_str(
-                "The server does not accept this phone any more: it was revoked, or never \
-                 paired. Remove the pairing in the app and pair again with a new pairing \
-                 code made on the server.",
+                "The server does not accept this phone any more: it was revoked, never \
+                 paired, or another phone took its place under its name. Remove the pairing \
+                 in the app and pair again with a new pairing code made on the server.",
             ),
             Closed::Busy => f.write_str("The server is busy. Try again in a moment."),
             Closed::Unreachable(why) => write!(
@@ -233,8 +237,9 @@ impl fmt::Display for Closed {
             Closed::Unworkable(why) => write!(
                 f,
                 "The connection cannot work on this phone: {why}. Nothing was sent; check the \
-                 app's settings and the phone's storage, then try again."
+                 app's settings, then try again."
             ),
+            Closed::Storage(fault) => fault.fmt(f),
             Closed::PairingUnderWay => f.write_str(
                 "The pairing of this phone is being changed or checked, so nothing was sent. \
                  Try again in a moment.",
@@ -274,6 +279,7 @@ impl Closed {
             | Closed::Unworkable(_)
             | Closed::PairingUnderWay => WayOn::TryAgain,
             Closed::ServerError(_) | Closed::DeviceError(_) => WayOn::UpdateApp,
+            Closed::Storage(fault) => fault.way_on(),
             // Revoked, or never paired: a new code from the server. A
             // broken pairing's offer is used up.
             Closed::Refused | Closed::PairingBroken => WayOn::AskOperator,
@@ -426,7 +432,7 @@ pub async fn connect(
 /// to others) is removed with the key and is [`Closed::PairingBroken`],
 /// so that the phone shows itself not paired; a key or a record that
 /// cannot be read for an error of permission or of input or output is
-/// [`Closed::Unworkable`], and both are kept.
+/// [`Closed::Storage`], and both are kept.
 ///
 /// It holds the device's directory while it reads the record and settles
 /// a pending one (not for the life of the connection it then gives), so
@@ -442,7 +448,8 @@ pub async fn connect_paired(
     settings: Settings,
 ) -> Result<Connection, Closed> {
     settings.check()?;
-    let unworkable = |error: io::Error| Closed::Unworkable(error.to_string());
+    let unworkable =
+        |error: io::Error| Closed::Storage(StorageFault::of(StoredFile::Directory, &error));
     if !dir.try_exists().map_err(unworkable)? {
         return Err(Closed::NotPaired);
     }
@@ -453,9 +460,9 @@ pub async fn connect_paired(
         // No key is made.
         State::Unpaired | State::KeyNeverSent(_) | State::DamagedKey => Err(Closed::NotPaired),
         State::DamagedRecord => Err(Closed::BadRecord),
-        State::Unreadable { what, fault } => Err(Closed::Unworkable(
-            PairingFailed::Storage(StorageFault::Unreadable(what, fault)).to_string(),
-        )),
+        State::Unreadable { what, fault } => {
+            Err(Closed::Storage(StorageFault::Unreadable(what, fault)))
+        }
         // A crash inside `forget`: finished, and not paired.
         State::PendingKeyLost(KeyLost::Gone) | State::PairedKeyLost(KeyLost::Gone) => {
             State::discard(dir).map_err(unworkable)?;

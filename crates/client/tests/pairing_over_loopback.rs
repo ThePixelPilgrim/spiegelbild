@@ -1840,3 +1840,49 @@ fn pair_and_forget_behind_a_holder_that_does_not_let_go_give_up_after_their_boun
         drop(holder);
     });
 }
+
+#[test]
+fn a_key_a_connection_may_not_read_is_told_in_one_sentence_with_one_advice() {
+    run(async {
+        let dir = fresh_dir("connect-key-0000");
+        Identity::load_or_make(&dir).unwrap();
+        let server = KeyPair::generate().unwrap().public();
+        fs::write(
+            dir.join("pairing"),
+            format!("server {server}\naddress 127.0.0.1:9\nperson anna\ndevice phone\n"),
+        )
+        .unwrap();
+        let key = dir.join("device.key");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&key).is_ok() {
+            eprintln!("skipped: this user reads a file at mode 0000");
+            return;
+        }
+        let why = within(
+            "the connection",
+            connect_paired(&dir, Files::new(&[]), Settings::default()),
+        )
+        .await
+        .err()
+        .expect("not connected");
+        let sentence = why.to_string();
+        // No sentence inside another.
+        assert!(!sentence.contains(": This"), "{sentence}");
+        assert!(!sentence.contains(".."), "{sentence}");
+        // One advice, the one that helps: the pairing removed.
+        assert!(!sentence.contains("settings"), "{sentence}");
+        assert!(!sentence.to_lowercase().contains("try again"), "{sentence}");
+        assert_eq!(why.way_on(), WayOn::RemovePairing, "{sentence}");
+        assert!(key.exists() && dir.join("pairing").exists(), "kept");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    });
+}
+
+#[test]
+fn a_refused_phone_is_told_that_another_phone_may_have_taken_its_place() {
+    let sentence = Closed::Refused.to_string();
+    assert!(
+        sentence.contains("or another phone took its place under its name"),
+        "{sentence}"
+    );
+}

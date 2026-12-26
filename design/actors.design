@@ -3,6 +3,7 @@ language 2
 actor person
   "someone whose phone sends its pictures to the archive, and who looks at the archive's trees with programs of their own choosing"
   owns     sync_settings
+  owns     pairing_removal
 
 actor operator
   "the person who runs the server, decides where the archive lies and which devices may join"

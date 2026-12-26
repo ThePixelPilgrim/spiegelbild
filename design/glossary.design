@@ -44,6 +44,8 @@ fact     pairing_request   about device  @wire
 fact     device_identity   about device  @wire
            "a paired device as the server knows it: its person, its name, its public key and whether it is revoked"
            not account, user
+fact     pairing_removal   about device
+           "the person's word that this phone leaves the archive it is paired with, or gives up a pairing that did not go through"
 fact     pairing_record    about device
            "what a paired device keeps of the server: its addresses, its public key, and the person and name the device was given"
 fact     server_key        about archive

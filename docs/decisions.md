@@ -188,6 +188,26 @@ disk and the media store are reached by a thin driver around each machine
 that carries out what the machine asks for and reports the result; the
 driver decides nothing. QUIC (ARCH_P1) is such a driver.
 
+## ARCH_D15
+
+**An interrupted pairing can always be gone on from.** Whatever breaks a
+pairing (a lost connection, a server that stops, an app that is killed),
+the phone is left in a state from which the person gets to "paired" or
+back to "not paired" by an ordinary step the screen offers. No error is a
+dead end, and what the screen says matches what is the case.
+
+Source: user, 2026-12-26: "Interrupted pairing should always be result in
+a resumable state, so the error may not be in a way that would be stuck
+in an error state or something. Apart from that, I don't have any
+preferences on how to treat this, as long as the user is not confused."
+
+Reading of the session: how it is done is left to the build. As built,
+the phone writes a pending record before it sends its request, settles a
+pending record with the server before anything else, and deletes a key
+that went out without being confirmed together with that record. The
+user's sentence is the measure for this: every state the phone's files
+can be in must have a way on.
+
 ## ARCH_P1
 
 **Proposal: one QUIC connection with a binary framing of our own, both ends

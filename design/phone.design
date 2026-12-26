@@ -5,7 +5,7 @@ language 2
 
 component Pairing @core
   for      "a phone joins the archive once, with a code, and proves itself with its own key from then on"
-  see      ARCH_P2, ARCH_D9
+  see      ARCH_P2, ARCH_D9, ARCH_D15
   needs    pairing_offer, device_identity
   owns     device_key       derives from pairing_offer
   owns     pairing_request  derives from pairing_offer, device_key

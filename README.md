@@ -79,6 +79,9 @@ then the old key stays valid. A device that is revoked or has pictures
 is not paired anew: a phone that replaces it gets a new name. Between the
 check that a device holds nothing and the pairing, a first picture of the
 old phone can still arrive; the server then voids the offer and says so.
+It does the same when the device was revoked or its entry removed in the
+meantime: the phone is told the code was not taken, and the server's
+output says why.
 
 ## License
 

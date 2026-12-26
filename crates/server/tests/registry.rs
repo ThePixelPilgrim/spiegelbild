@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_server::{
-    Device, Pairing, RegistryError, enrol, enrol_again, is_pairing_open, list, list_readable, pair,
-    revoke, who_is,
+    Device, Pairing, RegistryError, Void, enrol, enrol_again, is_pairing_open, list, list_readable,
+    pair, revoke, who_is,
 };
 use spiegelbild_transport::PublicKey;
 use spiegelbild_wire::Secret;
@@ -1263,7 +1263,10 @@ fn an_offer_to_pair_anew_is_void_once_the_device_has_pictures_and_counts_no_wron
     // The new phone's secret is right: the offer is void, not wrong.
     assert_eq!(
         pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
-        Pairing::OfferVoid(DeviceId::new("anna", "Pixel"))
+        Pairing::OfferVoid {
+            device: DeviceId::new("anna", "Pixel"),
+            why: Void::Pictures
+        }
     );
     assert_eq!(who_is(&layout, &KEY).unwrap().unwrap().key, KEY);
     assert_eq!(who_is(&layout, &NEW_KEY).unwrap(), None);
@@ -1290,15 +1293,88 @@ fn a_revoked_device_is_not_paired_anew() {
         }
         other => panic!("{other:?}"),
     }
-    // Revoked after the offer: it pairs nothing.
-    let (_root, layout) = paired_anna("registry-again-revoked-later");
+}
+
+/// An offer to pair anew, made beside somebody else's, met with its right
+/// secret after `change`: void for `why`, nothing counted, the other offer
+/// still open; a wrong secret against it is counted as ever.
+fn void_after(name: &str, change: impl FnOnce(&Path, &Layout), why: Void) {
+    let (root, layout) = paired_anna(name);
     enrol_again(&layout, "anna", "Pixel", &AGAIN_SECRET, at(T + 2)).unwrap();
-    revoke(&layout, "anna", "Pixel").unwrap();
+    enrol(&layout, "ben", "phone", &OTHER_SECRET, at(T + 2)).unwrap();
+    change(&root, &layout);
+    // A wrong secret voids nothing by itself, and is counted.
+    let count = read_count(&root);
     assert_eq!(
-        pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
+        pair(&layout, &Secret::new([0x77; 16]), &NEW_KEY, at(T + 3)).unwrap(),
         Pairing::NoSuchOffer
     );
-    assert!(who_is(&layout, &KEY).unwrap().unwrap().revoked);
+    assert_ne!(
+        read_count(&root),
+        count,
+        "{why:?}: a wrong secret is counted"
+    );
+    assert_eq!(offers_of(&root).len(), 2, "{why:?}: nothing voided");
+    let count = read_count(&root);
+    assert_eq!(
+        pair(&layout, &AGAIN_SECRET, &NEW_KEY, at(T + 3)).unwrap(),
+        Pairing::OfferVoid {
+            device: DeviceId::new("anna", "Pixel"),
+            why
+        }
+    );
+    assert_eq!(read_count(&root), count, "{why:?}: no wrong secret counted");
+    assert_eq!(offers_of(&root).len(), 1, "{why:?}: {:?}", offers_of(&root));
+    assert_eq!(
+        pair(&layout, &OTHER_SECRET, &OTHER_KEY, at(T + 3)).unwrap(),
+        Pairing::Paired(DeviceId::new("ben", "phone"))
+    );
+}
+
+#[test]
+fn an_offer_to_pair_anew_is_void_once_the_device_is_revoked() {
+    void_after(
+        "registry-again-revoked-later",
+        |_, layout| revoke(layout, "anna", "Pixel").unwrap(),
+        Void::Revoked,
+    );
+}
+
+#[test]
+fn an_offer_to_pair_anew_is_void_once_the_device_s_file_is_gone() {
+    void_after(
+        "registry-again-gone",
+        |root, _| fs::remove_file(root.join(".spiegelbild/registry/devices/anna/Pixel")).unwrap(),
+        Void::Gone,
+    );
+}
+
+#[test]
+fn an_offer_to_pair_anew_is_void_once_the_device_s_key_was_changed_by_hand() {
+    void_after(
+        "registry-again-key-changed",
+        |root, _| {
+            fs::write(
+                root.join(".spiegelbild/registry/devices/anna/Pixel"),
+                format!("key {}\n", PublicKey::from_bytes([0x33; 32])),
+            )
+            .unwrap()
+        },
+        Void::KeyChanged,
+    );
+}
+
+#[test]
+fn an_offer_to_pair_anew_is_void_when_the_phone_s_key_is_another_device() {
+    void_after(
+        "registry-again-key-of-another",
+        |_, layout| {
+            let secret = Secret::new([0x66; 16]);
+            enrol(layout, "carl", "tablet", &secret, at(T + 2)).unwrap();
+            pair(layout, &secret, &NEW_KEY, at(T + 2)).unwrap();
+        },
+        Void::KeyIsAnotherDevice,
+    );
 }
 
 #[test]

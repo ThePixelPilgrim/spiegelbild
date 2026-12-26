@@ -1478,6 +1478,47 @@ fn an_offer_to_pair_anew_whose_device_sent_a_picture_since_is_void_and_the_opera
     stops_on(server, "TERM");
 }
 
+#[test]
+fn an_offer_to_pair_anew_whose_device_was_revoked_since_is_void_and_the_operator_is_told() {
+    let dir = fresh_dir("enrol-again-void-revoked");
+    let root = dir.join("archive");
+    let (old_phone, new_phone) = (dir.join("old-phone"), dir.join("new-phone"));
+    let (mut server, _, at) = serve(&root, "127.0.0.1:0");
+    let address = at.to_string();
+    let enrol = ["enrol", path(&root), "anna", "phone", "--address", &address];
+    let enrolled = run(&enrol);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    let code = code_in(&enrolled.out);
+    on_runtime(async {
+        let paired = within("the pairing", pair(&code, &old_phone, Settings::default())).await;
+        assert!(matches!(paired, Ok(Paired::New(_))), "{paired:?}");
+    });
+    let again = [
+        "enrol",
+        path(&root),
+        "anna",
+        "phone",
+        "--again",
+        "--address",
+        &address,
+    ];
+    let enrolled = run(&again);
+    assert!(enrolled.status.success(), "{:?}", enrolled.err);
+    let code = code_in(&enrolled.out);
+    let revoked = run(&["revoke", path(&root), "anna", "phone"]);
+    assert!(revoked.status.success(), "{:?}", revoked.err);
+    on_runtime(async {
+        let paired = within("the pairing", pair(&code, &new_phone, Settings::default())).await;
+        // The same answer as for an offer that is gone.
+        assert_eq!(paired.err(), Some(PairingFailed::NoSuchOffer));
+    });
+    server.line_where("the void offer's line", |line| {
+        line == "anna/phone was revoked since --again; its offer is void; enrol the new phone \
+                 under a new name"
+    });
+    stops_on(server, "TERM");
+}
+
 /// Pairs `person`'s `device` with `key` through the registry, as a phone
 /// would.
 fn paired_by_hand(layout: &Layout, person: &str, device: &str, key: u8) {

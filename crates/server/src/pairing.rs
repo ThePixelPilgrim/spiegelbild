@@ -311,8 +311,9 @@ async fn look_up(
                 device: device.clone(),
                 took: Took::PlaceOf(*old),
             }),
-            Ok(Pairing::OfferVoid(device)) => Some(Note::OfferVoid {
+            Ok(Pairing::OfferVoid { device, why }) => Some(Note::OfferVoid {
                 device: device.clone(),
+                why: *why,
             }),
             Ok(Pairing::NoSuchOffer) | Err(_) => None,
         };
@@ -343,7 +344,7 @@ async fn look_up(
             })
         }
         // A void offer is answered as one that is gone.
-        Ok(Ok(Pairing::NoSuchOffer | Pairing::OfferVoid(_))) => Ok(LookedUp::NoSuchOffer),
+        Ok(Ok(Pairing::NoSuchOffer | Pairing::OfferVoid { .. })) => Ok(LookedUp::NoSuchOffer),
         Ok(Err(error)) => Err(Failed::Registry(error)),
         Err(_) => Err(Failed::Thread),
     }

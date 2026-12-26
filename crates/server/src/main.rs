@@ -50,7 +50,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use spiegelbild_archive::{DeviceId, Layout};
 use spiegelbild_server::{
-    Enrolment, Note, RegistryError, ServeError, Server, Settings, Step, Took,
+    Enrolment, Note, RegistryError, ServeError, Server, Settings, Step, Took, Void,
 };
 use spiegelbild_transport::{KeyPair, fill_random};
 use spiegelbild_wire::{PairingCode, Secret};
@@ -585,11 +585,32 @@ fn tell(note: Note) {
                 &old.to_string()[..16]
             ),
         },
-        Note::OfferVoid { device } => format!(
-            "{} has pictures since --again; its offer is void; enrol the new phone under a new \
-             name",
-            name(&device)
-        ),
+        Note::OfferVoid { device, why } => match why {
+            Void::Pictures => format!(
+                "{} has pictures since --again; its offer is void; enrol the new phone under a \
+                 new name",
+                name(&device)
+            ),
+            Void::Revoked => format!(
+                "{} was revoked since --again; its offer is void; enrol the new phone under a \
+                 new name",
+                name(&device)
+            ),
+            Void::Gone => format!(
+                "{} is gone from the registry since --again; its offer is void; enrol the new \
+                 phone without --again",
+                name(&device)
+            ),
+            Void::KeyChanged => format!(
+                "{} names another key since --again; its offer is void; give --again anew",
+                name(&device)
+            ),
+            Void::KeyIsAnotherDevice => format!(
+                "the phone that gave the code of {} --again is paired as another device; the \
+                 offer is void; remove that phone's pairing, then give --again anew",
+                name(&device)
+            ),
+        },
         Note::Fault { device, fault } => {
             let doing = match fault.step {
                 Step::LookUp => "looking it up",

@@ -60,7 +60,7 @@ use spiegelbild_wire::{Limits, close};
 use crate::connection;
 use crate::gate::{self, Gate, Taken};
 use crate::pairing::{self, Pairings};
-use crate::registry::RegistryError;
+use crate::registry::{RegistryError, Void};
 use crate::session::Fault;
 
 /// How often the gate looks whether its snapshot of the registry is too
@@ -100,10 +100,8 @@ pub enum Note {
     /// place of an earlier key of that name.
     Paired { device: DeviceId, took: Took },
     /// The offer to pair `device` anew (`enrol --again`) was void when a
-    /// phone gave its secret: the archive holds pictures of the device
-    /// since. The phone was told no such offer; a new phone is enrolled
-    /// under a new name.
-    OfferVoid { device: DeviceId },
+    /// phone gave its secret, for `why`. The phone was told no such offer.
+    OfferVoid { device: DeviceId, why: Void },
     /// The registry failed while a device paired (its look-up of the
     /// secret); the device was told the server failed. Only a device let
     /// in while an offer is open can come so far, at most four at once.

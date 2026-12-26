@@ -312,6 +312,11 @@ async fn look_up(
                     (pairings.sink)(Note::RegistryUnreadable(error))
                 }));
             }
+            if pairings.gate.incomplete_news() {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (pairings.sink)(Note::RegistryIncomplete)
+                }));
+            }
         }
         paired
     })

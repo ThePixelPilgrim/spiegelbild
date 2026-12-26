@@ -9,8 +9,10 @@
 //! again every [`REFRESH`] by a thread of its own, off the runtime;
 //! [`Judge::judge`] only looks into it, under a lock held for a look-up.
 //!
-//! - **Before the first snapshot** every key is refused: a registry that was
-//!   never read admits nobody.
+//! - **Before the first snapshot** nobody is admitted, and nobody is told
+//!   "refused" either: the server does not know. Every sync key passes the
+//!   handshake and is closed with [`close::SERVER_FAULT`] before its grant;
+//!   no pairing is taken.
 //! - **A device file that is no device's file** leaves that one file's
 //!   device out of the snapshot (its key is refused); the others are read
 //!   as usual. Each bad file is reported once, while it stays bad.
@@ -20,7 +22,14 @@
 //!   keeps its entry, marked as a fault: like a key in a stale snapshot it
 //!   passes the handshake and is closed with [`close::SERVER_FAULT`] before
 //!   its grant, and its open connection is closed so too, not refused. A
-//!   key never read, or read revoked, is refused as ever.
+//!   key read revoked stays refused.
+//! - **A snapshot that met a device file or a person's directory it could
+//!   not read is incomplete**: a key it does not know may be that device's
+//!   (one whose file was unreadable from the first read, which no earlier
+//!   snapshot knew), so such a key is answered as a fault, not refused.
+//!   Nothing is granted to it. A complete snapshot refuses unknown keys.
+//!   Its being incomplete is told once ([`Gate::incomplete_news`]) while it
+//!   stays so.
 //! - **A snapshot older than [`MOST_AGE`]** admits nobody, and a timer on
 //!   the runtime that does no input or output ([`Gate::sweep_stale`])
 //!   closes every open connection with [`close::SERVER_FAULT`]: so a directory
@@ -29,7 +38,8 @@
 //!   the server, not a refusal: a key paired in the old snapshot passes the
 //!   handshake and is closed with [`close::SERVER_FAULT`] before its grant,
 //!   so that no device is told it is not paired; a key unknown to it is
-//!   refused as ever. Its going stale is told once to the sink.
+//!   refused as ever (a fault, where it is incomplete). Its going stale is
+//!   told once to the sink.
 //! - **A revocation** reaches the open connections with the refresh: every
 //!   connection whose key the new snapshot no longer accepts is closed with
 //!   [`close::REFUSED`] at once; nothing waits for it to end.
@@ -65,7 +75,7 @@ use spiegelbild_transport::{Judge, PublicKey, Verdict, Verdicts, quinn};
 use spiegelbild_wire::close;
 
 use crate::registry::{self, RegistryError};
-use crate::serve::Clock;
+use crate::serve::{Clock, Note};
 
 /// How often the registry is read while the server runs.
 pub(crate) const REFRESH: Duration = Duration::from_millis(500);
@@ -81,6 +91,9 @@ struct Snapshot {
     devices: BTreeMap<[u8; 32], Known>,
     /// An offer is open: any key may pair.
     pairing: bool,
+    /// A device file or a person's directory could not be read: a key
+    /// this snapshot does not know may be that device's.
+    incomplete: bool,
     read_at: Instant,
 }
 
@@ -94,7 +107,12 @@ enum Known {
 }
 
 impl Snapshot {
-    fn of(devices: Vec<registry::Device>, pairing: bool, read_at: Instant) -> Snapshot {
+    fn of(
+        devices: Vec<registry::Device>,
+        pairing: bool,
+        incomplete: bool,
+        read_at: Instant,
+    ) -> Snapshot {
         let mut known = BTreeMap::new();
         for device in devices {
             let key = *device.key.as_bytes();
@@ -116,6 +134,7 @@ impl Snapshot {
         Snapshot {
             devices: known,
             pairing,
+            incomplete,
             read_at,
         }
     }
@@ -133,25 +152,36 @@ impl Snapshot {
             Some(Known::Paired(id)) if self.fresh() => Look::Fresh(id),
             Some(Known::Paired(_)) => Look::Stale,
             Some(Known::Fault(_)) => Look::Fault,
-            _ => Look::No,
+            Some(Known::Revoked) => Look::No,
+            // A key unknown to a snapshot that could not read every device
+            // may be the unreadable device's: nothing says it is not paired.
+            None if self.incomplete => Look::Fault,
+            None => Look::No,
         }
     }
 
     /// Keeps, as faults, the devices `last` knew as paired (or as faults)
     /// whose file or person's directory is among `unreadable` and that
     /// this snapshot does not know: a file the server cannot read says
-    /// nothing about the device.
+    /// nothing about the device. A key `last` knew as revoked stays
+    /// revoked while it is not read again.
     fn keep_faults(&mut self, last: &Snapshot, devices: &Path, unreadable: &BTreeSet<PathBuf>) {
         for (key, known) in &last.devices {
-            let (Known::Paired(id) | Known::Fault(id)) = known else {
+            if self.devices.contains_key(key) {
                 continue;
-            };
-            let person = devices.join(id.person());
-            let file = person.join(id.device());
-            if (unreadable.contains(&file) || unreadable.contains(&person))
-                && !self.devices.contains_key(key)
-            {
-                self.devices.insert(*key, Known::Fault(id.clone()));
+            }
+            match known {
+                Known::Paired(id) | Known::Fault(id) => {
+                    let person = devices.join(id.person());
+                    let file = person.join(id.device());
+                    if unreadable.contains(&file) || unreadable.contains(&person) {
+                        self.devices.insert(*key, Known::Fault(id.clone()));
+                    }
+                }
+                Known::Revoked if self.incomplete => {
+                    self.devices.insert(*key, Known::Revoked);
+                }
+                Known::Revoked => {}
             }
         }
     }
@@ -235,6 +265,9 @@ struct State {
     unreadable: bool,
     /// The snapshot's growing too old was told, and it was not read since.
     stale_told: bool,
+    /// The snapshot's being incomplete was told, and it was not complete
+    /// since.
+    incomplete_told: bool,
 }
 
 /// The gate of the server: see the module's doc.
@@ -300,8 +333,9 @@ fn close_as_fault(connection: &quinn::Connection) {
 }
 
 impl Gate {
-    /// A gate that has read nothing yet: it refuses every key. It takes at
-    /// most `most` sync connections.
+    /// A gate that has read nothing yet: every sync key is a fault of the
+    /// server, and no pairing is taken. It takes at most `most` sync
+    /// connections.
     pub(crate) fn new(most: usize) -> Arc<Gate> {
         Arc::new(Gate {
             state: Mutex::new(State {
@@ -313,6 +347,7 @@ impl Gate {
                 reported: BTreeSet::new(),
                 unreadable: false,
                 stale_told: false,
+                incomplete_told: false,
             }),
         })
     }
@@ -345,13 +380,15 @@ impl Gate {
                 return if first { vec![error] } else { Vec::new() };
             }
         };
+        // A device file or a person's directory that cannot be read.
+        let incomplete = bad.iter().any(|error| unreadable_path(error).is_some());
         // Offers that cannot be read open no pairing: it fails closed.
         let (pairing, bad) = match read.pairing {
             Ok(open) => (open, bad),
             Err(error) => (false, bad.into_iter().chain([error]).collect()),
         };
         // The map is built before the lock is taken.
-        let mut snapshot = Snapshot::of(devices, pairing, read.read_at);
+        let mut snapshot = Snapshot::of(devices, pairing, incomplete, read.read_at);
         let bad_paths: BTreeSet<PathBuf> = bad.iter().filter_map(path_of).collect();
         let unreadable: BTreeSet<PathBuf> = bad.iter().filter_map(unreadable_path).collect();
         let mut state = self.lock();
@@ -383,6 +420,9 @@ impl Gate {
                 Look::No => refuse(&open.connection),
             }
         }
+        if !snapshot.incomplete {
+            state.incomplete_told = false;
+        }
         state.snapshot = Some(snapshot);
         state.stale_told = false;
         new
@@ -396,6 +436,16 @@ impl Gate {
             .snapshot
             .as_ref()
             .is_some_and(Snapshot::pairing_open)
+    }
+
+    /// True the first time the snapshot is found incomplete since it was
+    /// last complete, for the caller to tell.
+    pub(crate) fn incomplete_news(&self) -> bool {
+        let mut state = self.lock();
+        if !state.snapshot.as_ref().is_some_and(|s| s.incomplete) {
+            return false;
+        }
+        !std::mem::replace(&mut state.incomplete_told, true)
     }
 
     /// Closes every open connection as a fault of the server when the
@@ -431,8 +481,9 @@ impl Gate {
         let device = match state.snapshot.as_ref().map(|s| s.look(key)) {
             Some(Look::Fresh(device)) => device.clone(),
             Some(Look::Stale) => return Taken::Stale,
-            Some(Look::Fault) => return Taken::Fault,
-            Some(Look::No) | None => return Taken::Refused,
+            // Never read: nothing says the key is not paired.
+            Some(Look::Fault) | None => return Taken::Fault,
+            Some(Look::No) => return Taken::Refused,
         };
         // A device that reconnects (a phone that changed networks) takes
         // the place of its older connection; any other takes a free one.
@@ -491,11 +542,12 @@ impl Ticket {
 impl Judge for Gate {
     fn judge(&self, key: &PublicKey) -> Verdicts {
         let state = self.lock();
-        // A paired key in a snapshot too old passes the handshake, to be
-        // told of the server's fault before its grant, not refused.
+        // A paired key in a snapshot too old, and any key before the first
+        // read, passes the handshake, to be told of the server's fault
+        // before its grant, not refused.
         let sync = match state.snapshot.as_ref().map(|s| s.look(key)) {
-            Some(Look::Fresh(_) | Look::Stale | Look::Fault) => Verdict::Accept,
-            Some(Look::No) | None => Verdict::Refuse,
+            Some(Look::Fresh(_) | Look::Stale | Look::Fault) | None => Verdict::Accept,
+            Some(Look::No) => Verdict::Refuse,
         };
         // Any key may pair while an offer is open, in a snapshot fresh
         // enough.
@@ -510,13 +562,14 @@ impl Judge for Gate {
 
 /// The thread that reads the registry every [`REFRESH`] until `stop` is
 /// sent or dropped, or, for tests, `read_for` has passed. What it cannot
-/// read is given to `report`, each once; a `report` that panics does not
-/// end the thread.
+/// read is given to `report`, each once, as [`Note::RegistryUnreadable`],
+/// and the registry's becoming incomplete as [`Note::RegistryIncomplete`];
+/// a `report` that panics does not end the thread.
 pub(crate) fn watch(
     gate: Arc<Gate>,
     layout: Arc<Layout>,
     clock: Clock,
-    report: impl Fn(RegistryError) + Send + 'static,
+    report: impl Fn(Note) + Send + 'static,
     stop: mpsc::Receiver<()>,
     read_for: Option<Duration>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
@@ -529,7 +582,11 @@ pub(crate) fn watch(
                     return;
                 }
                 for error in gate.refresh(&layout, clock()) {
-                    let _ = catch_unwind(AssertUnwindSafe(|| report(error)));
+                    let note = Note::RegistryUnreadable(error);
+                    let _ = catch_unwind(AssertUnwindSafe(|| report(note)));
+                }
+                if gate.incomplete_news() {
+                    let _ = catch_unwind(AssertUnwindSafe(|| report(Note::RegistryIncomplete)));
                 }
             }
         })
@@ -563,11 +620,19 @@ mod tests {
     const OTHER: [u8; 32] = [9; 32];
 
     #[test]
-    fn a_gate_that_never_read_the_registry_refuses_every_key() {
+    fn a_gate_that_never_read_the_registry_answers_every_sync_key_as_a_fault() {
         let gate = Gate::new(64);
-        let verdicts = gate.judge(&PublicKey::from_bytes(KEY));
-        assert_eq!(verdicts.sync, Verdict::Refuse);
+        let key = PublicKey::from_bytes(KEY);
+        let verdicts = gate.judge(&key);
+        // Through the handshake, so that it is not told "refused", and
+        // taken as a fault of the server: nothing is granted.
+        assert_eq!(verdicts.sync, Verdict::Accept);
         assert_eq!(verdicts.pairing, Verdict::Refuse);
+        let connections = connections(1);
+        assert!(matches!(
+            gate.take(&key, &connections.server_side[0]),
+            Taken::Fault
+        ));
     }
 
     #[test]
@@ -702,8 +767,8 @@ mod tests {
         let gate = Gate::new(64);
         let (reported, reports) = mpsc::channel();
         let (stop, stopped) = mpsc::channel::<()>();
-        let report = move |error: RegistryError| {
-            let _ = reported.send(error.to_string());
+        let report = move |note: Note| {
+            let _ = reported.send(format!("{note:?}"));
             panic!("a sink that panics");
         };
         let clock: Clock = Arc::new(SystemTime::now);
@@ -1062,7 +1127,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_file_of_a_key_never_read_or_revoked_is_refused_as_before() {
+    fn an_unreadable_file_of_a_key_never_read_makes_unknown_keys_a_fault_and_a_revoked_one_stays_refused()
+     {
         let root = fresh_dir("gate-unreadable-unknown");
         let layout = Layout::open(&root).unwrap();
         paired(&layout, "anna", "phone", KEY);
@@ -1075,10 +1141,35 @@ mod tests {
             return;
         }
         assert_eq!(gate.refresh(&layout, SystemTime::now()).len(), 1);
+        // Told once while it stays so.
+        assert!(gate.incomplete_news(), "told the first time");
+        assert_eq!(gate.refresh(&layout, SystemTime::now()).len(), 0);
+        assert!(!gate.incomplete_news(), "not told again");
+        // The snapshot is incomplete: a key it does not know may be the
+        // unreadable device's, so it is a fault, not refused.
         assert_eq!(
             gate.judge(&PublicKey::from_bytes(KEY)).sync,
+            Verdict::Accept
+        );
+        let stranger = PublicKey::from_bytes([8; 32]);
+        assert_eq!(gate.judge(&stranger).sync, Verdict::Accept);
+        let connections = connections(1);
+        assert!(matches!(
+            gate.take(&stranger, &connections.server_side[0]),
+            Taken::Fault
+        ));
+        // Ben's key, read revoked, is refused all the same.
+        assert_eq!(
+            gate.judge(&PublicKey::from_bytes(OTHER)).sync,
             Verdict::Refuse
         );
+        // Anna's file readable again: the snapshot is complete, and a key
+        // it does not know is refused as before.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&anna, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(gate.refresh(&layout, SystemTime::now()).is_empty());
+        assert!(!gate.incomplete_news(), "complete");
+        assert_eq!(gate.judge(&stranger).sync, Verdict::Refuse);
         // Ben's key was read revoked, and his file then went unreadable.
         let ben = layout.registry().join("devices").join("ben").join("phone");
         if !unreadable(&ben) {

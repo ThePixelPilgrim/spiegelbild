@@ -1511,3 +1511,61 @@ fn a_pairing_connection_that_sends_what_is_no_request_is_closed_with_the_error_i
         test.stop().await;
     });
 }
+
+// ---- an interrupted pairing can always be gone on from (ARCH_D15) --------
+
+#[test]
+fn a_pending_phone_whose_device_file_the_server_never_could_read_keeps_its_key_and_record() {
+    run(async {
+        let mut test = Test::new("pairing-unreadable-from-the-start");
+        let dir = test.phone_dir("phone");
+        let key = Identity::load_or_make(&dir).unwrap().public();
+        let secret = Secret::new([0x7C; 16]);
+        let now = std::time::SystemTime::now();
+        spiegelbild_server::enrol(&test.layout, "anna", "phone", &secret, now).unwrap();
+        spiegelbild_server::pair(&test.layout, &secret, &key, now).unwrap();
+        // The server never reads the device's file: unreadable from the
+        // start.
+        let file = test
+            .layout
+            .registry()
+            .join("devices")
+            .join("anna")
+            .join("phone");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&file).is_ok() {
+            eprintln!("skipped: a file of mode 000 can still be read by this user");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            return;
+        }
+        test.serve();
+        pending_by_hand(&dir, &test.server().key(), test.server().addr());
+        let settled = within(
+            "the settlement",
+            connect_paired(&dir, Files::new(&[]), Settings::default()),
+        )
+        .await;
+        let why = settled.err();
+        assert!(matches!(why, Some(Closed::ServerFault(_))), "{why:?}");
+        assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
+        assert_eq!(key_in(&dir), Some(key), "kept");
+        // Another key, unknown to the server, is told of the fault too:
+        // it may be the device whose file cannot be read.
+        let stranger = test.unpaired("ben", "phone");
+        let other = within(
+            "the connection",
+            spiegelbild_client::connect(
+                &stranger,
+                test.server().key(),
+                test.server().addr(),
+                Files::new(&[]),
+                Settings::default(),
+            ),
+        )
+        .await;
+        let why = other.err();
+        assert!(matches!(why, Some(Closed::ServerFault(_))), "{why:?}");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        test.stop().await;
+    });
+}

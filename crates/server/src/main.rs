@@ -595,6 +595,10 @@ fn tell(note: Note) {
             )
         }
         Note::RegistryUnreadable(error) => format!("registry unreadable: {error}"),
+        Note::RegistryIncomplete => "a device's entry in the registry cannot be read: until it \
+                                     can, a phone the server does not know is told the server \
+                                     failed, not that it is not paired"
+            .to_string(),
         Note::RegistryStale => "the registry was not read for too long: every connection is \
                                 ended, and none is taken until it is read again"
             .to_string(),

@@ -83,6 +83,12 @@ pub enum Note {
     /// [`Server::stop`] returned with this many sessions still running;
     /// they end with their connections, which are closed.
     StillRunning { sessions: usize },
+    /// A device's file or a person's directory in the registry cannot be
+    /// read (each is told as [`Note::RegistryUnreadable`]): until it can,
+    /// a phone whose key the server does not know is told of a fault of
+    /// the server, not refused, as it may be that device. Told once, when
+    /// the registry so becomes incomplete.
+    RegistryIncomplete,
     /// The registry was not read for longer than the gate trusts what it
     /// read: every connection is ended as a fault of the server and none
     /// is taken until it is read again. Told once each time it goes stale.
@@ -227,6 +233,9 @@ pub fn serve(
     for error in gate.refresh(&layout, clock()) {
         tell(&sink, Note::RegistryUnreadable(error));
     }
+    if gate.incomplete_news() {
+        tell(&sink, Note::RegistryIncomplete);
+    }
     let end =
         ServerEnd::new(&keys, gate.clone(), &settings.limits).map_err(ServeError::Transport)?;
     let (socket, takes_ipv4) =
@@ -240,7 +249,7 @@ pub fn serve(
     let (stop_gate, stopped) = mpsc::channel();
     let gate_thread = {
         let sink = sink.clone();
-        let report = move |error| sink(Note::RegistryUnreadable(error));
+        let report = move |note| sink(note);
         gate::watch(
             gate.clone(),
             layout.clone(),

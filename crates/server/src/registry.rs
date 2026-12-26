@@ -714,6 +714,15 @@ fn same_in_constant_time(a: &[u8; 32], b: &[u8; 32]) -> bool {
     std::hint::black_box(difference) == 0
 }
 
+/// The public key written as `hex`, 64 hex digits; the registry writes
+/// them lower-case and takes no other form.
+fn public_key(hex: &str) -> Option<PublicKey> {
+    if hex.bytes().any(|digit| digit.is_ascii_uppercase()) {
+        return None;
+    }
+    PublicKey::from_hex(hex)
+}
+
 fn read_device(path: &Path) -> Result<Device, RegistryError> {
     let text = fs::read_to_string(path).map_err(|source| match source.kind() {
         io::ErrorKind::NotFound => RegistryError::NoSuchDevice {
@@ -725,8 +734,7 @@ fn read_device(path: &Path) -> Result<Device, RegistryError> {
     let key = lines
         .next()
         .and_then(|line| line.strip_prefix("key "))
-        .and_then(ContentHash::from_hex)
-        .map(|hash| PublicKey::from_bytes(*hash.as_bytes()));
+        .and_then(public_key);
     let revoked = match (lines.next(), lines.next()) {
         (None, _) => false,
         (Some("revoked"), None) => true,
@@ -771,8 +779,8 @@ fn read_offer(path: &Path) -> Result<Option<Offer>, RegistryError> {
         } else if let Some(time) = line.strip_prefix("ends ") {
             ends = time.parse().ok();
         } else if let Some(hex) = line.strip_prefix("replaces ") {
-            replaces = match ContentHash::from_hex(hex) {
-                Some(hash) => ReplacesLine::Key(PublicKey::from_bytes(*hash.as_bytes())),
+            replaces = match public_key(hex) {
+                Some(key) => ReplacesLine::Key(key),
                 None => ReplacesLine::Unparseable,
             };
         }

@@ -1006,6 +1006,23 @@ fn a_device_file_with_a_line_typed_otherwise_is_an_error_naming_it() {
 }
 
 #[test]
+fn a_key_line_in_capitals_is_an_error_as_the_file_s_form_says() {
+    let (root, layout) = paired_anna("registry-hand-edited-key-capitals");
+    let file = root.join(".spiegelbild/registry/devices/anna/Pixel");
+    fs::write(
+        &file,
+        format!("key {}\n", hex(KEY.as_bytes()).to_uppercase()),
+    )
+    .unwrap();
+    match who_is(&layout, &KEY) {
+        Err(error @ RegistryError::Io { .. }) => {
+            assert!(error.to_string().contains("anna/Pixel"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn looking_up_devices_makes_nothing() {
     let (root, layout) = archive("registry-look-up-makes-nothing");
 

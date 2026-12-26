@@ -33,7 +33,7 @@ use spiegelbild_wire::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::identity::Identity;
-use crate::pairing::{Held, KeyLost, Settled, State, connect_to, settle};
+use crate::pairing::{Held, KeyLost, Settled, State, WayOn, connect_to, settle};
 
 /// Where the contents of the pictures are read. Called on a thread that may
 /// block, for one picture at a time per upload. A read that fails or
@@ -179,13 +179,14 @@ impl fmt::Display for Closed {
             ),
             Closed::NotTheServer => f.write_str(
                 "Somebody else answered at the server's address: it is not the server this \
-                 phone is paired with. Check the network. If the server was set up anew, \
+                 phone is paired with. Check the network, then try again. If the server was \
+                 set up anew, \
                  remove the pairing in the app and pair again with a pairing code from it.",
             ),
             Closed::Refused => f.write_str(
                 "The server does not accept this phone any more: it was revoked, or never \
                  paired. Remove the pairing in the app and pair again with a new pairing \
-                 code.",
+                 code made on the server.",
             ),
             Closed::Busy => f.write_str("The server is busy. Try again in a moment."),
             Closed::Unreachable(why) => write!(
@@ -230,7 +231,7 @@ impl fmt::Display for Closed {
             Closed::Unworkable(why) => write!(
                 f,
                 "The connection cannot work on this phone: {why}. Nothing was sent; check the \
-                 app's settings and the phone's storage."
+                 app's settings and the phone's storage, then try again."
             ),
             Closed::PairingUnderWay => f.write_str(
                 "The pairing of this phone is being changed or checked, so nothing was sent. \
@@ -252,6 +253,31 @@ impl fmt::Display for Closed {
                 "This phone is not paired with a server. Pair it first, with a pairing code \
                  from the server.",
             ),
+        }
+    }
+}
+
+impl Closed {
+    /// The step that helps, as its sentence tells it.
+    pub fn way_on(&self) -> WayOn {
+        match self {
+            Closed::Done | Closed::Replaced => WayOn::Nothing,
+            Closed::NotTheServer
+            | Closed::Busy
+            | Closed::Unreachable(_)
+            | Closed::Lost(_)
+            | Closed::Ended(_)
+            | Closed::ServerFault(_)
+            | Closed::ServerError(_)
+            | Closed::DeviceError(_)
+            | Closed::Unworkable(_)
+            | Closed::PairingUnderWay => WayOn::TryAgain,
+            // Revoked, or never paired: a new code from the server.
+            Closed::Refused => WayOn::AskOperator,
+            Closed::NotPaired
+            | Closed::BadRecord
+            | Closed::PairingBroken
+            | Closed::EarlierPairingRefused => WayOn::PairingCode,
         }
     }
 }

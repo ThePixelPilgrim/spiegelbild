@@ -684,6 +684,51 @@ impl fmt::Display for PairingFailed {
 
 impl std::error::Error for PairingFailed {}
 
+/// The step that helps after a failure, for the app to offer as a button:
+/// no reason is a bare error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WayOn {
+    /// The same step later.
+    TryAgain,
+    /// Pair, with the same code or a new one.
+    PairingCode,
+    /// Remove the pairing ([`forget`]), then pair.
+    RemovePairing,
+    /// The person who runs the server must act: a new pairing code is
+    /// needed, or the phone was revoked.
+    AskOperator,
+    /// Nothing needs to be done.
+    Nothing,
+}
+
+impl PairingFailed {
+    /// The step that helps, as its sentence tells it.
+    pub fn way_on(&self) -> WayOn {
+        match self {
+            // A code without an address is made anew on the server.
+            PairingFailed::BadCode(CodeError::NoAddress) => WayOn::AskOperator,
+            PairingFailed::BadCode(_) => WayOn::PairingCode,
+            PairingFailed::AlreadyPaired => WayOn::RemovePairing,
+            PairingFailed::NoSuchOffer | PairingFailed::SomebodyElse => WayOn::AskOperator,
+            PairingFailed::Unreachable
+            | PairingFailed::Busy
+            | PairingFailed::TimedOut
+            | PairingFailed::ServerFault
+            | PairingFailed::ServerError
+            | PairingFailed::Lost
+            | PairingFailed::Ended(_)
+            | PairingFailed::Storage(_)
+            | PairingFailed::Unworkable(_)
+            | PairingFailed::PairingUnderWay => WayOn::TryAgain,
+            PairingFailed::Unsettled(Closed::BadRecord) => WayOn::RemovePairing,
+            // A code from the server set up anew pairs at once.
+            PairingFailed::Unsettled(Closed::NotTheServer) => WayOn::PairingCode,
+            PairingFailed::Unsettled(_) => WayOn::TryAgain,
+            PairingFailed::BadRecord | PairingFailed::BadKey(_) => WayOn::PairingCode,
+        }
+    }
+}
+
 /// What a pairing came to.
 #[must_use = "an earlier pairing completed instead must be told to the person"]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -939,7 +984,67 @@ pub(crate) enum State {
     DamagedKey,
 }
 
+/// The name of a [`State`] without its data, for the test that walks
+/// every state.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StateKind {
+    Unpaired,
+    KeyNeverSent,
+    Pending,
+    PendingKeyLost,
+    Paired,
+    PairedKeyLost,
+    DamagedRecord,
+    DamagedKey,
+}
+
+#[cfg(test)]
+impl StateKind {
+    /// Every kind; a kind left out here is found by
+    /// [`StateKind::position`], which must name each.
+    pub(crate) const ALL: [StateKind; 8] = [
+        StateKind::Unpaired,
+        StateKind::KeyNeverSent,
+        StateKind::Pending,
+        StateKind::PendingKeyLost,
+        StateKind::Paired,
+        StateKind::PairedKeyLost,
+        StateKind::DamagedRecord,
+        StateKind::DamagedKey,
+    ];
+
+    /// Its place in [`StateKind::ALL`].
+    pub(crate) fn position(self) -> usize {
+        match self {
+            StateKind::Unpaired => 0,
+            StateKind::KeyNeverSent => 1,
+            StateKind::Pending => 2,
+            StateKind::PendingKeyLost => 3,
+            StateKind::Paired => 4,
+            StateKind::PairedKeyLost => 5,
+            StateKind::DamagedRecord => 6,
+            StateKind::DamagedKey => 7,
+        }
+    }
+}
+
 impl State {
+    /// Its kind.
+    #[cfg(test)]
+    pub(crate) fn kind(&self) -> StateKind {
+        match self {
+            State::Unpaired => StateKind::Unpaired,
+            State::KeyNeverSent(_) => StateKind::KeyNeverSent,
+            State::Pending { .. } => StateKind::Pending,
+            State::PendingKeyLost(_) => StateKind::PendingKeyLost,
+            State::Paired { .. } => StateKind::Paired,
+            State::PairedKeyLost(_) => StateKind::PairedKeyLost,
+            State::DamagedRecord => StateKind::DamagedRecord,
+            State::DamagedKey => StateKind::DamagedKey,
+        }
+    }
+
     /// The state of `dir`, read without changing anything. A record or a
     /// key that cannot be read for an error of input or output is an
     /// error, never a state.
@@ -1286,6 +1391,7 @@ mod tests {
         let mut all = vec![
             PairingFailed::BadCode(spiegelbild_wire::CodeError::Mistyped),
             PairingFailed::BadCode(spiegelbild_wire::CodeError::BadCharacter('*')),
+            PairingFailed::BadCode(spiegelbild_wire::CodeError::NoAddress),
             PairingFailed::AlreadyPaired,
             PairingFailed::Unreachable,
             PairingFailed::SomebodyElse,
@@ -1436,6 +1542,67 @@ mod tests {
         );
     }
 
+    /// What a sentence says for the way on it names.
+    fn says(way: WayOn) -> &'static str {
+        match way {
+            WayOn::TryAgain => "try again",
+            WayOn::PairingCode => "code",
+            WayOn::RemovePairing => "remove the pairing",
+            WayOn::AskOperator => "on the server",
+            WayOn::Nothing => "nothing needs to be done",
+        }
+    }
+
+    #[test]
+    fn every_reason_names_a_way_on_that_its_sentence_tells() {
+        let ways = every_closed()
+            .into_iter()
+            .map(|closed| (format!("{closed:?}"), closed.to_string(), closed.way_on()))
+            .chain(
+                every_pairing_failed()
+                    .into_iter()
+                    .map(|failed| (format!("{failed:?}"), failed.to_string(), failed.way_on())),
+            );
+        for (debug, sentence, way) in ways {
+            assert!(
+                sentence.to_lowercase().contains(says(way)),
+                "{debug}: {way:?}, and the sentence says {sentence:?}"
+            );
+            if way == WayOn::Nothing {
+                assert!(
+                    matches!(debug.as_str(), "Done" | "Replaced"),
+                    "{debug}: no step, though it needs one"
+                );
+            }
+        }
+        // The ways the app must show as they are.
+        for (failed, way) in [
+            (PairingFailed::AlreadyPaired, WayOn::RemovePairing),
+            (PairingFailed::NoSuchOffer, WayOn::AskOperator),
+            (PairingFailed::Unreachable, WayOn::TryAgain),
+            (PairingFailed::BadRecord, WayOn::PairingCode),
+            (PairingFailed::PairingUnderWay, WayOn::TryAgain),
+            (PairingFailed::Unsettled(Closed::Busy), WayOn::TryAgain),
+            (
+                PairingFailed::BadCode(spiegelbild_wire::CodeError::NoAddress),
+                WayOn::AskOperator,
+            ),
+        ] {
+            assert_eq!(failed.way_on(), way, "{failed:?}");
+        }
+        for (closed, way) in [
+            (Closed::Refused, WayOn::AskOperator),
+            (Closed::NotPaired, WayOn::PairingCode),
+            (Closed::PairingBroken, WayOn::PairingCode),
+            (Closed::EarlierPairingRefused, WayOn::PairingCode),
+            (Closed::Replaced, WayOn::Nothing),
+            (Closed::Done, WayOn::Nothing),
+            (Closed::ServerFault("x".into()), WayOn::TryAgain),
+        ] {
+            assert_eq!(closed.way_on(), way, "{closed:?}");
+        }
+    }
+
     #[test]
     fn an_unsettled_pairing_names_its_cause_truly() {
         let said = |why: Closed| PairingFailed::Unsettled(why).to_string();
@@ -1517,5 +1684,163 @@ mod tests {
             .filter(|name| name != RECORD_FILE)
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// Builds the state `kind` in `dir` for the server `server` at `at`,
+    /// whose registry is `layout`; an offer for `device` is open there.
+    fn build(
+        kind: StateKind,
+        dir: &Path,
+        server: PublicKey,
+        at: SocketAddr,
+        layout: &spiegelbild_archive::Layout,
+        device: &str,
+    ) {
+        let record = |pending: bool| {
+            let names = if pending {
+                String::from("pending\n")
+            } else {
+                String::new()
+            };
+            let tail = if pending {
+                ""
+            } else {
+                "person anna\ndevice old\n"
+            };
+            fs::write(
+                dir.join(RECORD_FILE),
+                format!("{names}server {server}\naddress {at}\n{tail}"),
+            )
+            .unwrap();
+        };
+        let cut_key = || {
+            fs::write(dir.join(identity::KEY_FILE), b"half a key").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                dir.join(identity::KEY_FILE),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        };
+        match kind {
+            StateKind::Unpaired => {}
+            StateKind::KeyNeverSent => {
+                Identity::load_or_make(dir).unwrap();
+            }
+            StateKind::Pending => {
+                // The server took the key; the answer was lost.
+                let key = Identity::load_or_make(dir).unwrap().public();
+                let secret = spiegelbild_wire::Secret::new([0x5A; 16]);
+                let now = std::time::SystemTime::now();
+                spiegelbild_server::enrol(
+                    layout,
+                    "anna",
+                    &format!("{device}-earlier"),
+                    &secret,
+                    now,
+                )
+                .unwrap();
+                spiegelbild_server::pair(layout, &secret, &key, now).unwrap();
+                record(true);
+            }
+            StateKind::PendingKeyLost => record(true),
+            StateKind::Paired => {}
+            StateKind::PairedKeyLost => {
+                record(false);
+                cut_key();
+            }
+            StateKind::DamagedRecord => {
+                Identity::load_or_make(dir).unwrap();
+                fs::write(dir.join(RECORD_FILE), b"server nonsense\n").unwrap();
+            }
+            StateKind::DamagedKey => cut_key(),
+        }
+    }
+
+    #[test]
+    fn from_every_state_a_valid_code_of_a_reachable_server_ends_paired() {
+        assert!(
+            StateKind::ALL
+                .iter()
+                .enumerate()
+                .all(|(n, kind)| kind.position() == n)
+        );
+        let root = fresh_dir("pairing-walk").join("archive");
+        let layout = spiegelbild_archive::Layout::open(&root).unwrap();
+        let secrets: Vec<_> = StateKind::ALL
+            .iter()
+            .map(|kind| {
+                let secret = spiegelbild_wire::Secret::new([kind.position() as u8 + 1; 16]);
+                let device = format!("{kind:?}").to_lowercase();
+                spiegelbild_server::enrol(
+                    &layout,
+                    "anna",
+                    &device,
+                    &secret,
+                    std::time::SystemTime::now(),
+                )
+                .unwrap();
+                (secret, device)
+            })
+            .collect();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let server = spiegelbild_server::serve(
+                &root,
+                "127.0.0.1:0".parse().unwrap(),
+                spiegelbild_server::Settings::default(),
+                Arc::new(std::time::SystemTime::now),
+                Arc::new(|_| {}),
+            )
+            .unwrap();
+            let wait = Duration::from_secs(20);
+            for (kind, (secret, device)) in StateKind::ALL.into_iter().zip(&secrets) {
+                let dir = fresh_dir(&format!("pairing-walk-{device}"));
+                let code = PairingCode::new(
+                    secret.clone(),
+                    *server.key().as_bytes(),
+                    vec![server.addr()],
+                )
+                .unwrap()
+                .to_string();
+                build(kind, &dir, server.key(), server.addr(), &layout, device);
+                if kind == StateKind::Paired {
+                    // Paired by a pairing of its own, with its offer.
+                    let paired = tokio::time::timeout(wait, pair(&code, &dir, Settings::default()))
+                        .await
+                        .expect("in time");
+                    assert!(matches!(paired, Ok(Paired::New(_))), "{paired:?}");
+                }
+                let state = State::read(&dir).expect("readable");
+                assert_eq!(state.kind(), kind, "{state:?}");
+                // A valid code of the reachable server.
+                let paired = tokio::time::timeout(wait, pair(&code, &dir, Settings::default()))
+                    .await
+                    .expect("in time");
+                match (kind, &paired) {
+                    (StateKind::Paired, Err(PairingFailed::AlreadyPaired))
+                    | (StateKind::Pending, Ok(Paired::Earlier(_))) => {}
+                    (_, Ok(Paired::New(record))) => {
+                        assert_eq!(record.device(), Some(device.as_str()))
+                    }
+                    other => panic!("{kind:?}: {other:?}"),
+                }
+                assert_eq!(State::read(&dir).unwrap().kind(), StateKind::Paired);
+                let connected = tokio::time::timeout(
+                    wait,
+                    crate::connect_paired(&dir, Arc::new(Nothing), Settings::default()),
+                )
+                .await
+                .expect("in time");
+                let connection = connected.unwrap_or_else(|why| panic!("{kind:?}: {why}"));
+                close_quietly(connection).await;
+            }
+            tokio::time::timeout(wait, server.stop())
+                .await
+                .expect("stopped");
+        });
     }
 }

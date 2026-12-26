@@ -751,7 +751,7 @@ pub enum PairingFailed {
     /// A pending record of an earlier pairing could not be settled: its
     /// server could not be reached, was busy or failed. Nothing was sent
     /// with the code. Why the settling connection failed.
-    Unsettled(Closed),
+    Unsettled(SettleFailed),
     /// Another pairing, settlement or [`forget`] held the device's
     /// directory for longer than [`Settings::wait_for_directory`]; nothing
     /// was done.
@@ -825,34 +825,37 @@ impl fmt::Display for PairingFailed {
                 "This app cannot pair on this phone: {why}. Check that the app may use the \
                  network, then try again."
             ),
-            PairingFailed::Unsettled(Closed::BadRecord) => f.write_str(
-                "An earlier pairing is not settled yet: the pairing kept on this phone names \
-                 no address. Remove the pairing in the app, then pair again with a pairing \
-                 code.",
-            ),
-            // Only `pair` with a code of the pending record's own server
-            // gives it: a code of a server set up anew names another key.
-            PairingFailed::Unsettled(Closed::NotTheServer) => f.write_str(
-                "Something else answers at the server's addresses, so the earlier pairing \
-                 could not be checked. Check that this phone is in the right network, then \
-                 try again.",
-            ),
             PairingFailed::Unsettled(why) => {
                 let cause = match why {
-                    Closed::Busy => "the server was busy when the app asked it",
-                    Closed::ServerFault(_) => "the server had a fault when the app asked it",
-                    Closed::ServerError(_) | Closed::DeviceError(_) => {
-                        "the server and the app did not understand each other"
+                    SettleFailed::NoAddress => {
+                        return f.write_str(
+                            "An earlier pairing is not settled yet: the pairing kept on this \
+                             phone names no address. Remove the pairing in the app, then pair \
+                             again with a pairing code.",
+                        );
                     }
-                    Closed::Lost(_) => "the connection to the server broke off",
-                    Closed::Ended(_) => "the server ended the connection when the app asked it",
-                    Closed::Replaced => {
+                    // Only `pair` with a code of the pending record's own
+                    // server gives it: a code of a server set up anew names
+                    // another key.
+                    SettleFailed::NotTheServer => {
+                        return f.write_str(
+                            "Something else answers at the server's addresses, so the earlier \
+                             pairing could not be checked. Check that this phone is in the \
+                             right network, then try again.",
+                        );
+                    }
+                    SettleFailed::Busy => "the server was busy when the app asked it",
+                    SettleFailed::ServerFault(_) => "the server had a fault when the app asked it",
+                    SettleFailed::Ended(_) => {
+                        "the server ended the connection when the app asked it"
+                    }
+                    SettleFailed::Replaced => {
                         "another connection of this phone took the place of the one that asked"
                     }
-                    Closed::Unworkable(_) => {
+                    SettleFailed::Unworkable(_) => {
                         "the app could not set up a connection to ask the server"
                     }
-                    _ => "the server could not be reached",
+                    SettleFailed::Unreachable(_) => "the server could not be reached",
                 };
                 write!(
                     f,
@@ -974,10 +977,18 @@ impl PairingFailed {
             | PairingFailed::PairingUnderWay => WayOn::TryAgain,
             PairingFailed::Storage(fault) => fault.way_on(),
             PairingFailed::ServerError => WayOn::UpdateApp,
-            PairingFailed::Unsettled(Closed::BadRecord) => WayOn::RemovePairing,
+            PairingFailed::Unsettled(SettleFailed::NoAddress) => WayOn::RemovePairing,
             // The same code would meet the same answer: the network is
             // what to check.
-            PairingFailed::Unsettled(_) => WayOn::TryAgain,
+            PairingFailed::Unsettled(
+                SettleFailed::NotTheServer
+                | SettleFailed::Busy
+                | SettleFailed::Unreachable(_)
+                | SettleFailed::Ended(_)
+                | SettleFailed::Replaced
+                | SettleFailed::ServerFault(_)
+                | SettleFailed::Unworkable(_),
+            ) => WayOn::TryAgain,
         }
     }
 }
@@ -1005,7 +1016,47 @@ pub(crate) enum Settled {
     /// deleted, or the error that kept them.
     NotPaired(io::Result<()>),
     /// Not settled; why the connection failed.
-    Unsettled(Closed),
+    Unsettled(SettleFailed),
+}
+
+/// Why a settling connection failed: exactly the ends a settlement can
+/// meet short of an answer (see [`settle`]). The pending record stays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettleFailed {
+    /// The pending record names no address.
+    NoAddress,
+    /// Something answered at an address and did not prove the server's
+    /// key; no address had the server.
+    NotTheServer,
+    /// The server is busy.
+    Busy,
+    /// No address could be reached; why the last could not.
+    Unreachable(String),
+    /// The server ended the connection before the session, with nothing
+    /// wrong; its reason.
+    Ended(String),
+    /// Another connection of this phone took the settling one's place.
+    Replaced,
+    /// The server failed before the session; its words.
+    ServerFault(String),
+    /// The settings or the transport cannot work; nothing was sent.
+    Unworkable(String),
+}
+
+impl From<SettleFailed> for Closed {
+    /// The same reason, as a connection gives it.
+    fn from(failed: SettleFailed) -> Closed {
+        match failed {
+            SettleFailed::NoAddress => Closed::BadRecord,
+            SettleFailed::NotTheServer => Closed::NotTheServer,
+            SettleFailed::Busy => Closed::Busy,
+            SettleFailed::Unreachable(why) => Closed::Unreachable(why),
+            SettleFailed::Ended(why) => Closed::Ended(why),
+            SettleFailed::Replaced => Closed::Replaced,
+            SettleFailed::ServerFault(why) => Closed::ServerFault(why),
+            SettleFailed::Unworkable(why) => Closed::Unworkable(why),
+        }
+    }
 }
 
 /// Settles the pending record `record` of `dir` with one sync connection
@@ -1044,7 +1095,28 @@ pub(crate) async fn settle(
             Settled::Paired(connection, written)
         }
         Err(Closed::Refused) => Settled::NotPaired(discard(dir)),
-        Err(other) => Settled::Unsettled(other),
+        Err(Closed::BadRecord) => Settled::Unsettled(SettleFailed::NoAddress),
+        Err(Closed::NotTheServer) => Settled::Unsettled(SettleFailed::NotTheServer),
+        Err(Closed::Busy) => Settled::Unsettled(SettleFailed::Busy),
+        Err(Closed::Unreachable(why)) => Settled::Unsettled(SettleFailed::Unreachable(why)),
+        Err(Closed::Ended(why)) => Settled::Unsettled(SettleFailed::Ended(why)),
+        Err(Closed::Replaced) => Settled::Unsettled(SettleFailed::Replaced),
+        Err(Closed::ServerFault(why)) => Settled::Unsettled(SettleFailed::ServerFault(why)),
+        Err(Closed::Unworkable(why)) => Settled::Unsettled(SettleFailed::Unworkable(why)),
+        // `connect_any` gives none of these: `connect` ends before the
+        // session (a lost connection before it is `Unreachable`), and
+        // reads no file.
+        Err(
+            other @ (Closed::Done
+            | Closed::Lost(_)
+            | Closed::ServerError(_)
+            | Closed::DeviceError(_)
+            | Closed::Storage(_)
+            | Closed::NotPaired
+            | Closed::PairingUnderWay
+            | Closed::PairingBroken
+            | Closed::EarlierPairingRefused),
+        ) => unreachable!("a connection before its session gives no {other:?}"),
     }
 }
 
@@ -1714,6 +1786,20 @@ mod tests {
         ]
     }
 
+    /// Every `SettleFailed`, with reasons as above.
+    fn every_settle_failed() -> Vec<SettleFailed> {
+        vec![
+            SettleFailed::NoAddress,
+            SettleFailed::NotTheServer,
+            SettleFailed::Busy,
+            SettleFailed::Unreachable("no answer within 500 ms".into()),
+            SettleFailed::Ended("the server stops".into()),
+            SettleFailed::Replaced,
+            SettleFailed::ServerFault("the server failed before the session began".into()),
+            SettleFailed::Unworkable("a read must take at least one byte".into()),
+        ]
+    }
+
     /// Every `PairingFailed`, with reasons as above.
     fn every_pairing_failed() -> Vec<PairingFailed> {
         let mut all = vec![
@@ -1761,7 +1847,11 @@ mod tests {
             PairingFailed::Unworkable("no socket".into()),
             PairingFailed::PairingUnderWay,
         ];
-        all.extend(every_closed().into_iter().map(PairingFailed::Unsettled));
+        all.extend(
+            every_settle_failed()
+                .into_iter()
+                .map(PairingFailed::Unsettled),
+        );
         all
     }
 
@@ -1845,7 +1935,7 @@ mod tests {
     #[test]
     fn a_bad_record_an_empty_reason_and_a_replaced_connection_say_what_fits_them() {
         // A record that names no address is not helped by waiting.
-        let bad = PairingFailed::Unsettled(Closed::BadRecord).to_string();
+        let bad = PairingFailed::Unsettled(SettleFailed::NoAddress).to_string();
         assert!(!bad.to_lowercase().contains("try again"), "{bad}");
         assert!(bad.contains("Remove the pairing in the app"), "{bad}");
         // No reason, no colon part.
@@ -1877,7 +1967,7 @@ mod tests {
     #[test]
     fn sentences_say_the_step_that_helps_and_no_new_code_where_nothing_was_sent() {
         for failed in [
-            PairingFailed::Unsettled(Closed::BadRecord).to_string(),
+            PairingFailed::Unsettled(SettleFailed::NoAddress).to_string(),
             Closed::BadRecord.to_string(),
         ] {
             assert!(!failed.contains("new pairing code"), "{failed}");
@@ -2038,11 +2128,14 @@ mod tests {
                 PairingFailed::Storage(StorageFault::File(StoredFile::Directory, "x".into())),
                 WayOn::TryAgain,
             ),
-            (PairingFailed::Unsettled(Closed::Busy), WayOn::TryAgain),
+            (
+                PairingFailed::Unsettled(SettleFailed::Busy),
+                WayOn::TryAgain,
+            ),
             // The same code again meets the same answer: the network is
             // what to check.
             (
-                PairingFailed::Unsettled(Closed::NotTheServer),
+                PairingFailed::Unsettled(SettleFailed::NotTheServer),
                 WayOn::TryAgain,
             ),
             (
@@ -2079,11 +2172,11 @@ mod tests {
     #[test]
     fn an_unsettled_pairing_says_once_who_asked() {
         assert_eq!(
-            PairingFailed::Unsettled(Closed::Unworkable("no socket".into())).to_string(),
+            PairingFailed::Unsettled(SettleFailed::Unworkable("no socket".into())).to_string(),
             "An earlier pairing is not settled yet: the app could not set up a connection to \
              ask the server. Check that the server is running, then try again later."
         );
-        for why in every_closed() {
+        for why in every_settle_failed() {
             let sentence = PairingFailed::Unsettled(why.clone()).to_string();
             assert!(
                 sentence.matches("the app").count() <= 1,
@@ -2094,21 +2187,14 @@ mod tests {
 
     #[test]
     fn an_unsettled_pairing_names_its_cause_truly() {
-        let said = |why: Closed| PairingFailed::Unsettled(why).to_string();
-        for (why, cause) in [
-            (
-                Closed::ServerError(spiegelbild_wire::ProtocolError::Truncated),
-                "did not understand each other",
-            ),
-            (
-                Closed::DeviceError("a frame too large".into()),
-                "did not understand each other",
-            ),
-            (Closed::Lost("timed out".into()), "broke off"),
-        ] {
-            let sentence = said(why.clone());
-            assert!(sentence.contains(cause), "{why:?}: {sentence}");
-            assert!(!sentence.contains("could not be reached"), "{sentence}");
+        for why in every_settle_failed() {
+            let sentence = PairingFailed::Unsettled(why.clone()).to_string();
+            let unreachable = matches!(why, SettleFailed::Unreachable(_));
+            assert_eq!(
+                sentence.contains("could not be reached"),
+                unreachable,
+                "{why:?}: {sentence}"
+            );
         }
     }
 
@@ -2118,19 +2204,24 @@ mod tests {
             addresses: Vec::new(),
             ..record(3000)
         };
-        let identity = Identity::load_or_make(&fresh_dir("pairing-no-address")).unwrap();
-        let why = tokio::runtime::Builder::new_current_thread()
+        let dir = fresh_dir("pairing-no-address");
+        let identity = Identity::load_or_make(&dir).unwrap();
+        let settled = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(connect_to(
+            .block_on(settle(
                 &identity,
                 &no_address,
+                &[],
+                &dir,
                 Arc::new(Nothing),
                 Settings::default(),
-            ))
-            .err()
-            .unwrap();
+            ));
+        let Settled::Unsettled(why) = settled else {
+            panic!("settled");
+        };
+        assert_eq!(why, SettleFailed::NoAddress);
         let sentence = PairingFailed::Unsettled(why).to_string();
         assert!(sentence.contains("names no address"), "{sentence}");
     }

@@ -371,7 +371,15 @@ fn refuse(connection: &quinn::Connection) {
 fn path_of(error: &RegistryError) -> Option<PathBuf> {
     match error {
         RegistryError::Io { path, .. } | RegistryError::NoSuchDevice { path } => Some(path.clone()),
-        _ => None,
+        RegistryError::EmptyName { .. }
+        | RegistryError::NotClean { .. }
+        | RegistryError::TooLong { .. }
+        | RegistryError::NameTaken { .. }
+        | RegistryError::OfferOpen { .. }
+        | RegistryError::UnknownDevice { .. }
+        | RegistryError::HasPictures { .. }
+        | RegistryError::Revoked { .. }
+        | RegistryError::NothingToReplace { .. } => None,
     }
 }
 
@@ -388,7 +396,17 @@ fn unreadable_path(error: &RegistryError) -> Option<PathBuf> {
         {
             Some(path.clone())
         }
-        _ => None,
+        // Read, but no device's file; or gone.
+        RegistryError::Io { .. } | RegistryError::NoSuchDevice { .. } => None,
+        RegistryError::EmptyName { .. }
+        | RegistryError::NotClean { .. }
+        | RegistryError::TooLong { .. }
+        | RegistryError::NameTaken { .. }
+        | RegistryError::OfferOpen { .. }
+        | RegistryError::UnknownDevice { .. }
+        | RegistryError::HasPictures { .. }
+        | RegistryError::Revoked { .. }
+        | RegistryError::NothingToReplace { .. } => None,
     }
 }
 

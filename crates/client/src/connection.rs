@@ -494,7 +494,7 @@ pub async fn connect_paired(
                 Settled::NotPaired(Ok(())) => Err(Closed::EarlierPairingRefused),
                 // The key and the record are still there: not told removed.
                 Settled::NotPaired(Err(error)) => Err(unworkable(error)),
-                Settled::Unsettled(why) => Err(why),
+                Settled::Unsettled(why) => Err(why.into()),
             }
         }
     }

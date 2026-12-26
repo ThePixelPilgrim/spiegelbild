@@ -340,7 +340,13 @@ impl State {
         match self {
             State::Beginning { .. } | State::Receiving { .. } | State::Finishing => true,
             State::Leaving { awaiting, .. } => *awaiting != Awaiting::Nothing,
-            _ => false,
+            State::LookingUp
+            | State::Decided
+            | State::Wanted { .. }
+            | State::Queued { .. }
+            | State::Archiving
+            | State::Settled(_)
+            | State::Tomb { .. } => false,
         }
     }
 
@@ -504,7 +510,18 @@ impl ServerSession {
                     },
                 ) => *ended = true,
                 Some(State::Receiving { writing: false, .. }) => self.content_ended(number),
-                _ => {}
+                // Nothing of the stream is left to end.
+                Some(
+                    State::LookingUp
+                    | State::Decided
+                    | State::Wanted { .. }
+                    | State::Finishing
+                    | State::Archiving
+                    | State::Settled(_)
+                    | State::Leaving { .. }
+                    | State::Tomb { .. },
+                )
+                | None => {}
             }
         }
         self.check();
@@ -680,7 +697,23 @@ impl ServerSession {
                 Filed::Failed => self.settle(number, Some(Reason::NotNow)),
             },
             // An outcome that does not fit the state: a driver's mistake.
-            _ => {}
+            // (A tomb and a picture that leaves take every outcome above.)
+            (
+                State::LookingUp
+                | State::Decided
+                | State::Wanted { .. }
+                | State::Queued { .. }
+                | State::Beginning { .. }
+                | State::Receiving { .. }
+                | State::Finishing
+                | State::Archiving
+                | State::Settled(_),
+                Outcome::Found(_)
+                | Outcome::Began(_)
+                | Outcome::Wrote(_)
+                | Outcome::Finished(_)
+                | Outcome::Filed(_),
+            ) => {}
         }
     }
 
@@ -708,7 +741,14 @@ impl ServerSession {
             }
             (true, Message::Offer(offer)) => self.on_offer(offer),
             (true, Message::GivenUp(GivenUp { picture })) => self.on_given_up(picture),
-            _ => self.close(Some(ProtocolError::UnexpectedMessage)),
+            // A Hello again, a message before the Hello, or one only the
+            // server sends.
+            (true, Message::Hello(_))
+            | (false, Message::Offer(_) | Message::GivenUp(_))
+            | (
+                _,
+                Message::Welcome(_) | Message::Want(_) | Message::Receipt(_) | Message::Refusal(_),
+            ) => self.close(Some(ProtocolError::UnexpectedMessage)),
         }
     }
 
@@ -780,7 +820,15 @@ impl ServerSession {
             State::Queued { stream, .. }
             | State::Beginning { stream, .. }
             | State::Receiving { stream, .. } => Some(stream),
-            _ => None,
+            State::LookingUp
+            | State::Decided
+            | State::Wanted { .. }
+            | State::Finishing
+            | State::Archiving
+            | State::Settled(_)
+            | State::Leaving {
+                given_up: false, ..
+            } => None,
         };
         if let Some(stream) = stream {
             self.stop(stream);
@@ -860,7 +908,7 @@ impl ServerSession {
             | Command::Begin { picture, .. }
             | Command::Finish { picture }
             | Command::Archive { picture, .. } => *picture == number,
-            _ => false,
+            Command::LetGo { .. } | Command::StopReading { .. } | Command::End(_) => false,
         }) else {
             return false;
         };
@@ -870,7 +918,14 @@ impl ServerSession {
                 self.commands.push_back(Command::LetGo { picture });
                 self.release_content();
             }
-            _ => {}
+            Some(
+                Command::LookUp { .. }
+                | Command::Archive { .. }
+                | Command::LetGo { .. }
+                | Command::StopReading { .. }
+                | Command::End(_),
+            )
+            | None => {}
         }
         true
     }
@@ -989,7 +1044,15 @@ impl ServerSession {
                 };
                 return self.release_content();
             }
-            _ => return,
+            // No content is held or asked for.
+            State::LookingUp
+            | State::Decided
+            | State::Wanted { .. }
+            | State::Finishing
+            | State::Archiving
+            | State::Settled(_)
+            | State::Leaving { .. }
+            | State::Tomb { .. } => return,
         };
         picture.state = State::Leaving {
             awaiting,
@@ -1030,7 +1093,8 @@ impl ServerSession {
                     (Some(Answer::Send { from }), _) => picture.state = State::Wanted { from },
                     (Some(Answer::Stored), &State::Settled(reason)) => self.emit(number, reason),
                     (Some(Answer::Stored), _) => {}
-                    _ => {
+                    // Busy, or no answer (given up while it was looked up).
+                    (Some(Answer::Busy) | None, _) => {
                         self.pictures.remove(&number);
                         self.unsettled -= 1;
                     }
@@ -1189,7 +1253,13 @@ impl ServerSession {
                 State::Receiving { writing: true, .. } => Awaiting::Write,
                 State::Finishing => Awaiting::Finish,
                 State::Leaving { awaiting, .. } => awaiting,
-                _ => Awaiting::Nothing,
+                State::LookingUp
+                | State::Decided
+                | State::Wanted { .. }
+                | State::Queued { .. }
+                | State::Archiving
+                | State::Settled(_)
+                | State::Tomb { .. } => Awaiting::Nothing,
             };
             if awaiting == Awaiting::Nothing {
                 self.pictures.remove(&number);

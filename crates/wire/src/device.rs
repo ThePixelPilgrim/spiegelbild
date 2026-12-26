@@ -529,7 +529,13 @@ impl DeviceSession {
                     self.end(picture, ending);
                 }
             }
-            _ => self.close(Some(ProtocolError::UnexpectedMessage)),
+            // A Welcome again, a message before the Welcome, or one only
+            // the device sends.
+            (true, Message::Welcome(_))
+            | (false, Message::Want(_) | Message::Receipt(_) | Message::Refusal(_))
+            | (_, Message::Hello(_) | Message::Offer(_) | Message::GivenUp(_)) => {
+                self.close(Some(ProtocolError::UnexpectedMessage))
+            }
         }
     }
 

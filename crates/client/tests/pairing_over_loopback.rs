@@ -13,8 +13,8 @@ use std::time::Duration;
 use common::*;
 use spiegelbild_archive::DeviceId;
 use spiegelbild_client::{
-    Closed, ForgetFailed, Identity, Names, Paired, PairingFailed, Record, Settings, Status, WayOn,
-    connect_paired, forget, pair, status,
+    Closed, ForgetFailed, Identity, Names, Paired, PairingFailed, Record, Settings, SettleFailed,
+    Status, WayOn, connect_paired, forget, pair, status,
 };
 use spiegelbild_transport::{
     ConnectFailed, Connected, DeviceEnd, KeyPair, Protocol, PublicKey, quinn,
@@ -654,7 +654,10 @@ fn a_pending_record_whose_server_cannot_be_reached_stays_and_says_so() {
         .await;
         let failed = paired.err().unwrap();
         assert!(
-            matches!(failed, PairingFailed::Unsettled(Closed::Unreachable(_))),
+            matches!(
+                failed,
+                PairingFailed::Unsettled(SettleFailed::Unreachable(_))
+            ),
             "{failed:?}"
         );
         let sentence = failed.to_string();
@@ -1103,7 +1106,7 @@ fn a_busy_settlement_keeps_the_pending_record() {
         let any = code_of(&test.server().key(), test.server().addr());
         let paired = pairs(&any, &dir).await;
         let failed = paired.err().unwrap();
-        assert_eq!(failed, PairingFailed::Unsettled(Closed::Busy));
+        assert_eq!(failed, PairingFailed::Unsettled(SettleFailed::Busy));
         let sentence = failed.to_string();
         assert!(sentence.contains("busy"), "{sentence}");
         // A server that cannot be reached now is not gone for good: try
@@ -1145,7 +1148,10 @@ fn a_settlement_the_server_fails_keeps_the_pending_record() {
         let paired = pairs(&any, &dir).await;
         let failed = paired.err().unwrap();
         assert!(
-            matches!(failed, PairingFailed::Unsettled(Closed::ServerFault(_))),
+            matches!(
+                failed,
+                PairingFailed::Unsettled(SettleFailed::ServerFault(_))
+            ),
             "{failed:?}"
         );
         assert_eq!(status(&dir), Status::Pending, "kept");
@@ -1198,7 +1204,10 @@ fn a_settlement_against_a_device_file_the_server_cannot_read_keeps_the_key_and_t
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         let failed = paired.err().unwrap();
         assert!(
-            matches!(failed, PairingFailed::Unsettled(Closed::ServerFault(_))),
+            matches!(
+                failed,
+                PairingFailed::Unsettled(SettleFailed::ServerFault(_))
+            ),
             "{failed:?}"
         );
         assert_eq!(status(&dir), Status::Pending, "kept");
@@ -1307,7 +1316,7 @@ fn settling_where_another_server_answers_now_says_so() {
         pending_by_hand(&dir, &old_server, test.server().addr());
         let paired = pairs(&code_of(&old_server, test.server().addr()), &dir).await;
         let failed = paired.err().unwrap();
-        assert_eq!(failed, PairingFailed::Unsettled(Closed::NotTheServer));
+        assert_eq!(failed, PairingFailed::Unsettled(SettleFailed::NotTheServer));
         let sentence = failed.to_string();
         // The same code meets the same answer: no code is offered, the
         // network is what to check.

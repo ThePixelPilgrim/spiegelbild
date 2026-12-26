@@ -33,7 +33,7 @@ use spiegelbild_wire::{
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::identity::Identity;
-use crate::pairing::{Held, Record, Settled, connect_to, discard, has_key, settle};
+use crate::pairing::{Held, KeyLost, Settled, State, connect_to, settle};
 
 /// Where the contents of the pictures are read. Called on a thread that may
 /// block, for one picture at a time per upload. A read that fails or
@@ -395,26 +395,32 @@ pub async fn connect_paired(
     let Some(held) = Held::try_now(dir).map_err(unworkable)? else {
         return Err(Closed::PairingUnderWay);
     };
-    let record = match Record::load(dir) {
-        Ok(Some(record)) => record,
-        Ok(None) => return Err(Closed::NotPaired),
-        Err(error) if error.is_not_a_record() => return Err(Closed::BadRecord),
-        Err(error) => return Err(Closed::Unworkable(error.to_string())),
+    let state = match State::read(dir) {
+        Ok(state) => state,
+        Err(failed) => return Err(Closed::Unworkable(failed.to_string())),
     };
-    if !has_key(dir).map_err(unworkable)? {
-        discard(dir).map_err(unworkable)?;
-        return Err(Closed::NotPaired);
-    }
-    let identity =
-        Identity::load_or_make(dir).map_err(|error| Closed::Unworkable(error.to_string()))?;
-    if !record.is_pending() {
-        drop(held);
-        return connect_to(&identity, &record, source, settings).await;
-    }
-    match settle(&identity, &record, dir, source, settings).await {
-        Settled::Paired(connection, _) => Ok(connection),
-        Settled::NotPaired(_) => Err(Closed::Refused),
-        Settled::Unsettled(why) => Err(why),
+    match state {
+        // No key is made.
+        State::Unpaired | State::KeyNeverSent(_) | State::DamagedKey(_) => Err(Closed::NotPaired),
+        State::DamagedRecord => Err(Closed::BadRecord),
+        // A crash inside `forget`: finished, and not paired.
+        State::PendingKeyLost(KeyLost::Gone) | State::PairedKeyLost(KeyLost::Gone) => {
+            State::discard(dir).map_err(unworkable)?;
+            Err(Closed::NotPaired)
+        }
+        State::PendingKeyLost(KeyLost::Damaged(why))
+        | State::PairedKeyLost(KeyLost::Damaged(why)) => Err(Closed::Unworkable(why)),
+        State::Paired { record, identity } => {
+            drop(held);
+            connect_to(&identity, &record, source, settings).await
+        }
+        State::Pending { record, identity } => {
+            match settle(&identity, &record, &[], dir, source, settings).await {
+                Settled::Paired(connection, _) => Ok(connection),
+                Settled::NotPaired(_) => Err(Closed::Refused),
+                Settled::Unsettled(why) => Err(why),
+            }
+        }
     }
 }
 

@@ -145,6 +145,14 @@ fn any_code() -> String {
     .to_string()
 }
 
+/// A code of the server whose key is `server`, at `at`, with a secret no
+/// offer has: a code from the server an earlier pairing was with.
+fn code_of(server: &PublicKey, at: SocketAddr) -> String {
+    PairingCode::new(Secret::new([0xEE; 16]), *server.as_bytes(), vec![at])
+        .unwrap()
+        .to_string()
+}
+
 /// Leaves the device in `dir` paired on the server and not on the phone:
 /// the look-up waits on the registry's lock past the deadline, then pairs.
 async fn answer_lost(test: &Test, secret: &Secret, dir: &Path) {
@@ -500,7 +508,8 @@ fn at_most_four_pairings_at_once_and_one_more_is_busy() {
 }
 
 #[test]
-fn an_answer_lost_is_settled_by_the_next_pairing_with_any_code_and_the_device_syncs() {
+fn an_answer_lost_is_settled_by_the_next_pairing_with_any_code_of_its_server_and_the_device_syncs()
+{
     run(async {
         let mut test = Test::new("pairing-lost-then-pair");
         let secret = test.offer("anna", "phone");
@@ -511,7 +520,8 @@ fn an_answer_lost_is_settled_by_the_next_pairing_with_any_code_and_the_device_sy
         let dir = test.phone_dir("phone");
         answer_lost(&test, &secret, &dir).await;
         let handed = test.server().pairings();
-        let record = settles(&any_code(), &dir).await;
+        let any = code_of(&test.server().key(), test.server().addr());
+        let record = settles(&any, &dir).await;
         assert!(!record.is_pending());
         assert_eq!((record.person(), record.device()), (None, None));
         assert_eq!(record.server(), test.server().key());
@@ -585,7 +595,8 @@ fn a_crash_between_paired_and_the_record_is_settled_the_same_way() {
         spiegelbild_server::pair(&test.layout, &secret, &key, now).unwrap();
         test.serve();
         pending_by_hand(&dir, &test.server().key(), test.server().addr());
-        let record = settles(&any_code(), &dir).await;
+        let any = code_of(&test.server().key(), test.server().addr());
+        let record = settles(&any, &dir).await;
         assert!(!record.is_pending());
         assert_eq!(test.server().pairings(), 0, "no look-up");
         syncs(&test, &dir, 23, &DeviceId::new("anna", "phone")).await;
@@ -603,7 +614,11 @@ fn a_pending_record_whose_server_cannot_be_reached_stays_and_says_so() {
             connect_within: Duration::from_millis(500),
             ..Settings::default()
         };
-        let paired = within("the pairing", pair(&any_code(), &dir, settings)).await;
+        let paired = within(
+            "the pairing",
+            pair(&code_of(&key, silent_address()), &dir, settings),
+        )
+        .await;
         let failed = paired.err().unwrap();
         assert!(
             matches!(failed, PairingFailed::Unsettled(Closed::Unreachable(_))),
@@ -612,7 +627,10 @@ fn a_pending_record_whose_server_cannot_be_reached_stays_and_says_so() {
         let sentence = failed.to_string();
         assert!(sentence.contains("not settled"), "{sentence}");
         assert!(sentence.contains("could not be reached"), "{sentence}");
-        assert!(sentence.contains("remove the pairing"), "{sentence}");
+        // A server that cannot be reached now is not gone for good: try
+        // again, or check it; a code of another server pairs at once.
+        assert!(sentence.contains("try again"), "{sentence}");
+        assert!(!sentence.contains("gone for good"), "{sentence}");
         assert!(Record::load(&dir).unwrap().unwrap().is_pending());
     });
 }
@@ -1046,12 +1064,16 @@ fn a_busy_settlement_keeps_the_pending_record() {
         // Another device holds the one place.
         let holding = test.connect(&other, Files::new(&[])).await;
         pending_by_hand(&dir, &test.server().key(), test.server().addr());
-        let paired = pairs(&any_code(), &dir).await;
+        let any = code_of(&test.server().key(), test.server().addr());
+        let paired = pairs(&any, &dir).await;
         let failed = paired.err().unwrap();
         assert_eq!(failed, PairingFailed::Unsettled(Closed::Busy));
         let sentence = failed.to_string();
         assert!(sentence.contains("busy"), "{sentence}");
-        assert!(sentence.contains("remove the pairing"), "{sentence}");
+        // A server that cannot be reached now is not gone for good: try
+        // again, or check it; a code of another server pairs at once.
+        assert!(sentence.contains("try again"), "{sentence}");
+        assert!(!sentence.contains("gone for good"), "{sentence}");
         assert!(Record::load(&dir).unwrap().unwrap().is_pending(), "kept");
         assert_eq!(key_in(&dir), Some(key), "kept");
         close(holding).await;
@@ -1083,7 +1105,8 @@ fn a_settlement_the_server_fails_keeps_the_pending_record() {
             }
         }
         pending_by_hand(&dir, &test.server().key(), test.server().addr());
-        let paired = pairs(&any_code(), &dir).await;
+        let any = code_of(&test.server().key(), test.server().addr());
+        let paired = pairs(&any, &dir).await;
         let failed = paired.err().unwrap();
         assert!(
             matches!(failed, PairingFailed::Unsettled(Closed::ServerFault(_))),
@@ -1134,7 +1157,8 @@ fn a_settlement_against_a_device_file_the_server_cannot_read_keeps_the_key_and_t
             connect_within: Duration::from_millis(500),
             ..Settings::default()
         };
-        let paired = within("the pairing", pair(&any_code(), &dir, settings)).await;
+        let any = code_of(&test.server().key(), test.server().addr());
+        let paired = within("the pairing", pair(&any, &dir, settings)).await;
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         let failed = paired.err().unwrap();
         assert!(
@@ -1245,7 +1269,7 @@ fn settling_where_another_server_answers_now_says_so() {
         let dir = test.phone_dir("phone");
         let old_server = KeyPair::generate().unwrap().public();
         pending_by_hand(&dir, &old_server, test.server().addr());
-        let paired = pairs(&any_code(), &dir).await;
+        let paired = pairs(&code_of(&old_server, test.server().addr()), &dir).await;
         let failed = paired.err().unwrap();
         assert_eq!(failed, PairingFailed::Unsettled(Closed::NotTheServer));
         let sentence = failed.to_string();
@@ -1566,6 +1590,70 @@ fn a_pending_phone_whose_device_file_the_server_never_could_read_keeps_its_key_a
         let why = other.err();
         assert!(matches!(why, Some(Closed::ServerFault(_))), "{why:?}");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_pending_record_of_a_server_that_does_not_answer_does_not_block_a_code_of_another_server() {
+    run(async {
+        let mut test = Test::new("pairing-pending-other-server");
+        let secret = test.offer("anna", "phone");
+        test.serve();
+        let dir = test.phone_dir("phone");
+        let old_server = KeyPair::generate().unwrap().public();
+        pending_by_hand(&dir, &old_server, silent_address());
+        let sent = key_in(&dir).unwrap();
+        // Settling at the silent address would take this long.
+        let settings = Settings {
+            connect_within: Duration::from_secs(10),
+            ..Settings::default()
+        };
+        let started = std::time::Instant::now();
+        let paired = within("the pairing", pair(&test.code(&secret), &dir, settings)).await;
+        let took = started.elapsed();
+        let Ok(Paired::New(record)) = paired else {
+            panic!("not paired with the new code: {paired:?}");
+        };
+        assert!(took < settings.connect_within, "waited {took:?}");
+        assert_eq!(record.device(), Some("phone"));
+        assert_ne!(key_in(&dir), Some(sent), "a new key");
+        syncs(&test, &dir, 50, &DeviceId::new("anna", "phone")).await;
+        test.stop().await;
+    });
+}
+
+#[test]
+fn a_pending_record_whose_server_moved_is_settled_at_the_address_of_a_new_code_of_it() {
+    run(async {
+        let mut test = Test::new("pairing-pending-server-moved");
+        let secret = test.offer("anna", "phone");
+        test.serve_with(spiegelbild_server::Settings {
+            pairing_within: Duration::from_secs(2),
+            ..Default::default()
+        });
+        let dir = test.phone_dir("phone");
+        answer_lost(&test, &secret, &dir).await;
+        // The record's address no longer answers: the server moved.
+        let gone = silent_address();
+        fs::write(
+            dir.join("pairing"),
+            format!("pending\nserver {}\naddress {gone}\n", test.server().key()),
+        )
+        .unwrap();
+        let again = test.offer("anna", "tablet");
+        let settings = Settings {
+            connect_within: Duration::from_secs(5),
+            ..Settings::default()
+        };
+        let paired = within("the pairing", pair(&test.code(&again), &dir, settings)).await;
+        let Ok(Paired::Earlier(record)) = paired else {
+            panic!("the earlier pairing not settled: {paired:?}");
+        };
+        assert!(!record.is_pending());
+        assert_eq!(record.addresses(), [test.server().addr()], "what worked");
+        assert_eq!(Record::load(&dir).unwrap().unwrap(), record);
+        syncs(&test, &dir, 51, &DeviceId::new("anna", "phone")).await;
         test.stop().await;
     });
 }

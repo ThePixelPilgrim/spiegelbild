@@ -41,11 +41,17 @@
 //!   removed too when it is next read.
 //! - [`pair`] and [`connect_paired`](crate::connect_paired), finding a
 //!   pending record, first try one sync connection with its key at its
-//!   addresses. Admitted: the server did pair this key, and the record
-//!   becomes a full one without names (the server's operator knows them).
-//!   Refused as not paired: the pending record and its key are deleted,
-//!   and `pair` goes on with the code it was given, under a new key.
-//!   Anything else leaves it pending ([`PairingFailed::Unsettled`]). The
+//!   addresses (`pair`: when the code names the record's server, at the
+//!   code's addresses first, then the record's; the server may have moved).
+//!   Admitted: the server did pair this key, and the record becomes a full
+//!   one without names (the server's operator knows them), with the
+//!   addresses among which one worked. Refused as not paired: the pending
+//!   record and its key are deleted, and `pair` goes on with the code it
+//!   was given, under a new key. Anything else leaves it pending
+//!   ([`PairingFailed::Unsettled`]). A code that names another server is
+//!   the person's word for that server: `pair` deletes the pending record
+//!   and its key without asking the old server and pairs with the code,
+//!   under a new key. The
 //!   settling connection is a sync connection like any other: on the
 //!   server it counts as the device's one connection, and an older one of
 //!   the same device is closed.
@@ -366,11 +372,6 @@ impl Held {
     }
 }
 
-/// Whether the device's key is in `dir`.
-pub(crate) fn has_key(dir: &Path) -> io::Result<bool> {
-    dir.join(identity::KEY_FILE).try_exists()
-}
-
 /// Forgets the pairing kept in `dir`: the key first, then the record,
 /// pending or full, each flushed, and the part files their writers left.
 /// The phone then pairs anew with a new key, with another archive or with
@@ -385,7 +386,22 @@ pub async fn forget(dir: &Path) -> io::Result<()> {
         return Ok(());
     }
     let _held = Held::wait(dir).await?;
-    discard(dir)
+    // A record or key that cannot be read is removed all the same.
+    let Ok(state) = State::read(dir) else {
+        return State::discard(dir).map(drop);
+    };
+    // Every state goes to unpaired; in the unpaired one, the part files
+    // a writer left are removed.
+    match state {
+        State::Unpaired
+        | State::KeyNeverSent(_)
+        | State::Pending { .. }
+        | State::PendingKeyLost(_)
+        | State::Paired { .. }
+        | State::PairedKeyLost(_)
+        | State::DamagedRecord
+        | State::DamagedKey(_) => State::discard(dir).map(drop),
+    }
 }
 
 /// [`forget`], by a caller that holds the directory.
@@ -550,8 +566,7 @@ impl fmt::Display for PairingFailed {
                 write!(
                     f,
                     "An earlier pairing is not settled yet: {cause} when the app asked it. \
-                     Try again later. If that server is gone for good, remove the pairing in \
-                     the app and pair again with a new pairing code."
+                     Check that the server is running, then try again later."
                 )
             }
             PairingFailed::BadKey(_) => f.write_str(
@@ -596,18 +611,37 @@ pub(crate) enum Settled {
 }
 
 /// Settles the pending record `record` of `dir` with one sync connection
-/// with its key at its addresses. Refused, the key went out in a request
-/// the server did not confirm: it is deleted with the record.
+/// with its key: at the addresses `also` (those of a new code of the same
+/// server, which may have moved), IPv6 first, and then at the record's
+/// own that `also` does not name. Admitted at one of `also` that the
+/// record does not name, the full record keeps the addresses of `also`;
+/// else its own. Refused, the key went out in a request the server did
+/// not confirm: it is deleted with the record.
 pub(crate) async fn settle(
     identity: &Identity,
     record: &Record,
+    also: &[SocketAddr],
     dir: &Path,
     source: Arc<dyn Source>,
     settings: Settings,
 ) -> Settled {
-    match connect_to(identity, record, source, settings).await {
-        Ok(connection) => {
-            let settled = record.settled();
+    let also = ipv6_first(also);
+    let mut addresses = also.clone();
+    addresses.extend(
+        ipv6_first(record.addresses())
+            .into_iter()
+            .filter(|at| !also.contains(at)),
+    );
+    match connect_any(identity, record.server(), &addresses, source, settings).await {
+        Ok((connection, at)) => {
+            let settled = if record.addresses().contains(&at) {
+                record.settled()
+            } else {
+                Record {
+                    addresses: also,
+                    ..record.settled()
+                }
+            };
             let written = settled.write(dir).map(|()| settled);
             Settled::Paired(connection, written)
         }
@@ -625,13 +659,30 @@ pub(crate) async fn connect_to(
     source: Arc<dyn Source>,
     settings: Settings,
 ) -> Result<Connection, Closed> {
+    let addresses = ipv6_first(record.addresses());
+    connect_any(identity, record.server(), &addresses, source, settings)
+        .await
+        .map(|(connection, _)| connection)
+}
+
+/// Connects to the server `server` at `addresses`, in their order, one
+/// after another; the connection and the address that gave it. The next
+/// is tried when one cannot be reached or did not prove the server's key;
+/// any other answer stands.
+async fn connect_any(
+    identity: &Identity,
+    server: PublicKey,
+    addresses: &[SocketAddr],
+    source: Arc<dyn Source>,
+    settings: Settings,
+) -> Result<(Connection, SocketAddr), Closed> {
     let mut unreachable = None;
     let mut not_the_server = None;
-    for at in ipv6_first(record.addresses()) {
-        match connect(identity, record.server(), at, source.clone(), settings).await {
+    for &at in addresses {
+        match connect(identity, server, at, source.clone(), settings).await {
             Err(Closed::NotTheServer) => not_the_server = Some(Closed::NotTheServer),
             Err(why @ Closed::Unreachable(_)) => unreachable = Some(why),
-            other => return other,
+            other => return other.map(|connection| (connection, at)),
         }
     }
     // A record that names no address is no pairing record.
@@ -690,51 +741,163 @@ pub async fn pair(code: &str, dir: &Path, settings: Settings) -> Result<Paired, 
     pair_held(code, dir, settings).await
 }
 
-/// The key of `dir`, loaded or made; one that cannot be used is
-/// [`PairingFailed::BadKey`].
-fn identity_of(dir: &Path) -> Result<Identity, PairingFailed> {
-    Identity::load_or_make(dir).map_err(|error| match error {
-        KeyError::OthersCanRead { .. } | KeyError::NotAKey { .. } => {
-            PairingFailed::BadKey(error.to_string())
-        }
-        // A key file the app may not read; a directory it may not write
-        // is storage.
-        KeyError::Io { ref error, .. }
-            if error.kind() == io::ErrorKind::PermissionDenied && has_key(dir).unwrap_or(false) =>
-        {
-            PairingFailed::BadKey(error.to_string())
-        }
-        other => PairingFailed::Storage(other.to_string()),
-    })
-}
-
-/// [`pair`], by a caller that holds `dir`.
+/// [`pair`], by a caller that holds `dir`: one move after another from
+/// the state the directory is in, until the pairing is done or failed.
 async fn pair_held(
     code: PairingCode,
     dir: &Path,
     settings: Settings,
 ) -> Result<Paired, PairingFailed> {
     let storage = |error: io::Error| PairingFailed::Storage(error.to_string());
-    match Record::load(dir) {
-        Ok(None) => {}
-        // A record whose key is gone: a crash inside `forget`.
-        Ok(Some(_)) if !has_key(dir).map_err(storage)? => discard(dir).map_err(storage)?,
-        Ok(Some(record)) if record.is_pending() => {
-            let identity = identity_of(dir)?;
-            match settle(&identity, &record, dir, Arc::new(Nothing), settings).await {
-                Settled::Paired(connection, written) => {
-                    close_quietly(connection).await;
-                    return written.map(Paired::Earlier).map_err(storage);
+    let server = PublicKey::from_bytes(*code.server_key());
+    let mut state = State::read(dir)?;
+    loop {
+        state = match state {
+            State::Unpaired => State::make_key(dir)?,
+            State::KeyNeverSent(identity) => return request(identity, &code, dir, settings).await,
+            // An earlier pairing with the code's server: settled first, at
+            // the record's addresses and the code's.
+            State::Pending { record, identity } if record.server() == server => {
+                match settle(
+                    &identity,
+                    &record,
+                    code.addresses(),
+                    dir,
+                    Arc::new(Nothing),
+                    settings,
+                )
+                .await
+                {
+                    Settled::Paired(connection, written) => {
+                        close_quietly(connection).await;
+                        return written.map(Paired::Earlier).map_err(storage);
+                    }
+                    Settled::NotPaired(forgotten) => {
+                        forgotten.map_err(storage)?;
+                        State::Unpaired
+                    }
+                    Settled::Unsettled(why) => return Err(PairingFailed::Unsettled(why)),
                 }
-                Settled::NotPaired(forgotten) => forgotten.map_err(storage)?,
-                Settled::Unsettled(why) => return Err(PairingFailed::Unsettled(why)),
             }
-        }
-        Ok(Some(_)) => return Err(PairingFailed::AlreadyPaired),
-        Err(error) if error.is_not_a_record() => return Err(PairingFailed::BadRecord),
-        Err(error) => return Err(PairingFailed::Storage(error.to_string())),
+            // An earlier pairing with another server: the code names the
+            // server the person wants now. The key went out, so it goes
+            // with the record, and the code pairs under a new key.
+            State::Pending { .. } => State::discard(dir).map_err(storage)?,
+            // A crash inside `forget`.
+            State::PendingKeyLost(KeyLost::Gone) | State::PairedKeyLost(KeyLost::Gone) => {
+                State::discard(dir).map_err(storage)?
+            }
+            State::PendingKeyLost(KeyLost::Damaged(why)) | State::DamagedKey(why) => {
+                return Err(PairingFailed::BadKey(why));
+            }
+            State::Paired { .. } | State::PairedKeyLost(KeyLost::Damaged(_)) => {
+                return Err(PairingFailed::AlreadyPaired);
+            }
+            State::DamagedRecord => return Err(PairingFailed::BadRecord),
+        };
     }
-    let identity = identity_of(dir)?;
+}
+
+/// What a key that is not there to be used is.
+#[derive(Debug)]
+pub(crate) enum KeyLost {
+    /// There is no key file.
+    Gone,
+    /// The key file does not hold a whole key, others than the app may
+    /// read it, or the app may not read it; why.
+    Damaged(String),
+}
+
+/// The state the device's directory is in, as its files say: every state
+/// a pairing, interrupted anywhere, can leave. Read in one place
+/// ([`State::read`]); [`pair`], [`connect_paired`](crate::connect_paired)
+/// and [`forget`] decide by it.
+#[derive(Debug)]
+pub(crate) enum State {
+    /// No key and no record: never paired.
+    Unpaired,
+    /// A key and no record: the key never went out in a request.
+    KeyNeverSent(Identity),
+    /// A pending record and its key: the request may have reached the
+    /// server, and no answer was heard.
+    Pending { record: Record, identity: Identity },
+    /// A pending record whose key is gone or cannot be used.
+    PendingKeyLost(KeyLost),
+    /// A full record and a good key.
+    Paired { record: Record, identity: Identity },
+    /// A full record whose key is gone or cannot be used.
+    PairedKeyLost(KeyLost),
+    /// A file in the record's place that is no pairing record.
+    DamagedRecord,
+    /// No record, and a key that cannot be used; why.
+    DamagedKey(String),
+}
+
+impl State {
+    /// The state of `dir`, read without changing anything. A record or a
+    /// key that cannot be read for an error of input or output is an
+    /// error, never a state.
+    pub(crate) fn read(dir: &Path) -> Result<State, PairingFailed> {
+        let record = match Record::load(dir) {
+            Ok(record) => record,
+            Err(error) if error.is_not_a_record() => return Ok(State::DamagedRecord),
+            Err(error) => return Err(PairingFailed::Storage(error.to_string())),
+        };
+        let key = match Identity::load(dir) {
+            Ok(identity) => Ok(identity),
+            Err(KeyError::Io { error, .. }) if error.kind() == io::ErrorKind::NotFound => {
+                Err(KeyLost::Gone)
+            }
+            Err(error @ (KeyError::OthersCanRead { .. } | KeyError::NotAKey { .. })) => {
+                Err(KeyLost::Damaged(error.to_string()))
+            }
+            Err(KeyError::Io { ref error, .. })
+                if error.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                Err(KeyLost::Damaged(error.to_string()))
+            }
+            Err(error) => return Err(PairingFailed::Storage(error.to_string())),
+        };
+        Ok(match (record, key) {
+            (None, Err(KeyLost::Gone)) => State::Unpaired,
+            (None, Ok(identity)) => State::KeyNeverSent(identity),
+            (None, Err(KeyLost::Damaged(why))) => State::DamagedKey(why),
+            (Some(record), Ok(identity)) if record.is_pending() => {
+                State::Pending { record, identity }
+            }
+            (Some(record), Ok(identity)) => State::Paired { record, identity },
+            (Some(record), Err(lost)) if record.is_pending() => State::PendingKeyLost(lost),
+            (Some(_), Err(lost)) => State::PairedKeyLost(lost),
+        })
+    }
+
+    /// From any state to [`State::Unpaired`]: the key, then the record,
+    /// each flushed (see [`discard`]).
+    pub(crate) fn discard(dir: &Path) -> io::Result<State> {
+        discard(dir)?;
+        Ok(State::Unpaired)
+    }
+
+    /// From [`State::Unpaired`] to [`State::KeyNeverSent`]: a key is made.
+    fn make_key(dir: &Path) -> Result<State, PairingFailed> {
+        Identity::load_or_make(dir)
+            .map(State::KeyNeverSent)
+            .map_err(|error| PairingFailed::Storage(error.to_string()))
+    }
+}
+
+/// From [`State::KeyNeverSent`]: the pairing with `code`, under the key
+/// `identity`. A pending record is written before anything is sent; the
+/// move ends paired, unpaired with the key kept (nothing sent),
+/// [`State::Unpaired`] (the key went out and the server said no), or
+/// pending.
+async fn request(
+    identity: Identity,
+    code: &PairingCode,
+    dir: &Path,
+    settings: Settings,
+) -> Result<Paired, PairingFailed> {
+    let storage = |error: io::Error| PairingFailed::Storage(error.to_string());
     let server = PublicKey::from_bytes(*code.server_key());
     let end = DeviceEnd::new(identity.keys(), server, Protocol::Pairing)
         .map_err(|error| PairingFailed::Unworkable(error.to_string()))?;
@@ -749,7 +912,7 @@ async fn pair_held(
     pending.write(dir).map_err(storage)?;
     let mut somebody_else = false;
     for &at in &addresses {
-        match attempt(&end, &code, at, settings).await {
+        match attempt(&end, code, at, settings).await {
             Attempt::NoAnswer => {}
             Attempt::NotTheServer => somebody_else = true,
             Attempt::Answered { sent, result } => {

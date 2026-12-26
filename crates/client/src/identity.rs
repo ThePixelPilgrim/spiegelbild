@@ -31,6 +31,12 @@ impl Identity {
         Ok(Identity { keys })
     }
 
+    /// The device's key in `dir`, if it is there; none is made.
+    pub(crate) fn load(dir: &Path) -> Result<Identity, KeyError> {
+        let keys = KeyPair::load(&dir.join(KEY_FILE))?;
+        Ok(Identity { keys })
+    }
+
     /// The public key the server pairs.
     pub fn public(&self) -> PublicKey {
         self.keys.public()

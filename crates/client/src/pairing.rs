@@ -617,14 +617,9 @@ pub enum PairingFailed {
     /// server could not be reached, was busy or failed. Nothing was sent
     /// with the code. Why the settling connection failed.
     Unsettled(Closed),
-    /// The record on the phone is no pairing record.
-    BadRecord,
     /// Another pairing, settlement or `forget` held the device's directory
     /// for longer than [`Settings::wait_for_directory`]; nothing was done.
     PairingUnderWay,
-    /// The key kept on the phone cannot be used: it does not hold a whole
-    /// key, others than the app may read it, or the app may not read it.
-    BadKey(String),
 }
 
 impl fmt::Display for PairingFailed {
@@ -725,18 +720,10 @@ impl fmt::Display for PairingFailed {
                      Check that the server is running, then try again later."
                 )
             }
-            PairingFailed::BadKey(_) => f.write_str(
-                "The key this app keeps on the phone is damaged, or open to other apps, so it \
-                 is not used. Pair again with a pairing code: the app then makes a new key.",
-            ),
             PairingFailed::PairingUnderWay => f.write_str(
                 "Another part of the app is still busy with the pairing of this phone, so \
                  nothing was done. Try again in a moment; close the app and open it again if \
                  this stays so.",
-            ),
-            PairingFailed::BadRecord => f.write_str(
-                "The pairing kept on this phone cannot be read. Pair again with a pairing \
-                 code: the app then replaces it.",
             ),
         }
     }
@@ -786,7 +773,6 @@ impl PairingFailed {
             // The same code would meet the same answer: the network is
             // what to check.
             PairingFailed::Unsettled(_) => WayOn::TryAgain,
-            PairingFailed::BadRecord | PairingFailed::BadKey(_) => WayOn::PairingCode,
         }
     }
 }
@@ -1511,8 +1497,6 @@ mod tests {
                 "Input/output error (os error 5)".into(),
             )),
             PairingFailed::Unworkable("no socket".into()),
-            PairingFailed::BadRecord,
-            PairingFailed::BadKey("the key file holds 3 bytes".into()),
             PairingFailed::PairingUnderWay,
         ];
         all.extend(every_closed().into_iter().map(PairingFailed::Unsettled));
@@ -1612,8 +1596,6 @@ mod tests {
     #[test]
     fn sentences_say_the_step_that_helps_and_no_new_code_where_nothing_was_sent() {
         for failed in [
-            PairingFailed::BadKey("the key file holds 3 bytes".into()).to_string(),
-            PairingFailed::BadRecord.to_string(),
             PairingFailed::Unsettled(Closed::BadRecord).to_string(),
             Closed::BadRecord.to_string(),
         ] {
@@ -1711,7 +1693,6 @@ mod tests {
             (PairingFailed::AlreadyPaired, WayOn::RemovePairing),
             (PairingFailed::NoSuchOffer, WayOn::AskOperator),
             (PairingFailed::Unreachable, WayOn::TryAgain),
-            (PairingFailed::BadRecord, WayOn::PairingCode),
             (PairingFailed::PairingUnderWay, WayOn::TryAgain),
             (
                 PairingFailed::Storage(StorageFault::Unreadable(KeptFile::Record, "x".into())),
@@ -1742,6 +1723,7 @@ mod tests {
         for (closed, way) in [
             (Closed::Refused, WayOn::AskOperator),
             (Closed::NotPaired, WayOn::PairingCode),
+            (Closed::BadRecord, WayOn::PairingCode),
             (Closed::PairingBroken, WayOn::PairingCode),
             (Closed::EarlierPairingRefused, WayOn::PairingCode),
             (Closed::Replaced, WayOn::Nothing),

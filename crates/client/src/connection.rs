@@ -89,19 +89,19 @@ impl Default for Settings {
 impl Settings {
     /// Settings with which the session cannot work are refused before
     /// anything is sent.
-    fn check(&self) -> Result<(), Closed> {
+    fn check(&self) -> Result<(), NotConnected> {
         if self.waiting == 0 {
-            return Err(Closed::Unworkable(
+            return Err(NotConnected::Unworkable(
                 "at least one picture must be able to wait".into(),
             ));
         }
         if self.read == 0 {
-            return Err(Closed::Unworkable(
+            return Err(NotConnected::Unworkable(
                 "a read must take at least one byte".into(),
             ));
         }
         if !self.limits.workable() {
-            return Err(Closed::Unworkable(
+            return Err(NotConnected::Unworkable(
                 "the limits of the settings cannot work together".into(),
             ));
         }
@@ -376,19 +376,69 @@ pub async fn connect(
     source: Arc<dyn Source>,
     settings: Settings,
 ) -> Result<Connection, Closed> {
+    connect_at(identity, server, at, source, settings)
+        .await
+        .map_err(Closed::from)
+}
+
+/// Why one attempt to connect at one address had no connection: exactly
+/// the ends an attempt can have, all before the session begins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotConnected {
+    /// The server does not know or no longer accepts the device's key.
+    Refused,
+    /// Something answered and did not prove the server's key.
+    NotTheServer,
+    /// The server is busy.
+    Busy,
+    /// No answer, or the connection broke off before the session; why.
+    Unreachable(String),
+    /// The server ended the connection before the session; its reason.
+    Ended(String),
+    /// Another connection of this device took this one's place.
+    Replaced,
+    /// The server failed before the session; its words.
+    ServerFault(String),
+    /// The settings or the transport cannot work; nothing was sent.
+    Unworkable(String),
+}
+
+impl From<NotConnected> for Closed {
+    fn from(not: NotConnected) -> Closed {
+        match not {
+            NotConnected::Refused => Closed::Refused,
+            NotConnected::NotTheServer => Closed::NotTheServer,
+            NotConnected::Busy => Closed::Busy,
+            NotConnected::Unreachable(why) => Closed::Unreachable(why),
+            NotConnected::Ended(why) => Closed::Ended(why),
+            NotConnected::Replaced => Closed::Replaced,
+            NotConnected::ServerFault(why) => Closed::ServerFault(why),
+            NotConnected::Unworkable(why) => Closed::Unworkable(why),
+        }
+    }
+}
+
+/// [`connect`], with the ends an attempt can have.
+pub(crate) async fn connect_at(
+    identity: &Identity,
+    server: PublicKey,
+    at: SocketAddr,
+    source: Arc<dyn Source>,
+    settings: Settings,
+) -> Result<Connection, NotConnected> {
     settings.check()?;
     let end = DeviceEnd::new(identity.keys(), server, Protocol::Sync)
-        .map_err(|error| Closed::Unworkable(error.to_string()))?;
+        .map_err(|error| NotConnected::Unworkable(error.to_string()))?;
     let unspecified = match at.ip() {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
     let endpoint = quinn::Endpoint::client(SocketAddr::new(unspecified, 0))
-        .map_err(|error| Closed::Unreachable(format!("no socket: {error}")))?;
+        .map_err(|error| NotConnected::Unreachable(format!("no socket: {error}")))?;
     let within = settings.connect_within;
     let connected = match tokio::time::timeout(within, end.connect(&endpoint, at)).await {
         Err(_) => {
-            return Err(Closed::Unreachable(format!(
+            return Err(NotConnected::Unreachable(format!(
                 "no answer within {} ms",
                 within.as_millis()
             )));
@@ -528,17 +578,17 @@ impl Connection {
 }
 
 /// Why a connection was not had, from the transport's failure.
-pub(crate) fn connect_failed(failed: ConnectFailed) -> Closed {
+pub(crate) fn connect_failed(failed: ConnectFailed) -> NotConnected {
     match failed {
-        ConnectFailed::Refused => Closed::Refused,
-        ConnectFailed::NotTheServer => Closed::NotTheServer,
-        ConnectFailed::Busy => Closed::Busy,
+        ConnectFailed::Refused => NotConnected::Refused,
+        ConnectFailed::NotTheServer => NotConnected::NotTheServer,
+        ConnectFailed::Busy => NotConnected::Busy,
         ConnectFailed::ServerFault => {
-            Closed::ServerFault("the server failed before the session began".into())
+            NotConnected::ServerFault("the server failed before the session began".into())
         }
-        ConnectFailed::Replaced => Closed::Replaced,
-        ConnectFailed::Ended(why) => Closed::Ended(why),
-        ConnectFailed::Lost(why) => Closed::Unreachable(why),
+        ConnectFailed::Replaced => NotConnected::Replaced,
+        ConnectFailed::Ended(why) => NotConnected::Ended(why),
+        ConnectFailed::Lost(why) => NotConnected::Unreachable(why),
     }
 }
 

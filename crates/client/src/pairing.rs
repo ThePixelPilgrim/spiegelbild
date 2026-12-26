@@ -103,7 +103,7 @@ use spiegelbild_transport::quinn::{self, ConnectionError, ReadError, VarInt};
 use spiegelbild_transport::{ConnectFailed, DeviceEnd, KeyError, Protocol, PublicKey};
 use spiegelbild_wire::{CodeError, DevicePairing, Handle, PairingCode, PairingOutcome, close};
 
-use crate::connection::{Closed, Connection, Event, Settings, Source, connect};
+use crate::connection::{Closed, Connection, Event, NotConnected, Settings, Source, connect_at};
 use crate::identity::{self, Identity};
 
 /// The name of the pairing record in the device's directory.
@@ -1095,7 +1095,10 @@ pub(crate) async fn settle(
             .into_iter()
             .filter(|at| !also.contains(at)),
     );
-    match connect_any(identity, record.server(), &addresses, source, settings).await {
+    let Some((&first, rest)) = addresses.split_first() else {
+        return Settled::Unsettled(SettleFailed::NoAddress);
+    };
+    match connect_any(identity, record.server(), first, rest, source, settings).await {
         Ok((connection, at)) => {
             let settled = if record.addresses().contains(&at) {
                 record.settled()
@@ -1108,29 +1111,14 @@ pub(crate) async fn settle(
             let written = settled.write(dir).map(|()| settled);
             Settled::Paired(connection, written)
         }
-        Err(Closed::Refused) => Settled::NotPaired(discard(dir)),
-        Err(Closed::BadRecord) => Settled::Unsettled(SettleFailed::NoAddress),
-        Err(Closed::NotTheServer) => Settled::Unsettled(SettleFailed::NotTheServer),
-        Err(Closed::Busy) => Settled::Unsettled(SettleFailed::Busy),
-        Err(Closed::Unreachable(why)) => Settled::Unsettled(SettleFailed::Unreachable(why)),
-        Err(Closed::Ended(why)) => Settled::Unsettled(SettleFailed::Ended(why)),
-        Err(Closed::Replaced) => Settled::Unsettled(SettleFailed::Replaced),
-        Err(Closed::ServerFault(why)) => Settled::Unsettled(SettleFailed::ServerFault(why)),
-        Err(Closed::Unworkable(why)) => Settled::Unsettled(SettleFailed::Unworkable(why)),
-        // `connect_any` gives none of these: `connect` ends before the
-        // session (a lost connection before it is `Unreachable`), and
-        // reads no file.
-        Err(
-            other @ (Closed::Done
-            | Closed::Lost(_)
-            | Closed::ServerError(_)
-            | Closed::DeviceError(_)
-            | Closed::Storage(_)
-            | Closed::NotPaired
-            | Closed::PairingUnderWay
-            | Closed::PairingBroken
-            | Closed::EarlierPairingRefused),
-        ) => unreachable!("a connection before its session gives no {other:?}"),
+        Err(NotConnected::Refused) => Settled::NotPaired(discard(dir)),
+        Err(NotConnected::NotTheServer) => Settled::Unsettled(SettleFailed::NotTheServer),
+        Err(NotConnected::Busy) => Settled::Unsettled(SettleFailed::Busy),
+        Err(NotConnected::Unreachable(why)) => Settled::Unsettled(SettleFailed::Unreachable(why)),
+        Err(NotConnected::Ended(why)) => Settled::Unsettled(SettleFailed::Ended(why)),
+        Err(NotConnected::Replaced) => Settled::Unsettled(SettleFailed::Replaced),
+        Err(NotConnected::ServerFault(why)) => Settled::Unsettled(SettleFailed::ServerFault(why)),
+        Err(NotConnected::Unworkable(why)) => Settled::Unsettled(SettleFailed::Unworkable(why)),
     }
 }
 
@@ -1144,53 +1132,83 @@ pub(crate) async fn connect_to(
     settings: Settings,
 ) -> Result<Connection, Closed> {
     let addresses = ipv6_first(record.addresses());
-    connect_any(identity, record.server(), &addresses, source, settings)
+    // A record that names no address is no pairing record.
+    let Some((&first, rest)) = addresses.split_first() else {
+        return Err(Closed::BadRecord);
+    };
+    connect_any(identity, record.server(), first, rest, source, settings)
         .await
         .map(|(connection, _)| connection)
+        .map_err(Closed::from)
 }
 
-/// Connects to the server `server` at `addresses`, in their order, one
-/// after another; the connection and the address that gave it. The next
-/// is tried when one cannot be reached or did not prove the server's key;
-/// any other answer stands.
+/// Connects to the server `server` at `first` and then at `rest`, in
+/// their order, one after another; the connection and the address that
+/// gave it. The next is tried when one cannot be reached or did not prove
+/// the server's key; any other answer stands. At least one address is
+/// tried: with none answering, `NotTheServer` if any address gave it,
+/// else why the last could not be reached.
 async fn connect_any(
     identity: &Identity,
     server: PublicKey,
-    addresses: &[SocketAddr],
+    first: SocketAddr,
+    rest: &[SocketAddr],
     source: Arc<dyn Source>,
     settings: Settings,
-) -> Result<(Connection, SocketAddr), Closed> {
-    let mut missed = Missed::NoneTried;
-    for &at in addresses {
-        match connect(identity, server, at, source.clone(), settings).await {
-            Err(Closed::NotTheServer) => missed = Missed::NotTheServer,
-            Err(Closed::Unreachable(why)) => {
-                missed = match missed {
-                    // Something that answered says more.
-                    Missed::NotTheServer => Missed::NotTheServer,
-                    Missed::NoneTried | Missed::Unreachable(_) => Missed::Unreachable(why),
-                }
-            }
-            other => return other.map(|connection| (connection, at)),
+) -> Result<(Connection, SocketAddr), NotConnected> {
+    let attempt = |at| connect_at(identity, server, at, source.clone(), settings);
+    let mut missed = match Missed::of(attempt(first).await) {
+        Ok(missed) => missed,
+        Err(answer) => return answer.map(|connection| (connection, first)),
+    };
+    for &at in rest {
+        match Missed::of(attempt(at).await) {
+            Ok(now) => missed = missed.then(now),
+            Err(answer) => return answer.map(|connection| (connection, at)),
         }
     }
-    Err(match missed {
-        // A record that names no address is no pairing record.
-        Missed::NoneTried => Closed::BadRecord,
-        Missed::Unreachable(why) => Closed::Unreachable(why),
-        Missed::NotTheServer => Closed::NotTheServer,
-    })
+    Err(missed.into())
 }
 
 /// The most telling failure of the addresses tried so far, one after
 /// another.
 enum Missed {
-    /// No address was tried.
-    NoneTried,
     /// None could be reached; why the last could not.
     Unreachable(String),
     /// Something answered at one and did not prove the server's key.
     NotTheServer,
+}
+
+impl Missed {
+    /// An attempt that missed, so that the next address is tried; or its
+    /// answer, which stands. (It passes every other answer on as it is.)
+    fn of(
+        attempt: Result<Connection, NotConnected>,
+    ) -> Result<Missed, Result<Connection, NotConnected>> {
+        match attempt {
+            Err(NotConnected::NotTheServer) => Ok(Missed::NotTheServer),
+            Err(NotConnected::Unreachable(why)) => Ok(Missed::Unreachable(why)),
+            answer => Err(answer),
+        }
+    }
+
+    /// The most telling of this and the miss after it: something that
+    /// answered says more.
+    fn then(self, now: Missed) -> Missed {
+        match (self, now) {
+            (Missed::NotTheServer, _) | (_, Missed::NotTheServer) => Missed::NotTheServer,
+            (Missed::Unreachable(_), Missed::Unreachable(why)) => Missed::Unreachable(why),
+        }
+    }
+}
+
+impl From<Missed> for NotConnected {
+    fn from(missed: Missed) -> NotConnected {
+        match missed {
+            Missed::Unreachable(why) => NotConnected::Unreachable(why),
+            Missed::NotTheServer => NotConnected::NotTheServer,
+        }
+    }
 }
 
 /// A source with no pictures: a settling connection offers none.
@@ -1771,7 +1789,7 @@ mod tests {
         .chain(connection_errors().into_iter().flat_map(|error| {
             [
                 crate::connection::closed_by(error.clone()),
-                crate::connection::connect_failed(ConnectFailed::from(error)),
+                Closed::from(crate::connection::connect_failed(ConnectFailed::from(error))),
             ]
         }))
         .collect()

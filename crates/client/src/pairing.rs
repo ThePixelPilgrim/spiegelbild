@@ -831,6 +831,15 @@ pub enum WayOn {
     UpdateApp,
     /// Nothing needs to be done.
     Nothing,
+    /// Either of two steps, both true: the same step later (the phone is
+    /// in a wrong network, say), or removing the pairing and pairing anew
+    /// (the server was set up anew). The app offers both, trying again
+    /// first.
+    TryAgainOrRemovePairing,
+    /// Remove the pairing ([`forget`]), then pair with a new pairing code
+    /// from the person who runs the server: the server does not accept
+    /// this phone any more.
+    RemovePairingThenAskOperator,
 }
 
 impl PairingFailed {
@@ -1721,13 +1730,11 @@ mod tests {
             "This phone is not paired: the earlier pairing did not go through. Pair it with a \
              pairing code."
         );
-        let other = Closed::NotTheServer.to_string();
-        assert!(
-            other.ends_with(
-                "If the server was set up anew, remove the pairing in the app and pair again \
-                 with a pairing code from it."
-            ),
-            "{other}"
+        assert_eq!(
+            Closed::NotTheServer.to_string(),
+            "Somebody else answered at the server's addresses. Check that this phone is in the \
+             right network and try again; if the server was set up anew, remove the pairing in \
+             the app and pair again with a pairing code from it."
         );
     }
 
@@ -1746,27 +1753,45 @@ mod tests {
                 "is cut short",
                 "is too long",
             ],
-            WayOn::RemovePairing => &[
-                "remove the pairing in the app first",
-                "remove the pairing in the app, then",
-                "if this stays so, remove the pairing in the app",
-            ],
+            // Any sentence that says to remove the pairing, in whatever
+            // words follow.
+            WayOn::RemovePairing => &["remove the pairing in the app"],
             WayOn::AskOperator => &["on the server", "whoever runs the server"],
             WayOn::UpdateApp => &["update the app"],
             WayOn::Nothing => &["nothing needs to be done"],
+            // A way that names two steps has no phrase of its own: its
+            // sentence has the phrases of both (see `steps`).
+            WayOn::TryAgainOrRemovePairing | WayOn::RemovePairingThenAskOperator => &[],
         }
     }
 
-    const EVERY_WAY: [WayOn; 6] = [
+    /// The single steps `way` names: itself, or both of a way that names
+    /// two, in the order of [`EVERY_WAY`].
+    fn steps(way: WayOn) -> Vec<WayOn> {
+        match way {
+            WayOn::TryAgainOrRemovePairing => vec![WayOn::TryAgain, WayOn::RemovePairing],
+            WayOn::RemovePairingThenAskOperator => vec![WayOn::RemovePairing, WayOn::AskOperator],
+            WayOn::TryAgain
+            | WayOn::PairingCode
+            | WayOn::RemovePairing
+            | WayOn::AskOperator
+            | WayOn::UpdateApp
+            | WayOn::Nothing => vec![way],
+        }
+    }
+
+    const EVERY_WAY: [WayOn; 8] = [
         WayOn::TryAgain,
         WayOn::PairingCode,
         WayOn::RemovePairing,
         WayOn::AskOperator,
         WayOn::UpdateApp,
         WayOn::Nothing,
+        WayOn::TryAgainOrRemovePairing,
+        WayOn::RemovePairingThenAskOperator,
     ];
 
-    /// The ways whose phrases `sentence` has.
+    /// The single steps whose phrases `sentence` has.
     fn ways_said(sentence: &str) -> Vec<WayOn> {
         let sentence = sentence.to_lowercase();
         EVERY_WAY
@@ -1787,9 +1812,9 @@ mod tests {
             );
         let mut wrong = Vec::new();
         for (debug, sentence, way) in ways {
-            // Its own way's phrase, and no other way's.
+            // The phrases of the steps its way names, and of no other.
             let said = ways_said(&sentence);
-            if said != [way] {
+            if said != steps(way) {
                 wrong.push(format!(
                     "{debug}: {way:?}, and the sentence says {said:?}: {sentence:?}"
                 ));
@@ -1802,6 +1827,31 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // A way that names two steps only where both are true.
+        for (debug, way) in every_closed()
+            .into_iter()
+            .map(|closed| (format!("{closed:?}"), closed.way_on()))
+            .chain(
+                every_pairing_failed()
+                    .into_iter()
+                    .map(|failed| (format!("{failed:?}"), failed.way_on())),
+            )
+        {
+            match way {
+                WayOn::TryAgainOrRemovePairing => {
+                    assert_eq!(debug, "NotTheServer", "{debug}: {way:?}")
+                }
+                WayOn::RemovePairingThenAskOperator => {
+                    assert_eq!(debug, "Refused", "{debug}: {way:?}")
+                }
+                WayOn::TryAgain
+                | WayOn::PairingCode
+                | WayOn::RemovePairing
+                | WayOn::AskOperator
+                | WayOn::UpdateApp
+                | WayOn::Nothing => {}
+            }
+        }
         // The ways the app must show as they are.
         for (failed, way) in [
             (PairingFailed::AlreadyPaired, WayOn::RemovePairing),
@@ -1840,7 +1890,11 @@ mod tests {
             assert_eq!(failed.way_on(), way, "{failed:?}");
         }
         for (closed, way) in [
-            (Closed::Refused, WayOn::AskOperator),
+            // Revoked, or another phone in its place: the pairing goes,
+            // and a new code comes from the server's operator.
+            (Closed::Refused, WayOn::RemovePairingThenAskOperator),
+            // A wrong network, or a server set up anew: both are true.
+            (Closed::NotTheServer, WayOn::TryAgainOrRemovePairing),
             (Closed::NotPaired, WayOn::PairingCode),
             (Closed::BadRecord, WayOn::PairingCode),
             // The offer it paired with is used up: a new code is needed.

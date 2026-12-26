@@ -184,10 +184,9 @@ impl fmt::Display for Closed {
                 "The app closed the connection to the server. Nothing needs to be done.",
             ),
             Closed::NotTheServer => f.write_str(
-                "Somebody else answered at the server's address: it is not the server this \
-                 phone is paired with. Check the network, then try again. If the server was \
-                 set up anew, \
-                 remove the pairing in the app and pair again with a pairing code from it.",
+                "Somebody else answered at the server's addresses. Check that this phone is in \
+                 the right network and try again; if the server was set up anew, remove the \
+                 pairing in the app and pair again with a pairing code from it.",
             ),
             Closed::Refused => f.write_str(
                 "The server does not accept this phone any more: it was revoked, never \
@@ -270,8 +269,9 @@ impl Closed {
     pub fn way_on(&self) -> WayOn {
         match self {
             Closed::Done | Closed::Replaced => WayOn::Nothing,
-            Closed::NotTheServer
-            | Closed::Busy
+            // A wrong network, or a server set up anew: both are true.
+            Closed::NotTheServer => WayOn::TryAgainOrRemovePairing,
+            Closed::Busy
             | Closed::Unreachable(_)
             | Closed::Lost(_)
             | Closed::Ended(_)
@@ -280,9 +280,11 @@ impl Closed {
             | Closed::PairingUnderWay => WayOn::TryAgain,
             Closed::ServerError(_) | Closed::DeviceError(_) => WayOn::UpdateApp,
             Closed::Storage(fault) => fault.way_on(),
-            // Revoked, or never paired: a new code from the server. A
-            // broken pairing's offer is used up.
-            Closed::Refused | Closed::PairingBroken => WayOn::AskOperator,
+            // Revoked, never paired or replaced: the pairing goes, and a
+            // new code comes from the server.
+            Closed::Refused => WayOn::RemovePairingThenAskOperator,
+            // A broken pairing is removed already, and its offer used up.
+            Closed::PairingBroken => WayOn::AskOperator,
             Closed::NotPaired | Closed::BadRecord | Closed::EarlierPairingRefused => {
                 WayOn::PairingCode
             }

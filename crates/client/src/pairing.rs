@@ -620,17 +620,27 @@ pub async fn forget(dir: &Path, settings: Settings) -> Result<(), PairingFailed>
 /// [`status`], without connecting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
-    /// Not paired: pair with a pairing code.
+    /// Not paired: pair with a pairing code. The states `Unpaired`,
+    /// `KeyNeverSent` and `DamagedKey` (no record), and a record, pending
+    /// or full, whose key is gone (`PendingKeyLost` and `PairedKeyLost`
+    /// with the key gone: a crash inside [`forget`]).
     NotPaired,
     /// A pairing whose answer the phone did not hear: the next
     /// [`pair`] or [`connect_paired`](crate::connect_paired) settles it.
+    /// The state `Pending`.
     Pending,
-    /// Paired, with a key the app can use.
+    /// Paired, with a key the app can use. The state `Paired`.
     Paired(Names),
-    /// A pairing that cannot be used: the record is no record, the key is
-    /// damaged, or the app may not read one of them. The way on is to
-    /// remove the pairing ([`forget`]) or pair with a pairing code.
-    Broken,
+    /// A pairing that cannot be used and that a valid pairing code repairs
+    /// ([`pair`] removes it and pairs under a new key): a file in the
+    /// record's place that is no record (the state `DamagedRecord`), or a
+    /// record, pending or full, whose key is damaged (`PendingKeyLost` and
+    /// `PairedKeyLost` with the key damaged).
+    PairWithCode,
+    /// A pairing whose key or record the app may not read (the state
+    /// `Unreadable`): pairing does not help while it stays so; removing the
+    /// pairing ([`forget`]) does, and then a pairing code.
+    RemovePairing,
 }
 
 /// The names the operator gave a paired phone, as far as it knows them.
@@ -658,10 +668,11 @@ pub fn status(dir: &Path) -> Status {
             Some((person, device)) => Names::Known { person, device },
             None => Names::Unknown,
         }),
+        // A valid code repairs it.
         State::PendingKeyLost(KeyLost::Damaged)
         | State::PairedKeyLost(KeyLost::Damaged)
-        | State::DamagedRecord
-        | State::Unreadable { .. } => Status::Broken,
+        | State::DamagedRecord => Status::PairWithCode,
+        State::Unreadable { .. } => Status::RemovePairing,
     }
 }
 
@@ -2108,8 +2119,20 @@ mod tests {
         }
     }
 
+    listed! {
+        /// Which record lies beside a file the app may not read.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Beside {
+            /// A full record.
+            Full,
+            /// A pending record.
+            Pending,
+        }
+    }
+
     /// One state of the walk as it is built: every state, a key lost in
-    /// each way, both ends of a settlement, each file unreadable.
+    /// each way, both ends of a settlement, each file unreadable beside a
+    /// full and a pending record.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Build {
         Unpaired,
@@ -2120,7 +2143,7 @@ mod tests {
         PairedKeyLost(KeyLost),
         DamagedRecord(RecordDamage),
         DamagedKey,
-        Unreadable(KeptFile),
+        Unreadable(KeptFile, Beside),
     }
 
     impl Build {
@@ -2156,8 +2179,11 @@ mod tests {
                         StateKind::DamagedKey => vec![Build::DamagedKey],
                         StateKind::Unreadable => KeptFile::ALL
                             .iter()
-                            .copied()
-                            .map(Build::Unreadable)
+                            .flat_map(|file| {
+                                Beside::ALL
+                                    .iter()
+                                    .map(|beside| Build::Unreadable(*file, *beside))
+                            })
                             .collect(),
                     }
                 })
@@ -2174,7 +2200,7 @@ mod tests {
                 Build::PairedKeyLost(_) => StateKind::PairedKeyLost,
                 Build::DamagedRecord(_) => StateKind::DamagedRecord,
                 Build::DamagedKey => StateKind::DamagedKey,
-                Build::Unreadable(_) => StateKind::Unreadable,
+                Build::Unreadable(..) => StateKind::Unreadable,
             }
         }
 
@@ -2183,7 +2209,7 @@ mod tests {
             match (self, state) {
                 (Build::PendingKeyLost(lost), State::PendingKeyLost(read))
                 | (Build::PairedKeyLost(lost), State::PairedKeyLost(read)) => lost == *read,
-                (Build::Unreadable(file), State::Unreadable { what, .. }) => file == *what,
+                (Build::Unreadable(file, _), State::Unreadable { what, .. }) => file == *what,
                 (build, state) => build.kind() == state.kind(),
             }
         }
@@ -2202,10 +2228,12 @@ mod tests {
                     person: "anna".into(),
                     device: device.into(),
                 }),
+                // A valid code repairs it.
                 Build::PendingKeyLost(KeyLost::Damaged)
                 | Build::PairedKeyLost(KeyLost::Damaged)
-                | Build::DamagedRecord(_)
-                | Build::Unreadable(_) => Status::Broken,
+                | Build::DamagedRecord(_) => Status::PairWithCode,
+                // Only removing the pairing gets on.
+                Build::Unreadable(..) => Status::RemovePairing,
             }
         }
 
@@ -2305,9 +2333,12 @@ mod tests {
                 fs::write(dir.join(RECORD_FILE), bytes).unwrap();
             }
             Build::DamagedKey => lose_key(KeyLost::Damaged),
-            Build::Unreadable(file) => {
-                // A full record and a key, one the app may not read.
-                record(false);
+            Build::Unreadable(file, beside) => {
+                // A record and a key, one the app may not read.
+                record(match beside {
+                    Beside::Full => false,
+                    Beside::Pending => true,
+                });
                 Identity::load_or_make(dir).unwrap();
                 unreadable(match file {
                     KeptFile::Key => identity::KEY_FILE,
@@ -2365,6 +2396,7 @@ mod tests {
             )
             .unwrap();
             let wait = Duration::from_secs(20);
+            let mut skipped = Vec::new();
             for (&one, (secret, device)) in builds.iter().zip(&secrets) {
                 let dir = fresh_dir(&format!("pairing-walk-{device}"));
                 let code = PairingCode::new(
@@ -2375,7 +2407,7 @@ mod tests {
                 .unwrap()
                 .to_string();
                 if one.kind() == StateKind::Unreadable && reads_mode_0000(&dir) {
-                    eprintln!("skipped {one:?}: this user reads a file of mode 0000");
+                    skipped.push(one);
                     continue;
                 }
                 build(one, &dir, server.key(), server.addr(), &layout, device);
@@ -2407,7 +2439,7 @@ mod tests {
                 assert!(one.is(&state), "{one:?}: read {state:?}");
                 assert_eq!(status(&dir), one.status(device), "{one:?}");
                 let key_before = Identity::load(&dir).ok().map(|key| key.public());
-                if let Build::Unreadable(file) = one {
+                if let Build::Unreadable(file, _) = one {
                     // Trying again does not help; removing the pairing
                     // does, and then the code pairs.
                     let failed = tokio::time::timeout(wait, pair(&code, &dir, Settings::default()))
@@ -2469,6 +2501,13 @@ mod tests {
             tokio::time::timeout(wait, server.stop())
                 .await
                 .expect("stopped");
+            // Said, so that a run as a user who reads every file does not
+            // pass unseen.
+            eprintln!(
+                "skipped {} of {} builds, as this user reads a file of mode 0000: {skipped:?}",
+                skipped.len(),
+                builds.len()
+            );
         });
     }
 }

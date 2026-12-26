@@ -1477,3 +1477,66 @@ fn an_offer_to_pair_anew_whose_device_sent_a_picture_since_is_void_and_the_opera
     });
     stops_on(server, "TERM");
 }
+
+/// Pairs `person`'s `device` with `key` through the registry, as a phone
+/// would.
+fn paired_by_hand(layout: &Layout, person: &str, device: &str, key: u8) {
+    let secret = spiegelbild_wire::Secret::new([key; 16]);
+    let now = std::time::SystemTime::now();
+    spiegelbild_server::enrol(layout, person, device, &secret, now).unwrap();
+    spiegelbild_server::pair(
+        layout,
+        &secret,
+        &spiegelbild_transport::PublicKey::from_bytes([key; 32]),
+        now,
+    )
+    .unwrap();
+}
+
+#[test]
+fn devices_says_unknown_for_a_device_whose_tree_cannot_be_read_and_lists_the_others() {
+    let dir = fresh_dir("devices-tree-closed");
+    let root = dir.join("archive");
+    let layout = Layout::open(&root).unwrap();
+    paired_by_hand(&layout, "anna", "phone", 3);
+    paired_by_hand(&layout, "ben", "phone", 4);
+    let anna = root.join("devices").join("anna");
+    fs::create_dir_all(anna.join("phone")).unwrap();
+    fs::set_permissions(&anna, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&anna).is_ok() {
+        fs::set_permissions(&anna, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: a directory of mode 000 can still be read by this user");
+        return;
+    }
+    let ran = run(&["devices", path(&root)]);
+    fs::set_permissions(&anna, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ran.status.success(), "{:?}", ran.err);
+    let lines: Vec<&str> = ran.out.lines().collect();
+    assert_eq!(lines.len(), 2, "{:?}", ran.out);
+    assert!(lines[0].starts_with("anna\tphone\t"), "{:?}", lines[0]);
+    assert!(lines[0].ends_with("\tpaired\tunknown"), "{:?}", lines[0]);
+    assert!(lines[1].ends_with("\tpaired\tempty"), "{:?}", lines[1]);
+}
+
+#[test]
+fn enrol_with_again_twice_is_refused_as_a_repeated_option() {
+    let dir = fresh_dir("enrol-again-twice");
+    let root = dir.join("archive");
+    let layout = Layout::open(&root).unwrap();
+    paired_by_hand(&layout, "anna", "phone", 3);
+    let args = [
+        "enrol",
+        path(&root),
+        "anna",
+        "phone",
+        "--again",
+        "--again",
+        "--address",
+        "192.0.2.7",
+    ];
+    let ran = run(&args);
+    assert_eq!(ran.status.code(), Some(2), "{:?} {:?}", ran.out, ran.err);
+    let sentence = one_sentence(&ran, &args);
+    assert!(sentence.contains("--again"), "{sentence}");
+    assert!(sentence.contains("once"), "{sentence}");
+}

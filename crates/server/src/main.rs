@@ -74,7 +74,7 @@ enrol    makes a pairing code for one phone, valid for 10 minutes;
          --address is where the phone reaches the server (at most 8);
          --again: anew for a device of which the archive holds nothing
 devices  lists the phones: person, device, key, paired or revoked,
-         and whether the archive holds pictures of it
+         and whether the archive holds pictures of it (or unknown)
 revoke   stops a phone's key from being accepted; its pictures stay
 ";
 
@@ -637,9 +637,14 @@ fn name(device: &DeviceId) -> String {
 
 fn enrol(args: &[OsString]) -> Result<(), Exit> {
     // The one option without a value.
-    let enrolment = match args.iter().any(|arg| arg == "--again") {
-        true => Enrolment::Again,
-        false => Enrolment::New,
+    let enrolment = match args.iter().filter(|arg| *arg == "--again").count() {
+        0 => Enrolment::New,
+        1 => Enrolment::Again,
+        _ => {
+            return Err(Exit::Usage(Some(format!(
+                "The option --again is given once: {ENROL}."
+            ))));
+        }
     };
     let args: Vec<OsString> = args
         .iter()
@@ -734,15 +739,11 @@ fn devices(args: &[OsString]) -> Result<(), Exit> {
     for device in &devices {
         let key = device.key.to_string();
         let state = if device.revoked { "revoked" } else { "paired" };
+        // A tree that cannot be read says nothing of the others.
         let held = match spiegelbild_archive::holds_anything_of(&layout, &device.id) {
             Ok(true) => "has pictures",
             Ok(false) => "empty",
-            Err(error) => {
-                return Err(failed(format!(
-                    "the archive's tree of {} cannot be read: {error}",
-                    name(&device.id)
-                )));
-            }
+            Err(_) => "unknown",
         };
         say(&format!(
             "{}\t{}\t{}\t{state}\t{held}",

@@ -68,7 +68,7 @@ address: give `--address` the address the phone reaches it at, such as
 `--address 192.168.1.20`, up to 8 times. `devices` lists the phones, one
 per line, tab-separated: the person, the device, the start of its key,
 `paired` or `revoked`, and `empty` or `has pictures`, whether the archive
-holds anything of the device. Run every command as the user `serve` runs
+holds anything of the device (`unknown` where its tree cannot be read). Run every command as the user `serve` runs
 as; one run as another user is refused.
 
 A name is given once. A phone that lost its pairing before it sent

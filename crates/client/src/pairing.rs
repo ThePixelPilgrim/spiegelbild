@@ -119,6 +119,28 @@ static PART_NUMBER: AtomicU64 = AtomicU64::new(0);
 /// The most bytes of the server's answer read at once.
 const CHUNK: usize = 4 * 1024;
 
+/// Declares a fieldless enum and, for the tests, `ALL`: every variant,
+/// listed by the declaration itself, so that none can be left out.
+macro_rules! listed {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident {
+            $($(#[$variant_meta:meta])* $variant:ident),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis enum $name {
+            $($(#[$variant_meta])* $variant),*
+        }
+
+        #[cfg(test)]
+        impl $name {
+            /// Every variant, in the order of the declaration.
+            pub(crate) const ALL: &'static [$name] = &[$($name::$variant),*];
+        }
+    };
+}
+
 /// What the device keeps of its pairing: the server's key and addresses,
 /// and the names the operator gave the device when the device heard them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,13 +181,15 @@ pub enum StoredFile {
     Directory,
 }
 
-/// A file of the pairing that the app keeps and reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeptFile {
-    /// The device's key.
-    Key,
-    /// The pairing record.
-    Record,
+listed! {
+    /// A file of the pairing that the app keeps and reads.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum KeptFile {
+        /// The device's key.
+        Key,
+        /// The pairing record.
+        Record,
+    }
 }
 
 /// Why this phone cannot keep its pairing.
@@ -974,14 +998,16 @@ async fn pair_held(
     }
 }
 
-/// What a key that is not there to be used is.
-#[derive(Debug)]
-pub(crate) enum KeyLost {
-    /// There is no key file.
-    Gone,
-    /// The key file does not hold a whole key, or others than the app may
-    /// read it.
-    Damaged,
+listed! {
+    /// What a key that is not there to be used is.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum KeyLost {
+        /// There is no key file.
+        Gone,
+        /// The key file does not hold a whole key, or others than the app
+        /// may read it.
+        Damaged,
+    }
 }
 
 /// The state the device's directory is in, as its files say: every state
@@ -1013,51 +1039,21 @@ pub(crate) enum State {
     Unreadable { what: KeptFile, fault: String },
 }
 
-/// The name of a [`State`] without its data, for the test that walks
-/// every state.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StateKind {
-    Unpaired,
-    KeyNeverSent,
-    Pending,
-    PendingKeyLost,
-    Paired,
-    PairedKeyLost,
-    DamagedRecord,
-    DamagedKey,
-    Unreadable,
-}
-
-#[cfg(test)]
-impl StateKind {
-    /// Every kind; a kind left out here is found by
-    /// [`StateKind::position`], which must name each.
-    pub(crate) const ALL: [StateKind; 9] = [
-        StateKind::Unpaired,
-        StateKind::KeyNeverSent,
-        StateKind::Pending,
-        StateKind::PendingKeyLost,
-        StateKind::Paired,
-        StateKind::PairedKeyLost,
-        StateKind::DamagedRecord,
-        StateKind::DamagedKey,
-        StateKind::Unreadable,
-    ];
-
-    /// Its place in [`StateKind::ALL`].
-    pub(crate) fn position(self) -> usize {
-        match self {
-            StateKind::Unpaired => 0,
-            StateKind::KeyNeverSent => 1,
-            StateKind::Pending => 2,
-            StateKind::PendingKeyLost => 3,
-            StateKind::Paired => 4,
-            StateKind::PairedKeyLost => 5,
-            StateKind::DamagedRecord => 6,
-            StateKind::DamagedKey => 7,
-            StateKind::Unreadable => 8,
-        }
+listed! {
+    /// The name of a [`State`] without its data, for the test that walks
+    /// every state; [`State::kind`] names one for each state.
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum StateKind {
+        Unpaired,
+        KeyNeverSent,
+        Pending,
+        PendingKeyLost,
+        Paired,
+        PairedKeyLost,
+        DamagedRecord,
+        DamagedKey,
+        Unreadable,
     }
 }
 
@@ -1800,16 +1796,115 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
-    /// Builds the state `kind` in `dir` for the server `server` at `at`,
-    /// whose registry is `layout`; an offer for `device` is open there.
+    listed! {
+        /// How a settlement of a pending record ends.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Settlement {
+            /// The server took the key; the answer was lost.
+            Taken,
+            /// The server never took the key.
+            Refused,
+        }
+    }
+
+    /// One state of the walk as it is built: every state, a key lost in
+    /// each way, both ends of a settlement, each file unreadable.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Build {
+        Unpaired,
+        KeyNeverSent,
+        Pending(Settlement),
+        PendingKeyLost(KeyLost),
+        Paired,
+        PairedKeyLost(KeyLost),
+        DamagedRecord,
+        DamagedKey,
+        Unreadable(KeptFile),
+    }
+
+    impl Build {
+        /// Every build of every state kind.
+        fn all() -> Vec<Build> {
+            StateKind::ALL
+                .iter()
+                .flat_map(|kind| -> Vec<Build> {
+                    match kind {
+                        StateKind::Unpaired => vec![Build::Unpaired],
+                        StateKind::KeyNeverSent => vec![Build::KeyNeverSent],
+                        StateKind::Pending => Settlement::ALL
+                            .iter()
+                            .copied()
+                            .map(Build::Pending)
+                            .collect(),
+                        StateKind::PendingKeyLost => KeyLost::ALL
+                            .iter()
+                            .copied()
+                            .map(Build::PendingKeyLost)
+                            .collect(),
+                        StateKind::Paired => vec![Build::Paired],
+                        StateKind::PairedKeyLost => KeyLost::ALL
+                            .iter()
+                            .copied()
+                            .map(Build::PairedKeyLost)
+                            .collect(),
+                        StateKind::DamagedRecord => vec![Build::DamagedRecord],
+                        StateKind::DamagedKey => vec![Build::DamagedKey],
+                        StateKind::Unreadable => KeptFile::ALL
+                            .iter()
+                            .copied()
+                            .map(Build::Unreadable)
+                            .collect(),
+                    }
+                })
+                .collect()
+        }
+
+        fn kind(self) -> StateKind {
+            match self {
+                Build::Unpaired => StateKind::Unpaired,
+                Build::KeyNeverSent => StateKind::KeyNeverSent,
+                Build::Pending(_) => StateKind::Pending,
+                Build::PendingKeyLost(_) => StateKind::PendingKeyLost,
+                Build::Paired => StateKind::Paired,
+                Build::PairedKeyLost(_) => StateKind::PairedKeyLost,
+                Build::DamagedRecord => StateKind::DamagedRecord,
+                Build::DamagedKey => StateKind::DamagedKey,
+                Build::Unreadable(_) => StateKind::Unreadable,
+            }
+        }
+
+        /// Whether `state`, read, is this build with its detail.
+        fn is(self, state: &State) -> bool {
+            match (self, state) {
+                (Build::PendingKeyLost(lost), State::PendingKeyLost(read))
+                | (Build::PairedKeyLost(lost), State::PairedKeyLost(read)) => lost == *read,
+                (Build::Unreadable(file), State::Unreadable { what, .. }) => file == *what,
+                (build, state) => build.kind() == state.kind(),
+            }
+        }
+
+        /// A device name for its offer.
+        fn name(self) -> String {
+            let name: String = format!("{self:?}")
+                .to_lowercase()
+                .chars()
+                .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                .collect();
+            name.trim_end_matches('-').to_string()
+        }
+    }
+
+    /// Builds `build` in `dir` for the server `server` at `at`, whose
+    /// registry is `layout`; an offer for `device` is open there.
     fn build(
-        kind: StateKind,
+        build: Build,
         dir: &Path,
         server: PublicKey,
         at: SocketAddr,
         layout: &spiegelbild_archive::Layout,
         device: &str,
     ) {
+        use std::os::unix::fs::PermissionsExt;
         let record = |pending: bool| {
             let names = if pending {
                 String::from("pending\n")
@@ -1827,57 +1922,67 @@ mod tests {
             )
             .unwrap();
         };
-        let cut_key = || {
-            fs::write(dir.join(identity::KEY_FILE), b"half a key").unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(
-                dir.join(identity::KEY_FILE),
-                fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
-        };
-        match kind {
-            StateKind::Unpaired => {}
-            StateKind::KeyNeverSent => {
-                Identity::load_or_make(dir).unwrap();
-            }
-            StateKind::Pending => {
-                // The server took the key; the answer was lost.
-                let key = Identity::load_or_make(dir).unwrap().public();
-                let secret = spiegelbild_wire::Secret::new([0x5A; 16]);
-                let now = std::time::SystemTime::now();
-                spiegelbild_server::enrol(
-                    layout,
-                    "anna",
-                    &format!("{device}-earlier"),
-                    &secret,
-                    now,
+        let lose_key = |lost: KeyLost| match lost {
+            KeyLost::Gone => {}
+            KeyLost::Damaged => {
+                fs::write(dir.join(identity::KEY_FILE), b"half a key").unwrap();
+                fs::set_permissions(
+                    dir.join(identity::KEY_FILE),
+                    fs::Permissions::from_mode(0o600),
                 )
                 .unwrap();
-                spiegelbild_server::pair(layout, &secret, &key, now).unwrap();
+            }
+        };
+        let unreadable = |file: &str| {
+            fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o000)).unwrap();
+        };
+        match build {
+            Build::Unpaired => {}
+            Build::KeyNeverSent => {
+                Identity::load_or_make(dir).unwrap();
+            }
+            Build::Pending(settlement) => {
+                let key = Identity::load_or_make(dir).unwrap().public();
+                match settlement {
+                    Settlement::Taken => {
+                        let secret = spiegelbild_wire::Secret::new([0x5A; 16]);
+                        let now = std::time::SystemTime::now();
+                        spiegelbild_server::enrol(
+                            layout,
+                            "anna",
+                            &format!("{device}-earlier"),
+                            &secret,
+                            now,
+                        )
+                        .unwrap();
+                        spiegelbild_server::pair(layout, &secret, &key, now).unwrap();
+                    }
+                    Settlement::Refused => {}
+                }
                 record(true);
             }
-            StateKind::PendingKeyLost => record(true),
-            StateKind::Paired => {}
-            StateKind::PairedKeyLost => {
-                record(false);
-                cut_key();
+            Build::PendingKeyLost(lost) => {
+                record(true);
+                lose_key(lost);
             }
-            StateKind::DamagedRecord => {
+            Build::Paired => {}
+            Build::PairedKeyLost(lost) => {
+                record(false);
+                lose_key(lost);
+            }
+            Build::DamagedRecord => {
                 Identity::load_or_make(dir).unwrap();
                 fs::write(dir.join(RECORD_FILE), b"server nonsense\n").unwrap();
             }
-            StateKind::DamagedKey => cut_key(),
-            StateKind::Unreadable => {
-                // A full record beside a key the app may not read.
+            Build::DamagedKey => lose_key(KeyLost::Damaged),
+            Build::Unreadable(file) => {
+                // A full record and a key, one the app may not read.
                 record(false);
                 Identity::load_or_make(dir).unwrap();
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(
-                    dir.join(identity::KEY_FILE),
-                    fs::Permissions::from_mode(0o000),
-                )
-                .unwrap();
+                unreadable(match file {
+                    KeptFile::Key => identity::KEY_FILE,
+                    KeptFile::Record => RECORD_FILE,
+                });
             }
         }
     }
@@ -1896,19 +2001,15 @@ mod tests {
 
     #[test]
     fn from_every_state_a_valid_code_of_a_reachable_server_ends_paired() {
-        assert!(
-            StateKind::ALL
-                .iter()
-                .enumerate()
-                .all(|(n, kind)| kind.position() == n)
-        );
+        let builds = Build::all();
         let root = fresh_dir("pairing-walk").join("archive");
         let layout = spiegelbild_archive::Layout::open(&root).unwrap();
-        let secrets: Vec<_> = StateKind::ALL
+        let secrets: Vec<_> = builds
             .iter()
-            .map(|kind| {
-                let secret = spiegelbild_wire::Secret::new([kind.position() as u8 + 1; 16]);
-                let device = format!("{kind:?}").to_lowercase();
+            .enumerate()
+            .map(|(n, build)| {
+                let secret = spiegelbild_wire::Secret::new([n as u8 + 1; 16]);
+                let device = build.name();
                 spiegelbild_server::enrol(
                     &layout,
                     "anna",
@@ -1934,7 +2035,7 @@ mod tests {
             )
             .unwrap();
             let wait = Duration::from_secs(20);
-            for (kind, (secret, device)) in StateKind::ALL.into_iter().zip(&secrets) {
+            for (&one, (secret, device)) in builds.iter().zip(&secrets) {
                 let dir = fresh_dir(&format!("pairing-walk-{device}"));
                 let code = PairingCode::new(
                     secret.clone(),
@@ -1943,31 +2044,49 @@ mod tests {
                 )
                 .unwrap()
                 .to_string();
-                if kind == StateKind::Unreadable && reads_mode_0000(&dir) {
-                    eprintln!("skipped {kind:?}: this user reads a file of mode 0000");
+                if one.kind() == StateKind::Unreadable && reads_mode_0000(&dir) {
+                    eprintln!("skipped {one:?}: this user reads a file of mode 0000");
                     continue;
                 }
-                build(kind, &dir, server.key(), server.addr(), &layout, device);
-                if kind == StateKind::Paired {
+                build(one, &dir, server.key(), server.addr(), &layout, device);
+                if one == Build::Paired {
                     // Paired by a pairing of its own, with its offer.
                     let paired = tokio::time::timeout(wait, pair(&code, &dir, Settings::default()))
                         .await
                         .expect("in time");
                     assert!(matches!(paired, Ok(Paired::New(_))), "{paired:?}");
                 }
+                if one == Build::Pending(Settlement::Taken) {
+                    // Paired behind the server's back: wait until its gate
+                    // has read it, by a connection that settles nothing.
+                    let identity = Identity::load(&dir).unwrap();
+                    tokio::time::timeout(wait, async {
+                        loop {
+                            let at = server.addr();
+                            match crate::connect(&identity, server.key(), at, Arc::new(Nothing), Settings::default()).await {
+                                Ok(connection) => return close_quietly(connection).await,
+                                Err(Closed::Refused) => tokio::time::sleep(LOOK_AGAIN).await,
+                                Err(other) => panic!("{one:?}: {other:?}"),
+                            }
+                        }
+                    })
+                    .await
+                    .expect("the gate knows the key in time");
+                }
                 let state = State::read(&dir);
-                assert_eq!(state.kind(), kind, "{state:?}");
-                if kind == StateKind::Unreadable {
+                assert!(one.is(&state), "{one:?}: read {state:?}");
+                let key_before = Identity::load(&dir).ok().map(|key| key.public());
+                if let Build::Unreadable(file) = one {
                     // Trying again does not help; removing the pairing
                     // does, and then the code pairs.
                     let failed = tokio::time::timeout(wait, pair(&code, &dir, Settings::default()))
                         .await
                         .expect("in time")
-                        .expect_err("not paired over a key it may not read");
+                        .expect_err("not paired over a file it may not read");
                     assert!(
                         matches!(
                             failed,
-                            PairingFailed::Storage(StorageFault::Unreadable(KeptFile::Key, _))
+                            PairingFailed::Storage(StorageFault::Unreadable(what, _)) if what == file
                         ),
                         "{failed:?}"
                     );
@@ -1982,13 +2101,21 @@ mod tests {
                 let paired = tokio::time::timeout(wait, pair(&code, &dir, Settings::default()))
                     .await
                     .expect("in time");
-                match (kind, &paired) {
-                    (StateKind::Paired, Err(PairingFailed::AlreadyPaired))
-                    | (StateKind::Pending, Ok(Paired::Earlier(_))) => {}
+                match (one, &paired) {
+                    (Build::Paired, Err(PairingFailed::AlreadyPaired))
+                    | (Build::Pending(Settlement::Taken), Ok(Paired::Earlier(_))) => {}
+                    (Build::Pending(Settlement::Taken) | Build::Paired, other) => {
+                        panic!("{one:?}: {other:?}")
+                    }
                     (_, Ok(Paired::New(record))) => {
                         assert_eq!(record.device(), Some(device.as_str()))
                     }
-                    other => panic!("{kind:?}: {other:?}"),
+                    other => panic!("{one:?}: {other:?}"),
+                }
+                // A key that went out and was refused is never used again.
+                if one == Build::Pending(Settlement::Refused) {
+                    let key_after = Identity::load(&dir).unwrap().public();
+                    assert_ne!(Some(key_after), key_before, "a new key");
                 }
                 assert_eq!(State::read(&dir).kind(), StateKind::Paired);
                 let connected = tokio::time::timeout(
@@ -1997,7 +2124,7 @@ mod tests {
                 )
                 .await
                 .expect("in time");
-                let connection = connected.unwrap_or_else(|why| panic!("{kind:?}: {why}"));
+                let connection = connected.unwrap_or_else(|why| panic!("{one:?}: {why}"));
                 close_quietly(connection).await;
             }
             tokio::time::timeout(wait, server.stop())

@@ -13,7 +13,7 @@ use std::time::Duration;
 use common::*;
 use spiegelbild_archive::DeviceId;
 use spiegelbild_client::{
-    Closed, Identity, Names, Paired, PairingFailed, Record, Settings, Status, WayOn,
+    Closed, ForgetFailed, Identity, Names, Paired, PairingFailed, Record, Settings, Status, WayOn,
     connect_paired, forget, pair, status,
 };
 use spiegelbild_transport::{
@@ -1869,7 +1869,12 @@ fn pair_and_forget_behind_a_holder_that_does_not_let_go_give_up_after_their_boun
         let paired = within("the pairing", pair(&any_code(), &dir, settings)).await;
         assert_eq!(paired.err(), Some(PairingFailed::PairingUnderWay));
         let forgot = within("the forget", forget(&dir, settings)).await;
-        assert_eq!(forgot.err(), Some(PairingFailed::PairingUnderWay));
+        assert_eq!(forgot.err(), Some(ForgetFailed::PairingUnderWay));
+        let sentence = ForgetFailed::PairingUnderWay.to_string();
+        assert!(
+            sentence.contains("the pairing was not removed"),
+            "{sentence}"
+        );
         let sentence = PairingFailed::PairingUnderWay.to_string();
         assert!(
             sentence.contains("still busy with the pairing"),

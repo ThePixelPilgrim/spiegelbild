@@ -577,15 +577,15 @@ impl Held {
 ///
 /// It waits while a pairing or a settlement is under way in `dir` (see
 /// [`pair`]), at most [`Settings::wait_for_directory`], then gives
-/// [`PairingFailed::PairingUnderWay`]; it holds the directory while it
-/// removes.
+/// [`ForgetFailed::PairingUnderWay`]; it holds the directory while it
+/// removes. A file it cannot remove is [`ForgetFailed::Storage`].
 ///
 /// **Called on a tokio runtime**: it awaits the directory with the
 /// runtime's timer. It takes at most [`Settings::wait_for_directory`] (15
 /// minutes by default) and the removal of a few files; it sends nothing.
-pub async fn forget(dir: &Path, settings: Settings) -> Result<(), PairingFailed> {
+pub async fn forget(dir: &Path, settings: Settings) -> Result<(), ForgetFailed> {
     let storage =
-        |error: io::Error| PairingFailed::Storage(StorageFault::of(StoredFile::Directory, &error));
+        |error: io::Error| ForgetFailed::Storage(StorageFault::of(StoredFile::Directory, &error));
     if !dir.try_exists().map_err(storage)? {
         return Ok(());
     }
@@ -594,7 +594,7 @@ pub async fn forget(dir: &Path, settings: Settings) -> Result<(), PairingFailed>
         .map_err(storage)?
     {
         Waited::Held(held) => held,
-        Waited::TimedOut => return Err(PairingFailed::PairingUnderWay),
+        Waited::TimedOut => return Err(ForgetFailed::PairingUnderWay),
     };
     // Every state goes to unpaired, a record or key that cannot be read
     // too; in the unpaired one, the part files a writer left are removed.
@@ -730,8 +730,9 @@ pub enum PairingFailed {
     /// server could not be reached, was busy or failed. Nothing was sent
     /// with the code. Why the settling connection failed.
     Unsettled(Closed),
-    /// Another pairing, settlement or `forget` held the device's directory
-    /// for longer than [`Settings::wait_for_directory`]; nothing was done.
+    /// Another pairing, settlement or [`forget`] held the device's
+    /// directory for longer than [`Settings::wait_for_directory`]; nothing
+    /// was done.
     PairingUnderWay,
 }
 
@@ -847,6 +848,45 @@ impl fmt::Display for PairingFailed {
 }
 
 impl std::error::Error for PairingFailed {}
+
+/// Why [`forget`] did not remove the pairing, for the person to act on.
+/// Its `Display` is a sentence for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgetFailed {
+    /// The key, the record or their directory could not be removed or
+    /// read.
+    Storage(StorageFault),
+    /// A pairing or a settlement held the device's directory for longer
+    /// than [`Settings::wait_for_directory`]; nothing was removed.
+    PairingUnderWay,
+}
+
+impl fmt::Display for ForgetFailed {
+    /// Whole sentences in plain words for the person, each saying what to
+    /// do.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ForgetFailed::Storage(fault) => fault.fmt(f),
+            ForgetFailed::PairingUnderWay => f.write_str(
+                "Another part of the app is still busy with the pairing of this phone, so the \
+                 pairing was not removed. Try again in a moment; close the app and open it \
+                 again if this stays so.",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ForgetFailed {}
+
+impl ForgetFailed {
+    /// The step that helps, as its sentence tells it.
+    pub fn way_on(&self) -> WayOn {
+        match self {
+            ForgetFailed::Storage(fault) => fault.way_on(),
+            ForgetFailed::PairingUnderWay => WayOn::TryAgain,
+        }
+    }
+}
 
 /// The step that helps after a failure, for the app to offer as a button:
 /// no reason is a bare error.
@@ -1667,6 +1707,20 @@ mod tests {
         all
     }
 
+    /// Every `ForgetFailed`, with reasons as above.
+    fn every_forget_failed() -> Vec<ForgetFailed> {
+        vec![
+            ForgetFailed::PairingUnderWay,
+            ForgetFailed::Storage(StorageFault::Full(
+                "No space left on device (os error 28)".into(),
+            )),
+            ForgetFailed::Storage(StorageFault::File(
+                StoredFile::Directory,
+                "Permission denied (os error 13)".into(),
+            )),
+        ]
+    }
+
     #[test]
     fn every_sentence_of_the_library_is_whole_plain_and_says_what_to_do() {
         let sentences = every_closed()
@@ -1674,6 +1728,11 @@ mod tests {
             .map(|closed| (format!("{closed:?}"), closed.to_string()))
             .chain(
                 every_pairing_failed()
+                    .into_iter()
+                    .map(|failed| (format!("{failed:?}"), failed.to_string())),
+            )
+            .chain(
+                every_forget_failed()
                     .into_iter()
                     .map(|failed| (format!("{failed:?}"), failed.to_string())),
             );
@@ -1848,6 +1907,11 @@ mod tests {
             .map(|closed| (format!("{closed:?}"), closed.to_string(), closed.way_on()))
             .chain(
                 every_pairing_failed()
+                    .into_iter()
+                    .map(|failed| (format!("{failed:?}"), failed.to_string(), failed.way_on())),
+            )
+            .chain(
+                every_forget_failed()
                     .into_iter()
                     .map(|failed| (format!("{failed:?}"), failed.to_string(), failed.way_on())),
             );

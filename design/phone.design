@@ -19,6 +19,8 @@ component Pairing @core
     at "crates/client/src/pairing.rs#pair", "crates/client/src/pairing.rs#PairingFailed", "crates/client/src/pairing.rs#forget"
   promises "a pairing whose outcome the phone did not learn is settled before anything else, by asking the server it was meant for; a key that went out in a pairing request and was not confirmed is never used for another pairing"
     at "crates/client/src/pairing.rs#settle", "crates/client/src/connection.rs#connect_paired", "crates/client/src/pairing.rs#pair", "crates/client/src/pairing.rs#forget"
+  promises "whatever state an interrupted pairing leaves, a valid pairing code of a reachable server gets the phone paired, and every reason for a failure names the step that helps"
+    at "crates/client/src/pairing.rs#pair", "crates/client/src/pairing.rs#State", "crates/client/src/pairing.rs#PairingFailed::way_on", "crates/client/src/connection.rs#Closed::way_on"
   unsaid   how the code is read (camera or typed), where the key is kept, the key's algorithm
 
 component ServerLink @core

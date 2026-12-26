@@ -91,10 +91,24 @@ struct Snapshot {
     devices: BTreeMap<[u8; 32], Known>,
     /// An offer is open: any key may pair.
     pairing: bool,
-    /// A device file or a person's directory could not be read: a key
-    /// this snapshot does not know may be that device's.
-    incomplete: bool,
+    completeness: Completeness,
     read_at: Instant,
+}
+
+/// Whether a snapshot read every device file and person's directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Completeness {
+    Complete,
+    /// A device file or a person's directory could not be read: a key
+    /// this snapshot does not know may be that device's. Whether that was
+    /// told since the registry was last complete.
+    Incomplete(Telling),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Telling {
+    Untold,
+    Told,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +124,7 @@ impl Snapshot {
     fn of(
         devices: Vec<registry::Device>,
         pairing: bool,
-        incomplete: bool,
+        completeness: Completeness,
         read_at: Instant,
     ) -> Snapshot {
         let mut known = BTreeMap::new();
@@ -134,7 +148,7 @@ impl Snapshot {
         Snapshot {
             devices: known,
             pairing,
-            incomplete,
+            completeness,
             read_at,
         }
     }
@@ -155,7 +169,7 @@ impl Snapshot {
             Some(Known::Revoked) => Look::No,
             // A key unknown to a snapshot that could not read every device
             // may be the unreadable device's: nothing says it is not paired.
-            None if self.incomplete => Look::Fault,
+            None if self.completeness != Completeness::Complete => Look::Fault,
             None => Look::No,
         }
     }
@@ -178,7 +192,7 @@ impl Snapshot {
                         self.devices.insert(*key, Known::Fault(id.clone()));
                     }
                 }
-                Known::Revoked if self.incomplete => {
+                Known::Revoked if self.completeness != Completeness::Complete => {
                     self.devices.insert(*key, Known::Revoked);
                 }
                 Known::Revoked => {}
@@ -265,9 +279,6 @@ struct State {
     unreadable: bool,
     /// The snapshot's growing too old was told, and it was not read since.
     stale_told: bool,
-    /// The snapshot's being incomplete was told, and it was not complete
-    /// since.
-    incomplete_told: bool,
 }
 
 /// The gate of the server: see the module's doc.
@@ -347,7 +358,6 @@ impl Gate {
                 reported: BTreeSet::new(),
                 unreadable: false,
                 stale_told: false,
-                incomplete_told: false,
             }),
         })
     }
@@ -381,14 +391,18 @@ impl Gate {
             }
         };
         // A device file or a person's directory that cannot be read.
-        let incomplete = bad.iter().any(|error| unreadable_path(error).is_some());
+        let completeness = if bad.iter().any(|error| unreadable_path(error).is_some()) {
+            Completeness::Incomplete(Telling::Untold)
+        } else {
+            Completeness::Complete
+        };
         // Offers that cannot be read open no pairing: it fails closed.
         let (pairing, bad) = match read.pairing {
             Ok(open) => (open, bad),
             Err(error) => (false, bad.into_iter().chain([error]).collect()),
         };
         // The map is built before the lock is taken.
-        let mut snapshot = Snapshot::of(devices, pairing, incomplete, read.read_at);
+        let mut snapshot = Snapshot::of(devices, pairing, completeness, read.read_at);
         let bad_paths: BTreeSet<PathBuf> = bad.iter().filter_map(path_of).collect();
         let unreadable: BTreeSet<PathBuf> = bad.iter().filter_map(unreadable_path).collect();
         let mut state = self.lock();
@@ -405,6 +419,12 @@ impl Gate {
         state.unreadable = false;
         if let Some(last) = state.snapshot.as_ref() {
             snapshot.keep_faults(last, &read.devices, &unreadable);
+            // Told while it stays incomplete.
+            if let (Completeness::Incomplete(now), Completeness::Incomplete(was)) =
+                (&mut snapshot.completeness, last.completeness)
+            {
+                *now = was;
+            }
         }
         let new: Vec<RegistryError> = bad
             .into_iter()
@@ -419,9 +439,6 @@ impl Gate {
                 Look::Fault | Look::Stale => close_as_fault(&open.connection),
                 Look::No => refuse(&open.connection),
             }
-        }
-        if !snapshot.incomplete {
-            state.incomplete_told = false;
         }
         state.snapshot = Some(snapshot);
         state.stale_told = false;
@@ -442,10 +459,12 @@ impl Gate {
     /// last complete, for the caller to tell.
     pub(crate) fn incomplete_news(&self) -> bool {
         let mut state = self.lock();
-        if !state.snapshot.as_ref().is_some_and(|s| s.incomplete) {
-            return false;
+        match state.snapshot.as_mut().map(|s| &mut s.completeness) {
+            Some(Completeness::Incomplete(telling)) => {
+                std::mem::replace(telling, Telling::Told) == Telling::Untold
+            }
+            Some(Completeness::Complete) | None => false,
         }
-        !std::mem::replace(&mut state.incomplete_told, true)
     }
 
     /// Closes every open connection as a fault of the server when the
